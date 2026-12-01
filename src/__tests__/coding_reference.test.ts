@@ -83,6 +83,8 @@ describe('detectCodingReference', () => {
     'Duplicate of SUPIN-900124, the company resent it.',
     'The same company resent SUPIN-900124 with the events list.',
     'SUPIN-900124 was coded to the wrong cost center.',
+    'SUPIN-900124 was coded as a capital expense.',
+    "Don't use the CC from SUPIN-900124.",
     'SUPIN-900124 has the wrong tax code.',
     'SUPIN-900124 is the zip code lookup job.',
   ])('does not read "%s" as a coding request', (note) => {
@@ -95,6 +97,7 @@ describe('detectCodingReference', () => {
     ['Use the CC and SC from SUPIN-900124', ['costCenter', 'spendCategory']],
     ['Same company as SUPIN-900124', ['company']],
     ['Please copy the memo from SUPIN-900124', ['memo']],
+    ['Please use the coding from SUPIN-900124', ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'fund', 'event']],
     ['Code it like SUPIN-900124', ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'fund', 'event']],
   ])('reads "%s" as a coding request', (note, fields) => {
     expect(detectCodingReference({ adminConversationParts: note }).request).toEqual({ invoiceNumber: 'SUPIN-900124', fields });

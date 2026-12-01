@@ -37,7 +37,8 @@ const FIELD_CUES: Array<[CodingField, RegExp]> = [
 
 const FIELD_NOUN = '(?:cost\\s*cent(?:er|re)s?|cc|spend\\s*categor(?:y|ies)|sc|line\\s*of\\s*business|lob|company|funds?|events?|memos?)';
 const BARE_CODING_WORD = /\b(?:cod(?:e|ed|es|ing)|worktags?)\b/i;
-const LIKENESS_WORD = /\b(?:same|like|as|copy|copied|use|using|apply|match|mirror)\b/i;
+const LIKENESS_PHRASE = /\bsame\s+(?:\w+\s+){0,2}?as\b|\blike\b|\b(?:copy|copied|match|mirror)\b|\b(?:use|using|apply)\s+(?:\w+\s+){0,2}?(?:cod(?:e|ing)|worktags?)\b/i;
+const NEGATED_VERB = /\b(?:don'?t|do\s+not|never|not)\s+(?:\w+\s+)?(?:copy|use|using|apply|take|match|mirror)\b/i;
 const COMPLAINT_WORD = /\b(?:wrong|incorrect|incorrectly|mistake|mistaken|error|fix|fixed)\b/i;
 const FIELD_CUES_WITH_VERB = [
   new RegExp(`\\b(?:copy|copied|use|using|apply|take|match|mirror)\\b(?:\\W+\\w+){0,4}?\\W+${FIELD_NOUN}\\b`, 'i'),
@@ -52,8 +53,8 @@ const FIELD_CUES_WITH_VERB = [
  * center"): a complaint about an earlier invoice's coding never asks to copy it.
  */
 function asksForCoding(sentence: string): boolean {
-  if (FIELD_CUES_WITH_VERB.some((cue) => cue.test(sentence))) return true;
-  return BARE_CODING_WORD.test(sentence) && LIKENESS_WORD.test(sentence) && !COMPLAINT_WORD.test(sentence);
+  if (!NEGATED_VERB.test(sentence) && FIELD_CUES_WITH_VERB.some((cue) => cue.test(sentence))) return true;
+  return BARE_CODING_WORD.test(sentence) && LIKENESS_PHRASE.test(sentence) && !COMPLAINT_WORD.test(sentence);
 }
 const INVOICE_NUMBER_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
 const INVOICE_NUMBER_REDACTION = '[earlier invoice]';
