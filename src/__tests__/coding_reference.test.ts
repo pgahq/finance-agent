@@ -85,6 +85,7 @@ describe('detectCodingReference', () => {
     'SUPIN-900124 was coded to the wrong cost center.',
     'SUPIN-900124 was coded as a capital expense.',
     "Don't use the CC from SUPIN-900124.",
+    "Don't use the coding from SUPIN-900124.",
     'SUPIN-900124 has the wrong tax code.',
     'SUPIN-900124 is the zip code lookup job.',
   ])('does not read "%s" as a coding request', (note) => {

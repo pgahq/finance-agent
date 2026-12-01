@@ -53,7 +53,8 @@ const FIELD_CUES_WITH_VERB = [
  * center"): a complaint about an earlier invoice's coding never asks to copy it.
  */
 function asksForCoding(sentence: string): boolean {
-  if (!NEGATED_VERB.test(sentence) && FIELD_CUES_WITH_VERB.some((cue) => cue.test(sentence))) return true;
+  if (NEGATED_VERB.test(sentence)) return false;
+  if (FIELD_CUES_WITH_VERB.some((cue) => cue.test(sentence))) return true;
   return BARE_CODING_WORD.test(sentence) && LIKENESS_PHRASE.test(sentence) && !COMPLAINT_WORD.test(sentence);
 }
 const INVOICE_NUMBER_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
