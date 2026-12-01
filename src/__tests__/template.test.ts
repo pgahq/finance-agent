@@ -34,6 +34,13 @@ describe('SAM template', () => {
     expect(circleci).toMatch(/INTERCOM_APP_ID:\s*jyi16dpc/);
   });
 
+  it('gives the enrich-invoice processor the Intercom token it needs to read AP notes', () => {
+    const template = readFileSync(join(process.cwd(), 'template.yml'), 'utf8');
+    const processorBlock = template.split('\n  EnrichInvoiceProcessor:')[1]?.split('\n  # ')[0] ?? '';
+    expect(processorBlock).toMatch(/INTERCOM_ACCESS_TOKEN:\s*ssm:\/finance-agent\/intercom-access-token/);
+    expect(processorBlock).toMatch(/INTERCOM_API_BASE_URL:\s*https:\/\/api\.intercom\.io/);
+  });
+
   it('reads INVOICE_ATTACHMENT_CLUSTERING_ENABLED from SSM at runtime, not a deploy parameter', () => {
     expect(globals).toMatch(
       /INVOICE_ATTACHMENT_CLUSTERING_ENABLED:\s*ssm:\/finance-agent\/invoice-attachment-clustering-enabled/

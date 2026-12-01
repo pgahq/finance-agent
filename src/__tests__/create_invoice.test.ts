@@ -125,6 +125,14 @@ jest.mock('../lib/invoice_enrichment.js', () => {
   };
 });
 
+jest.mock('../lib/coding_reference.js', () => {
+  const actual = jest.requireActual('../lib/coding_reference.js');
+  return {
+    ...actual,
+    lookupCodingReference: jest.fn()
+  };
+});
+
 jest.mock('../lib/reimbursement_packet.js', () => {
   const actual = jest.requireActual('../lib/reimbursement_packet.js');
   return {
@@ -250,6 +258,7 @@ function freshRequire() {
     invoiceEnrichment: require('../lib/invoice_enrichment.js'),
     invoiceLines: require('../lib/invoice_lines.js'),
     reimbursementPacket: require('../lib/reimbursement_packet.js'),
+    codingReference: require('../lib/coding_reference.js'),
     database: require('../lib/database.js'),
     clustering: require('../lib/invoice_attachment_clustering.js'),
     s3: require('../lib/s3.js'),
@@ -5515,6 +5524,150 @@ describe('create_invoice', () => {
     expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][4]).toEqual(expect.objectContaining({
       costCenterId: '72200',
     }));
+  });
+
+  describe('coding copied from an earlier invoice named in an AP note', () => {
+    const AP_NOTE = 'Use exact same coding as SUPIN-900124 for Company, CC, SC, LOB, Memo';
+    const referenceCoding = {
+      invoiceNumber: 'SUPIN-900124',
+      workdayId: 'reference-invoice-wid',
+      canceled: false,
+      company: { workdayId: 'company-alpha-wid', referenceId: '801', name: 'Sample Company Alpha', origin: 'reference' },
+      lines: [
+        { costCenterId: 'CC-ALPHA', spendCategoryId: 'SC-ALPHA', lineOfBusiness: { id: 'LOB-ALPHA' }, memo: 'Alpha memo', otherWorktags: [] },
+        { costCenterId: 'CC-BETA', spendCategoryId: 'SC-BETA', lineOfBusiness: { id: 'LOB-BETA' }, memo: 'Beta memo', otherWorktags: [] },
+      ],
+    };
+    const twoLines = {
+      lines: [
+        { lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 60, extendedAmount: 60 },
+        { lineOrder: 2, description: 'Gadgets', quantity: 1, unitCost: 40, extendedAmount: 40 },
+      ],
+      appliedFallbacks: { fund: false, costCenter: true, spendCategory: true, lineOfBusiness: true },
+    };
+    const request = () => ({
+      data: [{
+        ...attachmentRequest('new-invoices/req-ref/invoice.pdf'),
+        emailContext: {
+          emailFrom: 'supplier@example.com',
+          subject: 'Invoice',
+          plainTextBody: `Invoice attached.\n\n${AP_NOTE}`,
+          conversationParts: AP_NOTE,
+          adminConversationParts: AP_NOTE,
+        },
+      }]
+    } as any);
+
+    it('copies company and line coding line by line and keeps the invoice number away from the matching model', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      expect(codingReference.lookupCodingReference).toHaveBeenCalledWith(
+        expect.anything(),
+        { invoiceNumber: 'SUPIN-900124', fields: ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'memo'] },
+        expect.anything()
+      );
+      const modelContext = invoiceEnrichment.enrichInvoiceFromAttachments.mock.calls[0][4];
+      expect(JSON.stringify(modelContext)).not.toContain('900124');
+      expect(modelContext.adminConversationParts).toContain('[earlier invoice]');
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('company-alpha-wid');
+      expect(submitArgs.companyReferenceType).toBe('WID');
+      expect(submitArgs.finalLines.map((line: any) => [line.costCenterId, line.spendCategoryId, line.lineOfBusinessId, line.memo])).toEqual([
+        ['CC-ALPHA', 'SC-ALPHA', 'LOB-ALPHA', 'Alpha memo'],
+        ['CC-BETA', 'SC-BETA', 'LOB-BETA', 'Beta memo'],
+      ]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Coding reference: copied Company, Cost Center, Spend Category, Line of Business, Line Memo from SUPIN-900124, line by line across 2 lines.');
+      expect(notes).not.toContain('SUPIN-900124 (no Workday match found)');
+    });
+
+    it('falls back to the usual coding and says why when the line counts differ', async () => {
+      const { processor, workday, slack, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('Default_OCR_Company');
+      expect(submitArgs.finalLines).toHaveLength(1);
+      expect(submitArgs.finalLines[0].costCenterId).not.toBe('CC-ALPHA');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('SUPIN-900124 was named for coding, but it has 2 lines and this invoice has 1');
+      expect(notes).toContain('could not be matched line by line');
+      expect(notes).toContain('Its company was not used either.');
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({
+          lineReview: expect.arrayContaining([expect.stringContaining('Coding from SUPIN-900124 not copied')]),
+        })
+      );
+    });
+
+    it('falls back and notes it when the invoice is not in Workday', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'not_found' });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('Default_OCR_Company');
+      expect(submitArgs.buildNotes([])).toContain('no invoice with that number was found in Workday');
+    });
+
+    it('keeps a company the AP note names itself over the earlier invoice company', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      const { findDocumentsByReferenceIds } = require('../lib/database.js');
+      findDocumentsByReferenceIds.mockResolvedValue(new Map([
+        ['912', [{
+          workday_id: 'named-company-wid',
+          type: 'company',
+          content: 'Sample Company Beta',
+          metadata: { companyReferenceId: '912', companyName: 'Sample Company Beta' },
+        }]],
+      ]));
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        emailWorktags: { company: { extracted: '912', name: 'Sample Company Beta', workdayId: 'named-company-wid', referenceId: '912' } },
+      });
+      const named = request();
+      named.data[0].emailContext.adminConversationParts = `${AP_NOTE}\nCompany 912`;
+
+      await expect(processor(named)).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('named-company-wid');
+      expect(submitArgs.finalLines.map((line: any) => line.costCenterId)).toEqual(['CC-ALPHA', 'CC-BETA']);
+    });
+
+    it('does not look anything up for an invoice number that is not about coding', async () => {
+      const { processor, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+      const unrelated = request();
+      Object.assign(unrelated.data[0].emailContext, {
+        plainTextBody: 'Possible duplicate of SUPIN-900124',
+        conversationParts: 'Possible duplicate of SUPIN-900124',
+        adminConversationParts: 'Possible duplicate of SUPIN-900124',
+      });
+
+      await expect(processor(unrelated)).resolves.not.toThrow();
+
+      expect(codingReference.lookupCodingReference).not.toHaveBeenCalled();
+    });
   });
 
   it('should still submit an email-coded company when the PGA cache lookup misses', async () => {

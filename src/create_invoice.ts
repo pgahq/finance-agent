@@ -131,6 +131,19 @@ import type { InvoiceData, WorkdayInvoice } from './lib/types.js';
 import { buildIntercomConversationUrl } from './lib/intercom.js';
 import { htmlToText } from './lib/html_text.js';
 import { emailCodingText, sourceEmailBody } from './lib/email_coding_text.js';
+import { detectCodingReference, redactCodingReferences } from './lib/coding_reference_text.js';
+import {
+  applyCodingReference,
+  codingReferenceReviewLine,
+  debugCodingReference,
+  explicitCoding,
+  formatCodingReferenceNotes,
+  lookupCodingReference,
+  unappliedCodingReference,
+  withCompanyOutcome,
+  type CodingReferenceOutcome,
+  type ReferenceInvoiceCoding,
+} from './lib/coding_reference.js';
 import { budgetCompanyOptions, budgetSplitOptions, buildEmailWorktags } from './lib/email_worktags.js';
 import {
   resolveCompanyFromEmail,
@@ -925,7 +938,11 @@ async function processInvoiceCluster(
   } = input;
   const [primary] = files;
   const { s3Key, fileName, contentType } = primary;
-  const emailContext = requestEmailContext ?? primary.emailContext;
+  const rawEmailContext = requestEmailContext ?? primary.emailContext;
+  // An invoice number named for coding is a request to copy that invoice's coding, not a worktag value, so the
+  // matching model and every code lookup read the text without it.
+  const codingReferenceDetection = detectCodingReference(rawEmailContext);
+  const emailContext = redactCodingReferences(rawEmailContext, codingReferenceDetection);
   const snapshotContext = {
     ...(conversationId ? { conversationId } : {}),
     s3Keys: files.map((file) => file.s3Key),
@@ -1071,7 +1088,27 @@ async function processInvoiceCluster(
         || (formResolvedCompany.referenceId && formResolvedCompany.referenceId === claimedCompany?.referenceId))
       ? { ...formResolvedCompany, origin: 'form' }
       : undefined;
-    const emailCompany = emailNamedCompany ?? formNamedCompany;
+    const namedCompany = emailNamedCompany ?? formNamedCompany;
+
+    let codingReference: ReferenceInvoiceCoding | undefined;
+    let codingReferenceOutcome: CodingReferenceOutcome | undefined;
+    if (codingReferenceDetection.ambiguous) {
+      codingReferenceOutcome = unappliedCodingReference('ambiguous_references', codingReferenceDetection);
+    } else if (codingReferenceDetection.request) {
+      const lookup = await lookupCodingReference(context, codingReferenceDetection.request, {
+        resolveOrgWorktagKinds: (ids) => getOrgWorktagKindsByIds(context.dbConnection, ids),
+      });
+      if (lookup.status === 'found') codingReference = lookup.coding;
+      else codingReferenceOutcome = unappliedCodingReference(
+        lookup.status === 'ambiguous' ? 'ambiguous_invoice' : 'not_found',
+        codingReferenceDetection
+      );
+    }
+    // A company the note or email names itself outranks the earlier invoice's company.
+    const referenceCompany = !namedCompany && codingReference?.company && codingReferenceDetection.request?.fields.includes('company')
+      ? codingReference.company
+      : undefined;
+    let emailCompany = namedCompany ?? referenceCompany;
 
     const extractedServiceDate = normalizePrintedDate(result.extractedServiceDate) ?? undefined;
     const composedSuppliersInvoiceNumber = describeSuppliersInvoiceNumber({
@@ -1151,15 +1188,16 @@ async function processInvoiceCluster(
 
     const poCompanyWID = matchedPo?.company?.workdayId;
     const defaultCompany = resolveDefaultCompany();
-    const selectedCompany = selectCompanyForCreateInvoice({
-      emailCompany,
+    const selectCompany = (company: EmailCompanyMatch | undefined) => selectCompanyForCreateInvoice({
+      emailCompany: company,
       recommendedCompanyWID,
       poCompanyWID,
       defaultCompany: { companyId: defaultCompany.id, companyReferenceType: defaultCompany.companyReferenceType },
     });
-    const companyWID = selectedCompany.companyId;
-    const companyReferenceType = selectedCompany.companyReferenceType;
-    const usedDefaultCompany = selectedCompany.source === 'default';
+    let selectedCompany = selectCompany(emailCompany);
+    let companyWID = selectedCompany.companyId;
+    let companyReferenceType = selectedCompany.companyReferenceType;
+    let usedDefaultCompany = selectedCompany.source === 'default';
     const extractedPurchaseOrderNumber = matchedPo?.documentNumber ?? enrichmentPoNumber;
     const matchedPoLines = usedDefaultCompany ? undefined : matchedPo?.lines;
     const poClosedForInvoicing = Boolean(matchedPoLines?.length) && isPurchaseOrderClosedForInvoicing(matchedPo);
@@ -1636,6 +1674,48 @@ async function processInvoiceCluster(
     }
     const freeRowsReview = [freeRowsNote(freeRows), zeroAmountLinesNote(zeroAmountLines)].filter(Boolean).join(' ') || undefined;
     if (zeroAmountLines.length) debug(`Free lines left off: ${zeroAmountLinesNote(zeroAmountLines)}`);
+
+    if (codingReference && codingReferenceDetection.request) {
+      const copy = usedDefaultCompany
+        ? unappliedCodingReference('default_company', codingReferenceDetection)
+        : emailBudgetSplit?.applied
+          ? unappliedCodingReference('budget_split', codingReferenceDetection)
+          : undefined;
+      const applied = copy || finalLines.length === 0 ? undefined : applyCodingReference({
+        lines: finalLines,
+        reference: codingReference,
+        request: codingReferenceDetection.request,
+        explicit: explicitCoding(emailWorktags, namedCompany),
+        relatedLobByCostCenter,
+      });
+      codingReferenceOutcome = copy ?? (applied ? withCompanyOutcome(applied.outcome, codingReferenceDetection.request, {
+        copied: Boolean(referenceCompany),
+        explicit: Boolean(namedCompany),
+      }) : undefined)
+        ?? unappliedCodingReference('line_count_mismatch', codingReferenceDetection, { lineCount: 0, referenceLineCount: codingReference.lines.length });
+      if (applied && applied.outcome.status === 'applied') {
+        finalLines = applied.lines;
+        relatedLobByCostCenter = applied.relatedLobByCostCenter;
+      } else if (referenceCompany) {
+        // The invoice cannot take the earlier invoice's coding, so it does not take its company either.
+        emailCompany = namedCompany;
+        selectedCompany = selectCompany(emailCompany);
+        companyWID = selectedCompany.companyId;
+        companyReferenceType = selectedCompany.companyReferenceType;
+        const wasDefaultCompany = usedDefaultCompany;
+        usedDefaultCompany = selectedCompany.source === 'default';
+        codingReferenceOutcome = { ...codingReferenceOutcome, companyDropped: true };
+        if (usedDefaultCompany && !wasDefaultCompany && finalLines.length > 0) {
+          finalLines = applyDefaultCompanyLineWorktags(finalLines, fallbackIds);
+          relatedLobByCostCenter = new Map();
+          const emailBudgets = result.emailBudgetSplits ?? [];
+          emailBudgetSplit = emailBudgets.length > 1
+            ? unappliedEmailBudgetSplit(emailBudgets, 'Default OCR fallback coding was applied to the lines')
+            : undefined;
+        }
+      }
+    }
+    debugCodingReference(codingReferenceOutcome);
     // A withheld charge leaves the submitted header unknown, and its own review note already asks AP to check it.
     // Freight sent as lines is not on the header; the submit-time Amount check reconciles that payload instead.
     const lineTotalReviewNote = chargeWithheld || freightAsLines ? undefined : lineTotalMismatchNote(finalLines, {
@@ -1656,6 +1736,7 @@ async function processInvoiceCluster(
       poLineNote && `PO line review: ${poLineNote}`,
       poQuantityNote && `PO line quantity: ${poQuantityNote}`,
       emailBudgetSplit?.review && `Budget split review: ${emailBudgetSplit.review}`,
+      codingReferenceReviewLine(codingReferenceOutcome),
     ].filter((note): note is string => Boolean(note));
 
     const appliedRecommended = selectedCompany.source === 'recommended';
@@ -1738,7 +1819,7 @@ async function processInvoiceCluster(
     const suffixedNumberReview = generatedNumberClash && extractedSuppliersInvoiceNumber
       ? `Supplier invoice number ${extractedSuppliersInvoiceNumber}: ${describeGeneratedNumberClash(generatedNumberClash)}`
       : undefined;
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(extractedTaxAmount, taxCleared, taxCharges.breakdown, taxCharges.computedFromRate) + formatChargeReviewNotes(chargeReviewNote) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(extractedTaxAmount, taxCleared, taxCharges.breakdown, taxCharges.computedFromRate) + formatChargeReviewNotes(chargeReviewNote) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,

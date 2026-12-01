@@ -4,8 +4,10 @@ import {
   buildIntercomConversationUrl,
   buildIntercomPlainTextBody,
   downloadAttachment,
+  fetchConversationEmailContext,
   fetchConversationInvoiceData,
   fetchConversationMessages,
+  intercomConversationIdFromText,
   getIntercomConfig,
   intercomConversationCreatedAtToIsoDate,
   sanitizeFileName,
@@ -242,6 +244,44 @@ describe('intercom', () => {
         { body: 'Please void invoice 123; a credit memo follows', createdAt: 1704070800, authorType: 'user', partType: 'comment' },
         { body: 'Thanks', createdAt: 1704067200, authorType: 'admin', partType: 'note' },
       ]);
+    });
+  });
+
+  describe('fetchConversationEmailContext', () => {
+    const config = { accessToken: 'token', apiBaseUrl: 'https://api.intercom.io' };
+
+    it('returns the source email, every part, and the internal notes AP wrote', async () => {
+      global.fetch = jest.fn().mockResolvedValue({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          id: 'c1',
+          source: { subject: 'Sample invoice', body: 'Invoice attached', author: { type: 'user', email: 'ap@supplier.test' } },
+          conversation_parts: {
+            conversation_parts: [
+              { part_type: 'comment', body: 'Reply to the supplier', author: { type: 'admin' } },
+              { part_type: 'note', body: 'Use the same coding as SUPIN-900124', author: { type: 'admin' } },
+            ],
+          },
+        }),
+      }) as unknown as typeof fetch;
+
+      expect(await fetchConversationEmailContext(config, 'c1')).toEqual({
+        emailFrom: 'ap@supplier.test',
+        subject: 'Sample invoice',
+        plainTextBody: 'Invoice attached\n\nReply to the supplier\n\nUse the same coding as SUPIN-900124',
+        conversationParts: 'Reply to the supplier\n\nUse the same coding as SUPIN-900124',
+        adminConversationParts: 'Use the same coding as SUPIN-900124',
+      });
+    });
+  });
+
+  describe('intercomConversationIdFromText', () => {
+    it('reads the conversation id from the URL stored on an invoice', () => {
+      expect(intercomConversationIdFromText('https://app.intercom.com/a/inbox/sample-workspace/inbox/conversation/900001')).toBe('900001');
+      expect(intercomConversationIdFromText('{"Attribute_Value":"https://app.intercom.com/a/inbox/ws1/inbox/conversation/42?x=1"}')).toBe('42');
+      expect(intercomConversationIdFromText('https://example.com/ticket/42')).toBeUndefined();
+      expect(intercomConversationIdFromText(undefined)).toBeUndefined();
     });
   });
 
