@@ -2016,6 +2016,56 @@ describe('enrich_invoice', () => {
     expect(notes).not.toContain('Line total review');
   });
 
+  it('books the amount before tax when a row prints amount, tax, and total separately on update (SUPIN-478258)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } = require('./fixtures/tax_inclusive_row_total.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Example Equipment Leasing', memo: 'Copier lease' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...taxInclusiveHeader,
+      extractedInvoiceLines: [taxInclusiveRow]
+    });
+    invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+      lines: [{ lineOrder: 1, description: taxInclusiveCorrectedRow.description, extendedAmount: 1000 }],
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([taxInclusiveCorrectedRow]);
+    const updateArgs = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(updateArgs.extractedTaxAmount).toBe('82.50');
+    const notes = updateArgs.buildNotes([]);
+    expect(notes).toContain('Line price review: "Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax.');
+    expect(notes).not.toContain('Amount check');
+  });
+
   it('adds the SUPIN-470485 totals-block Decoration $5.00 as a line on update', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');

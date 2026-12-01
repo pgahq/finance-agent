@@ -28,6 +28,7 @@ import {
 import { supin472322Header, supin472322PoLines, supin472322ProductionRows, supin472322Rows } from './fixtures/supin_472322.js';
 import { supin472108Header, supin472108PickupRow, supin472108ProductionRows, supin472108Rows } from './fixtures/supin_472108.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooFreeRow, mobileKangarooHeader, mobileKangarooRows } from './fixtures/mobile_kangaroo_2007056.js';
+import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
@@ -1510,17 +1511,18 @@ describe('create_invoice', () => {
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([{ ...mobileKangarooCorrectedDisplayRow, unitCost: null }]);
     });
 
-    it('keeps the amount mismatch when no pre-tax subtotal is printed', async () => {
+    it('takes the tax out of the price when no pre-tax subtotal is printed', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
       invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedLineSubtotal: null }));
-      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built([builtLine(1, 'Display', 1, 713.37, 713.37)]));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built([builtLine(1, 'Display', 1, 659, 659)]));
 
       await processor({ data: [attachmentRequest('new-invoices/req-free-row-no-subtotal/invoice.pdf')] } as any);
 
-      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([mobileKangarooDisplayRow]);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([mobileKangarooCorrectedDisplayRow]);
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
       expect(notes).toContain('Free rows:');
-      expect(notes).not.toContain('Line price review');
+      expect(notes).toContain('Line price review: "Display" prints $713.37 as its total and the invoice also prints $54.37 of tax.');
+      expect(notes).not.toContain('Amount check');
     });
 
     it.each([
@@ -1552,6 +1554,48 @@ describe('create_invoice', () => {
       const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
       expect(submitArgs.finalLines.map((line: any) => line.description)).toEqual(['Display']);
       expect(submitArgs.buildNotes([])).toContain('Free rows: Line "Business Approved Free Diagnostics" bills $0.00 as read, so it was left off the invoice lines.');
+    });
+  });
+
+  describe('row printing amount, tax, and total as separate figures (SUPIN-478258)', () => {
+    const built = (extendedAmount: number) => ({
+      lines: [{ lineOrder: 1, description: taxInclusiveCorrectedRow.description, extendedAmount }],
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const enrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...taxInclusiveHeader,
+      extractedInvoiceLines: [taxInclusiveRow],
+      ...overrides
+    });
+
+    it('books the amount before tax and keeps the tax once as header tax', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built(1000));
+
+      await processor({ data: [attachmentRequest('new-invoices/req-tax-inclusive-row/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([taxInclusiveCorrectedRow]);
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toHaveLength(1);
+      expect(submitArgs.finalLines[0]).toMatchObject({ extendedAmount: 1000 });
+      expect(submitArgs.extractedTaxAmount).toBe('82.50');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line price review: "Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax.');
+      expect(notes).not.toContain('Amount check');
+    });
+
+    it('leaves a line that already prints the amount before tax alone', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedInvoiceLines: [preTaxRow] }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built(1000));
+
+      await processor({ data: [attachmentRequest('new-invoices/req-pre-tax-row/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([preTaxRow]);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Line price review');
     });
   });
 

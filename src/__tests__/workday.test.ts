@@ -6241,14 +6241,12 @@ describe('Workday utilities', () => {
       });
       const invoiceData = (request: any) => request.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
 
-      // An invoice-date fallback books today's date, and a due date earlier than that is never sent. The printed
-      // dates are fixed in 2026, so the clock is pinned before them or these tests fail once the calendar passes them.
+      // An invoice-date retry falls back to the first day of the current month, so a due date earlier than that
+      // month would be dropped as "earlier than invoice date" once the real clock passes it.
       beforeEach(() => {
-        jest.useFakeTimers({
-          now: new Date('2026-10-15T12:00:00Z'),
-          doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'performance'],
-        });
+        jest.useFakeTimers().setSystemTime(new Date('2026-11-15T12:00:00Z'));
       });
+
       afterEach(() => {
         jest.useRealTimers();
       });
