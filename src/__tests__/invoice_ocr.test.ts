@@ -1115,6 +1115,15 @@ describe('invoice OCR pass', () => {
       expect(mergeInvoiceEnrichment(matchingResult, undefined)).toMatchObject({ extractedLineSubtotal: null, extractedPartialPayment: null });
     });
 
+    it('tells the model to read the amount before tax when a row prints amount, tax, and total separately', () => {
+      expect(invoiceOcrPrompt).toContain('return the amount BEFORE tax, never the row total that already includes the tax');
+      expect(invoiceOcrPrompt).toContain('`Amount 100.00`, `Tax 8.25`, and `Item Total 108.25` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25"');
+      expect(invoiceOcrPrompt).toContain('A payroll `Taxes` row that is itself a line item is not this case.');
+      expect(invoiceOcrPrompt).toContain('A "Subtotal" column that adds each row\'s tax to its amount');
+      const lineSchema = InvoiceOcrSchema.shape.extractedInvoiceLines.element.shape;
+      expect(lineSchema.totalPrice.description).toContain('the amount before tax (100.00), never the row total that already includes the tax');
+    });
+
     it('tells the model to read a pay application from the completed-to-date line, using the SUPIN-474922 figures', () => {
       expect(invoiceOcrPrompt).toContain('Contract Sum to Date $612,500.00, Total Completed and Stored to Date $551,250.00, Total retainage $0.00');
       expect(invoiceOcrPrompt).toContain('extractedLineSubtotal { label: "Total Completed and Stored to Date", amount: "$551,250.00" } (not the contract sum)');
