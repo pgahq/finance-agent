@@ -1,3 +1,4 @@
+import { dropInvoiceNumberWorktags } from './coding_reference_text.js';
 import { debug } from '@pga/logger';
 import { getAiResponse } from './ai.js';
 import { getDatabaseConnection, getDocumentsByType, getDocumentsByWorkdayIds } from './database.js';
@@ -257,7 +258,7 @@ export async function enrichInvoiceFromAttachments(
       ]
     }) as InvoiceMatchingResult;
 
-    const merged = await applyEventRule(await applyPaymentTermsRule(mergeInvoiceEnrichment(matching, ocr)));
+    const merged = dropInvoiceNumberWorktags(await applyEventRule(await applyPaymentTermsRule(mergeInvoiceEnrichment(matching, ocr))));
     if (reimbursement) return applyReimbursementToEnrichment(merged, reimbursement);
     return existingSupplier ? merged : await resolveSupplierByNameEvidence(merged, ocr?.printedSupplier.remitToAddress);
 
@@ -414,7 +415,7 @@ export function formatCompanyNotes(
 export interface EmailCompanyReview {
   appliedName?: string;
   referenceId?: string;
-  origin?: 'code' | 'name' | 'form';
+  origin?: 'code' | 'name' | 'form' | 'reference';
   conflictWith?: 'po' | 'bill_to';
   /** Name of the PO company or bill-to company the email company replaced. */
   conflictName?: string;
@@ -425,6 +426,8 @@ export function describeEmailCompanyReview(review: EmailCompanyReview): { note: 
   const name = review.appliedName ?? review.referenceId ?? 'the email company';
   const source = review.origin === 'name'
     ? 'the company named in the email'
+    : review.origin === 'reference'
+      ? 'the earlier invoice named for coding'
     : review.origin === 'form'
       ? `the reimbursement form's coding${review.referenceId ? ` (code ${review.referenceId})` : ''}`
       : `email coding${review.referenceId ? ` (code ${review.referenceId})` : ''}`;
@@ -435,7 +438,7 @@ export function describeEmailCompanyReview(review: EmailCompanyReview): { note: 
     : `the invoice bill-to company${review.conflictName ? ` (${review.conflictName})` : ''}`;
   return {
     note: `${note} This differs from ${other}; verify the company before approving.`,
-    review: `Company ${name} ${review.origin === 'name' ? 'was named in the email' : review.origin === 'form' ? `came from the reimbursement form's coding${review.referenceId ? ` ${review.referenceId}` : ''}` : `came from email coding${review.referenceId ? ` ${review.referenceId}` : ''}`} but differs from ${other}; verify.`,
+    review: `Company ${name} ${review.origin === 'name' ? 'was named in the email' : review.origin === 'reference' ? 'came from the earlier invoice named for coding' : review.origin === 'form' ? `came from the reimbursement form's coding${review.referenceId ? ` ${review.referenceId}` : ''}` : `came from email coding${review.referenceId ? ` ${review.referenceId}` : ''}`} but differs from ${other}; verify.`,
   };
 }
 
