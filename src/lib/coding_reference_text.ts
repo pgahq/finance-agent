@@ -36,16 +36,25 @@ const FIELD_CUES: Array<[CodingField, RegExp]> = [
 ];
 
 const FIELD_NOUN = '(?:cost\\s*cent(?:er|re)s?|cc|spend\\s*categor(?:y|ies)|sc|line\\s*of\\s*business|lob|company|funds?|events?|memos?)';
-/**
- * A sentence asks for coding when it says coding or worktags, or pairs a copy verb with a coding field ("use the CC
- * from ..."), or says "same <field> as". A bare company, copy, match or event word next to an invoice number is not
- * enough: "this replaces SUPIN-1, please match the PO" is not a coding request.
- */
-const CODING_CUES = [
-  /\b(?:cod(?:e|ed|es|ing)|worktags?)\b/i,
+const BARE_CODING_WORD = /\b(?:cod(?:e|ed|es|ing)|worktags?)\b/i;
+const LIKENESS_WORD = /\b(?:same|like|as|copy|copied|use|using|apply|match|mirror)\b/i;
+const COMPLAINT_WORD = /\b(?:wrong|incorrect|incorrectly|mistake|mistaken|error|fix|fixed)\b/i;
+const FIELD_CUES_WITH_VERB = [
   new RegExp(`\\b(?:copy|copied|use|using|apply|take|match|mirror)\\b(?:\\W+\\w+){0,4}?\\W+${FIELD_NOUN}\\b`, 'i'),
   new RegExp(`\\b(?:same|identical|exact)\\s+(?:\\w+\\s+){0,2}?${FIELD_NOUN}\\s+(?:as|on|from|like)\\b`, 'i'),
 ];
+
+/**
+ * A sentence asks for coding when it pairs a copy verb with a coding field ("use the CC from ..."), says "same
+ * <field> as", or says coding or worktags together with a likeness word ("same coding as", "code it like"). A bare
+ * company, copy, match or event word next to an invoice number is not enough ("this replaces SUPIN-1, please match
+ * the PO"), and neither is a bare "code" ("SUPIN-1 has the wrong tax code", "SUPIN-1 was coded to the wrong cost
+ * center"): a complaint about an earlier invoice's coding never asks to copy it.
+ */
+function asksForCoding(sentence: string): boolean {
+  if (FIELD_CUES_WITH_VERB.some((cue) => cue.test(sentence))) return true;
+  return BARE_CODING_WORD.test(sentence) && LIKENESS_WORD.test(sentence) && !COMPLAINT_WORD.test(sentence);
+}
 const INVOICE_NUMBER_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
 const INVOICE_NUMBER_REDACTION = '[earlier invoice]';
 
@@ -92,7 +101,7 @@ export function detectCodingReference(
   for (const text of emailTexts(emailContext)) {
     for (const sentence of sentencesOf(text)) {
       const numbers = [...sentence.matchAll(INVOICE_NUMBER_PATTERN)].map((match) => normalizeInvoiceNumber(match[1]));
-      if (!numbers.length || !CODING_CUES.some((cue) => cue.test(sentence))) continue;
+      if (!numbers.length || !asksForCoding(sentence)) continue;
       const named = FIELD_CUES.filter(([, cue]) => cue.test(sentence)).map(([field]) => field);
       const fields = named.length ? named : [...GENERIC_CODING_FIELDS];
       for (const number of numbers) {

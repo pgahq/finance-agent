@@ -82,6 +82,9 @@ describe('detectCodingReference', () => {
     'Attached is a copy. SUPIN-900124 was the original.',
     'Duplicate of SUPIN-900124, the company resent it.',
     'The same company resent SUPIN-900124 with the events list.',
+    'SUPIN-900124 was coded to the wrong cost center.',
+    'SUPIN-900124 has the wrong tax code.',
+    'SUPIN-900124 is the zip code lookup job.',
   ])('does not read "%s" as a coding request', (note) => {
     expect(detectCodingReference({ adminConversationParts: note })).toEqual({});
     const email = { adminConversationParts: note };
