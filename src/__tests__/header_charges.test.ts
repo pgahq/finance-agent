@@ -928,6 +928,33 @@ describe('reinterpretSinglePriceLinesForCharges with a row total that already co
     expect(result.lines[0].totalPrice).toBe('$990.00');
   });
 
+  it('leaves the line alone when another tax row is printed, because the split of the row total is unknown', () => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], {
+      ...context,
+      tax: '$50.00',
+      printedTaxCharges: [{ label: 'Local Tax', amount: '$32.50' }],
+    });
+    expect(result.lines).toEqual([taxInclusiveRow]);
+    expect(result.note).toBeUndefined();
+  });
+
+  it.each([[null, true], [false, true], [true, false]])('with hasDiscount %s the row is %s to the reading', (hasDiscount, corrected) => {
+    const lines = [{ ...taxInclusiveRow, hasDiscount }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, context);
+    expect(result.lines).toEqual(corrected ? [{ ...taxInclusiveCorrectedRow, hasDiscount }] : lines);
+  });
+
+  it('keeps the printed row when an unpriced companion row is still among the lines (processors drop free rows first)', () => {
+    const lines = [taxInclusiveRow, { ...taxInclusiveRow, description: 'Included service', totalPrice: null }];
+    expect(reinterpretSinglePriceLinesForCharges(lines, context).lines).toEqual(lines);
+  });
+
+  it('subtracts the tax in whole cents', () => {
+    const lines = [{ ...taxInclusiveRow, totalPrice: '$10.31' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$10.31', tax: '$0.31', lineSubtotal: null });
+    expect(result.lines[0].totalPrice).toBe('$10.00');
+  });
+
   it('prefers the printed pre-tax subtotal reading', () => {
     const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, lineSubtotal: { label: 'Before taxes', amount: '$1,000.00' } });
     expect(result.lines).toEqual([taxInclusiveCorrectedRow]);

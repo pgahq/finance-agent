@@ -1421,6 +1421,9 @@ function pretaxSubtotalFor(context: SinglePriceChargeContext, lines: ExtractedIn
 // or balance is printed (the lines are then expected to differ from the amount due, so a match proves nothing).
 function taxInclusiveFor(context: SinglePriceChargeContext): TaxInclusiveContext | undefined {
   if (context.settlementPrinted || context.taxCleared) return undefined;
+  // Another printed tax row means the row total may hold both taxes while only one is the header tax, so the split
+  // cannot be established from the math alone.
+  if (context.printedTaxCharges?.length) return undefined;
   const tax = chargeAmount(context.tax);
   if (tax == null || tax <= 0) return undefined;
   const subtotal = chargeAmount(context.lineSubtotal?.amount);
