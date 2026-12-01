@@ -1242,9 +1242,12 @@ function describeTaxInclusiveLines(lines: ExtractedInvoiceLine[], tax: TaxInclus
     .join('; ');
 }
 
+// Nothing printed proves the row holds the tax: the reading rests on the amount due. The note names the other reading
+// AP must rule out so it stays true even when the change is wrong.
 function taxInclusiveNote(changed: ExtractedInvoiceLine[], tax: TaxInclusiveContext, readings: Map<ExtractedInvoiceLine, number>): string {
   const cents = changed.length ? readings.get(changed[0]) ?? 0 : 0;
-  return `${describeTaxInclusiveLines(changed, tax)}. Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to ${formatChargeDollars(cents / 100)} (the amount before tax) and the tax is not counted twice.`;
+  const printed = formatChargeDollars(chargeAmount(changed[0]?.totalPrice) ?? 0);
+  return `${describeTaxInclusiveLines(changed, tax)}. Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to ${formatChargeDollars(cents / 100)} (the amount before tax) and the tax is not counted twice. If the invoice's amount due does not include this tax, set the line back to ${printed} and check the amount due.`;
 }
 
 function describeSinglePriceLines(lines: ExtractedInvoiceLine[]): string {
@@ -1417,6 +1420,15 @@ function pretaxSubtotalFor(context: SinglePriceChargeContext, lines: ExtractedIn
   return additional.length && beforeTax + taxCents === amountDueCents ? { label, cents, taxCents, amountDueCents } : undefined;
 }
 
+// A use, consumer, or self-assessed tax is often one the customer pays on its own rather than a charge in the amount
+// due, so it is not evidence that the row total contains it. "Sales and use tax" is the ordinary billed tax.
+function isSelfAssessedTaxLabel(label: string | null | undefined): boolean {
+  const text = label?.toLowerCase() ?? '';
+  if (/\bconsumers?\b|\bself[\s-]*assess/.test(text)) return true;
+  if (/\bsales\b/.test(text)) return false;
+  return /\buse\s+tax(?:es)?\b/.test(text);
+}
+
 // A row total can hold the header tax only when the tax is printed and booked as header tax, and no deposit, payment,
 // or balance is printed (the lines are then expected to differ from the amount due, so a match proves nothing).
 function taxInclusiveFor(context: SinglePriceChargeContext): TaxInclusiveContext | undefined {
@@ -1424,6 +1436,7 @@ function taxInclusiveFor(context: SinglePriceChargeContext): TaxInclusiveContext
   // Another printed tax row means the row total may hold both taxes while only one is the header tax, so the split
   // cannot be established from the math alone.
   if (context.printedTaxCharges?.length) return undefined;
+  if (isSelfAssessedTaxLabel(context.taxLabel)) return undefined;
   const tax = chargeAmount(context.tax);
   if (tax == null || tax <= 0) return undefined;
   const subtotal = chargeAmount(context.lineSubtotal?.amount);

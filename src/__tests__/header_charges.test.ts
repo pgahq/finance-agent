@@ -862,7 +862,8 @@ describe('reinterpretSinglePriceLinesForCharges with a row total that already co
     expect(result.lines).toEqual([taxInclusiveCorrectedRow]);
     expect(result.note).toBe(
       '"Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax. '
-      + 'Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to $1,000.00 (the amount before tax) and the tax is not counted twice.'
+      + 'Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to $1,000.00 (the amount before tax) and the tax is not counted twice. '
+      + 'If the invoice\'s amount due does not include this tax, set the line back to $1,082.50 and check the amount due.'
     );
     expect(chargeReconciliationMessages(reconcileSubmittedCharges(result.lines, { amountDue: '$1,082.50', tax: '$82.50' }))).toEqual([]);
   });
@@ -947,6 +948,27 @@ describe('reinterpretSinglePriceLinesForCharges with a row total that already co
   it('keeps the printed row when an unpriced companion row is still among the lines (processors drop free rows first)', () => {
     const lines = [taxInclusiveRow, { ...taxInclusiveRow, description: 'Included service', totalPrice: null }];
     expect(reinterpretSinglePriceLinesForCharges(lines, context).lines).toEqual(lines);
+  });
+
+  it('names the other reading in the note, because a correct pre-tax line beside a misread amount due looks the same', () => {
+    const lines = [{ ...preTaxRow, totalPrice: '$1,000.00' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$1,000.00', lineSubtotal: null });
+    expect(result.lines[0].totalPrice).toBe('$917.50');
+    expect(result.note).toContain('If the invoice\'s amount due does not include this tax, set the line back to $1,000.00 and check the amount due.');
+  });
+
+  it.each([
+    ['Use Tax', false],
+    ['Consumer Use Tax', false],
+    ['Self-Assessed Tax', false],
+    ['Self-Assessed Sales Tax', false],
+    ['Consumer Sales Tax', false],
+    ['Sales and Use Tax', true],
+    ['Sales Tax', true],
+    ['Tax', true],
+  ])('with a tax labeled "%s" the reading applies: %s', (taxLabel, applies) => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, taxLabel });
+    expect(result.lines).toEqual(applies ? [taxInclusiveCorrectedRow] : [taxInclusiveRow]);
   });
 
   it('subtracts the tax in whole cents', () => {
