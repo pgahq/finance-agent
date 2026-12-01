@@ -215,6 +215,8 @@ export interface CodingReferenceOutcome {
   canceled?: boolean;
   /** The copied company was dropped again because the lines could not be copied. */
   companyDropped?: boolean;
+  /** The earlier invoice's lines carry different coding from each other, so copying by line position depends on line order. */
+  orderSensitive?: boolean;
 }
 
 const UNAPPLIED_STATUSES: readonly CodingReferenceStatus[] = [
@@ -259,8 +261,19 @@ function setLobRelation(
   lob: { id: string; type?: string }
 ): void {
   if (!costCenterId || !lob.type || lob.type === 'Organization_Reference_ID') return;
-  if (relatedLobByCostCenter.has(costCenterId)) return;
   const id = { type: lob.type, value: lob.id };
+  const existing = relatedLobByCostCenter.get(costCenterId);
+  if (existing) {
+    const allowedIds = existing.allowedIds ?? [];
+    if (!allowedIds.some((allowed) => allowed.type === id.type && allowed.value === id.value)) {
+      relatedLobByCostCenter.set(costCenterId, {
+        ...existing,
+        allowedReferenceIds: existing.allowedReferenceIds.includes(lob.id) ? existing.allowedReferenceIds : [...existing.allowedReferenceIds, lob.id],
+        allowedIds: [...allowedIds, id],
+      });
+    }
+    return;
+  }
   relatedLobByCostCenter.set(costCenterId, {
     requiredOnTransaction: false,
     defaultReferenceId: lob.id,
@@ -273,7 +286,10 @@ function setLobRelation(
 /**
  * Copies line N of the earlier invoice onto line N of this one. Fields the note or email names itself stay as
  * named, and a cost center and its line of business always travel together, since a line of business must be one the
- * cost center allows. A line count that differs leaves every line untouched.
+ * cost center allows: copying a cost center copies the earlier line's line of business with it, or clears the line's
+ * own so the related-line-of-business rule picks one the new cost center allows. A line count that differs leaves
+ * every line untouched. Lines are matched by position, so when the earlier lines carry different coding the outcome
+ * says the result depends on line order.
  */
 export function applyCodingReference(options: {
   lines: FinalInvoiceLine[];
@@ -307,6 +323,7 @@ export function applyCodingReference(options: {
   };
   const copyCostCenter = keep('costCenter', codingPairKept);
   const copyLob = keep('lineOfBusiness', codingPairKept);
+  const lobFollowsCostCenter = copyCostCenter;
   const copySpend = keep('spendCategory', explicit.spendCategory);
   const copyFund = keep('fund', explicit.fund);
   const copyEvent = keep('event', explicit.event);
@@ -316,14 +333,17 @@ export function applyCodingReference(options: {
   const next = lines.map((line, index) => {
     const source = reference.lines[index];
     const updated: FinalInvoiceLine = { ...line };
-    if (copyCostCenter && source.costCenterId) {
+    const costCenterCopied = copyCostCenter && Boolean(source.costCenterId);
+    if (costCenterCopied) {
       updated.costCenterId = source.costCenterId;
       copied.add('costCenter');
     }
-    if (copyLob && source.lineOfBusiness) {
+    if ((copyLob || (lobFollowsCostCenter && costCenterCopied)) && source.lineOfBusiness) {
       updated.lineOfBusinessId = source.lineOfBusiness.id;
       setLobRelation(relatedLobByCostCenter, updated.costCenterId, source.lineOfBusiness);
       copied.add('lineOfBusiness');
+    } else if (costCenterCopied && lobFollowsCostCenter) {
+      updated.lineOfBusinessId = null;
     }
     if (copySpend && source.spendCategoryId) {
       updated.spendCategoryId = source.spendCategoryId;
@@ -345,11 +365,17 @@ export function applyCodingReference(options: {
     return updated;
   });
 
+  const signatures = new Set(reference.lines.map((source) => JSON.stringify([
+    source.costCenterId ?? null, source.spendCategoryId ?? null, source.lineOfBusiness?.id ?? null, source.fundId ?? null,
+    source.eventWid ?? source.eventId ?? null, copyMemo ? source.memo ?? null : null,
+  ])));
+
   return {
     lines: next,
     relatedLobByCostCenter,
     outcome: {
       status: 'applied',
+      ...(signatures.size > 1 ? { orderSensitive: true } : {}),
       copied: CODING_FIELDS.filter((field) => copied.has(field)),
       keptExplicit: CODING_FIELDS.filter((field) => keptExplicit.has(field)),
       ...base,
@@ -399,6 +425,7 @@ export function formatCodingReferenceNotes(
         copied.length
           ? `Coding reference: copied ${fieldList(copied)} from ${number}${outcome.canceled ? ' (that invoice is canceled)' : ''}, line by line across ${outcome.lineCount} line${outcome.lineCount === 1 ? '' : 's'}.`
           : `Coding reference: ${number} was named for coding, but it had no value to copy for the requested fields.`,
+        outcome.orderSensitive ? 'The earlier invoice\'s lines have different coding and were matched to this invoice by line position; check that the lines are in the same order.' : '',
         dropped.length ? `Workday did not accept ${fieldList(dropped)}, so ${dropped.length === 1 ? 'it was' : 'they were'} left off.` : '',
         outcome.keptExplicit.length ? `Kept the coding the note or email names for ${fieldList(outcome.keptExplicit)}.` : '',
         changedByRetry ? 'A repair retry changed worktags on the submitted lines; check the coding before approving.' : '',
@@ -426,9 +453,13 @@ export function formatCodingReferenceNotes(
 
 /** One line for the Slack review list when a named coding reference could not be applied. */
 export function codingReferenceReviewLine(outcome: CodingReferenceOutcome | undefined): string | undefined {
-  if (!outcome || !codingReferenceFailed(outcome)) return undefined;
+  if (!outcome) return undefined;
   const number = outcome.invoiceNumber ?? 'the earlier invoice';
   switch (outcome.status) {
+    case 'applied':
+      return outcome.orderSensitive
+        ? `Coding copied from ${number} by line position and its lines differ from each other: check the line order.`
+        : undefined;
     case 'line_count_mismatch':
       return `Coding from ${number} not copied: it has ${outcome.referenceLineCount} lines and this invoice has ${outcome.lineCount}.`;
     case 'not_found':

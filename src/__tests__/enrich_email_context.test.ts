@@ -65,4 +65,10 @@ describe('enrich email context', () => {
     await expect(loadIntercomEmailContext(invoiceWithConversation, env)).rejects.toThrow('returned 503');
     await expect(loadIntercomEmailContext(invoiceWithConversation, {} as NodeJS.ProcessEnv)).rejects.toThrow('INTERCOM_ACCESS_TOKEN is required');
   });
+
+  it('goes on without the conversation when the run does not change the invoice', async () => {
+    jest.mocked(fetchConversationEmailContext).mockRejectedValue(new IntercomUpstreamError('Intercom Conversations API returned 503', 503));
+    expect(await loadIntercomEmailContext(invoiceWithConversation, env, { failOpen: true })).toBeUndefined();
+    expect(await loadIntercomEmailContext(invoiceWithConversation, {} as NodeJS.ProcessEnv, { failOpen: true })).toBeUndefined();
+  });
 });

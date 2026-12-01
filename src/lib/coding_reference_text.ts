@@ -35,7 +35,17 @@ const FIELD_CUES: Array<[CodingField, RegExp]> = [
   ['memo', /\bmemos?\b/i],
 ];
 
-const CODING_CUE = /\b(?:cod(?:e|ed|es|ing)|worktags?|cost\s*cent(?:er|re)s?|spend\s*categor(?:y|ies)|line\s*of\s*business|lob|memo|company|funds?|events?|same\s+as|copy|match)\b/i;
+const FIELD_NOUN = '(?:cost\\s*cent(?:er|re)s?|cc|spend\\s*categor(?:y|ies)|sc|line\\s*of\\s*business|lob|company|funds?|events?|memos?)';
+/**
+ * A sentence asks for coding when it says coding or worktags, or pairs a copy verb with a coding field ("use the CC
+ * from ..."), or says "same <field> as". A bare company, copy, match or event word next to an invoice number is not
+ * enough: "this replaces SUPIN-1, please match the PO" is not a coding request.
+ */
+const CODING_CUES = [
+  /\b(?:cod(?:e|ed|es|ing)|worktags?)\b/i,
+  new RegExp(`\\b(?:copy|copied|use|using|apply|take|match|mirror)\\b(?:\\W+\\w+){0,4}?\\W+${FIELD_NOUN}\\b`, 'i'),
+  new RegExp(`\\b(?:same|identical|exact)\\s+(?:\\w+\\s+){0,2}?${FIELD_NOUN}\\s+(?:as|on|from|like)\\b`, 'i'),
+];
 const INVOICE_NUMBER_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
 const INVOICE_NUMBER_REDACTION = '[earlier invoice]';
 
@@ -82,7 +92,7 @@ export function detectCodingReference(
   for (const text of emailTexts(emailContext)) {
     for (const sentence of sentencesOf(text)) {
       const numbers = [...sentence.matchAll(INVOICE_NUMBER_PATTERN)].map((match) => normalizeInvoiceNumber(match[1]));
-      if (!numbers.length || !CODING_CUE.test(sentence)) continue;
+      if (!numbers.length || !CODING_CUES.some((cue) => cue.test(sentence))) continue;
       const named = FIELD_CUES.filter(([, cue]) => cue.test(sentence)).map(([field]) => field);
       const fields = named.length ? named : [...GENERIC_CODING_FIELDS];
       for (const number of numbers) {

@@ -77,6 +77,26 @@ describe('detectCodingReference', () => {
     expect(detectCodingReference({ adminConversationParts: 'Possible duplicate of SUPIN-900124, please check.' })).toEqual({});
   });
 
+  it.each([
+    'This replaces SUPIN-900124; please match the PO.',
+    'Attached is a copy. SUPIN-900124 was the original.',
+    'Duplicate of SUPIN-900124, the company resent it.',
+    'The same company resent SUPIN-900124 with the events list.',
+  ])('does not read "%s" as a coding request', (note) => {
+    expect(detectCodingReference({ adminConversationParts: note })).toEqual({});
+    const email = { adminConversationParts: note };
+    expect(redactCodingReferences(email, detectCodingReference(email))).toBe(email);
+  });
+
+  it.each([
+    ['Use the CC and SC from SUPIN-900124', ['costCenter', 'spendCategory']],
+    ['Same company as SUPIN-900124', ['company']],
+    ['Please copy the memo from SUPIN-900124', ['memo']],
+    ['Code it like SUPIN-900124', ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'fund', 'event']],
+  ])('reads "%s" as a coding request', (note, fields) => {
+    expect(detectCodingReference({ adminConversationParts: note }).request).toEqual({ invoiceNumber: 'SUPIN-900124', fields });
+  });
+
   it('ignores the invoice own number', () => {
     expect(detectCodingReference({ adminConversationParts: AP_NOTE }, { ownInvoiceNumber: 'SUPIN-900124' })).toEqual({});
   });
@@ -281,6 +301,59 @@ describe('applyCodingReference', () => {
       ['CC0000', 'Default_Line_Of_Business', 'SC-A', null],
       ['CC0000', 'Default_Line_Of_Business', 'SC-B', null],
     ]);
+  });
+
+  it('moves the line of business with a copied cost center when only the cost center was asked for', () => {
+    const { lines: next, relatedLobByCostCenter, outcome } = applyCodingReference({
+      lines: lines(), reference: referenceInvoice(), request: request(['costCenter']), explicit: noneExplicit,
+    });
+    expect(outcome.copied).toEqual(['costCenter', 'lineOfBusiness']);
+    expect(next.map((line) => [line.costCenterId, line.lineOfBusinessId])).toEqual([['CC-A', 'LOB-A'], ['CC-B', 'LOB-B']]);
+    expect(relatedLobByCostCenter.get('CC-B')?.allowedIds).toEqual([{ type: 'Custom_Organization_Reference_ID', value: 'LOB-B' }]);
+  });
+
+  it('clears the line of business when the earlier line has a cost center and none', () => {
+    const reference = referenceInvoice();
+    reference.lines[0].lineOfBusiness = undefined;
+    const { lines: next } = applyCodingReference({ lines: lines(), reference, request: request(['costCenter']), explicit: noneExplicit });
+    expect(next.map((line) => [line.costCenterId, line.lineOfBusinessId])).toEqual([['CC-A', null], ['CC-B', 'LOB-B']]);
+  });
+
+  it('leaves the line of business alone when the earlier line has no cost center to copy', () => {
+    const reference = referenceInvoice();
+    reference.lines[0].costCenterId = undefined;
+    const { lines: next } = applyCodingReference({ lines: lines(), reference, request: request(['costCenter']), explicit: noneExplicit });
+    expect(next.map((line) => [line.costCenterId, line.lineOfBusinessId])).toEqual([['CC0000', 'Default_Line_Of_Business'], ['CC-B', 'LOB-B']]);
+  });
+
+  it('adds a copied custom line of business to a cost center that already has related entries', () => {
+    const existing = new Map([['CC-B', {
+      requiredOnTransaction: false,
+      defaultReferenceId: 'LOB-X',
+      allowedReferenceIds: ['LOB-X'],
+      defaultIds: [{ type: 'Organization_Reference_ID', value: 'LOB-X' }],
+      allowedIds: [{ type: 'Organization_Reference_ID', value: 'LOB-X' }],
+    }]]);
+    const { relatedLobByCostCenter } = applyCodingReference({
+      lines: lines(), reference: referenceInvoice(), request: request(['costCenter', 'lineOfBusiness']), explicit: noneExplicit, relatedLobByCostCenter: existing,
+    });
+    const entry = relatedLobByCostCenter.get('CC-B');
+    expect(entry?.defaultReferenceId).toBe('LOB-X');
+    expect(entry?.allowedReferenceIds).toEqual(['LOB-X', 'LOB-B']);
+    expect(entry?.allowedIds).toContainEqual({ type: 'Custom_Organization_Reference_ID', value: 'LOB-B' });
+  });
+
+  it('says the copy depends on line order only when the earlier lines differ from each other', () => {
+    const differing = applyCodingReference({ lines: lines(), reference: referenceInvoice(), request: request(['costCenter']), explicit: noneExplicit }).outcome;
+    expect(differing.orderSensitive).toBe(true);
+    expect(formatCodingReferenceNotes(differing)).toContain('matched to this invoice by line position');
+    expect(codingReferenceReviewLine(differing)).toContain('check the line order');
+
+    const reference = referenceInvoice();
+    reference.lines[1] = { ...reference.lines[0] };
+    const same = applyCodingReference({ lines: lines(), reference, request: request(['costCenter']), explicit: noneExplicit }).outcome;
+    expect(same.orderSensitive).toBeUndefined();
+    expect(codingReferenceReviewLine(same)).toBeUndefined();
   });
 
   it('does not blank a line memo the earlier invoice never had', () => {

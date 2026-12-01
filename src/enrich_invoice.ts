@@ -222,13 +222,15 @@ async function processInvoice(
 
     debug(`Successfully processed ${processedAttachments.length} attachments`);
 
-    const rawEmailContext = mergeEmailContext(invoiceData.emailContext, await loadIntercomEmailContext(detailedInvoice));
+    const canModifyInvoice = INVOICE_MOD_ENABLED;
+    const rawEmailContext = mergeEmailContext(
+      invoiceData.emailContext,
+      await loadIntercomEmailContext(detailedInvoice, process.env, { failOpen: !canModifyInvoice })
+    );
     // An invoice number named for coding is a request to copy that invoice's coding, not a worktag value, so the
     // matching model and every code lookup read the text without it.
     const codingReferenceDetection = detectCodingReference(rawEmailContext, { ownInvoiceNumber: invoiceNumberOf(detailedInvoice) });
     invoiceData = { ...invoiceData, emailContext: redactCodingReferences(rawEmailContext, codingReferenceDetection) };
-
-    const canModifyInvoice = INVOICE_MOD_ENABLED;
 
     const existingSupplier = invoiceData.supplier?.descriptor
       ? { descriptor: invoiceData.supplier.descriptor, id: invoiceData.supplier.id }

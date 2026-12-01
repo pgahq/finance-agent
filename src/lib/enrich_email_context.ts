@@ -29,11 +29,13 @@ export function mergeEmailContext(workday: EmailContext | undefined, intercom: E
 
 /**
  * The Intercom conversation behind an invoice, when it has a conversation URL. A conversation Intercom no longer has
- * is skipped; any other Intercom failure propagates, so a run never codes the invoice without notes it could not read.
+ * is skipped. Any other Intercom failure propagates, so a run that writes the invoice never codes it without notes it
+ * could not read; a run that only adds notes (`failOpen`) logs it and goes on without the conversation.
  */
 export async function loadIntercomEmailContext(
   invoice: object | undefined,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options: { failOpen?: boolean } = {}
 ): Promise<EmailContext | undefined> {
   const conversationId = intercomConversationIdOfInvoice(invoice);
   if (!conversationId) return undefined;
@@ -42,6 +44,13 @@ export async function loadIntercomEmailContext(
   } catch (error) {
     if (error instanceof IntercomNotFoundError) {
       debug('Intercom conversation for the invoice was not found; continuing without it', { conversationId });
+      return undefined;
+    }
+    if (options.failOpen) {
+      debug('Intercom conversation could not be read; continuing without it because this run does not change the invoice', {
+        conversationId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return undefined;
     }
     throw error;
