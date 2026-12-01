@@ -6241,6 +6241,18 @@ describe('Workday utilities', () => {
       });
       const invoiceData = (request: any) => request.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
 
+      // An invoice-date fallback books today's date, and a due date earlier than that is never sent. The printed
+      // dates are fixed in 2026, so the clock is pinned before them or these tests fail once the calendar passes them.
+      beforeEach(() => {
+        jest.useFakeTimers({
+          now: new Date('2026-10-15T12:00:00Z'),
+          doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'performance'],
+        });
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
       it('sends the IBS 1026465 due date as ISO Due_Date_Override next to the ISO Invoice_Date', async () => {
         const mockClient = mockSoapClient();
         let capturedRequest: any;
