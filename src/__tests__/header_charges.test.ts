@@ -1,4 +1,5 @@
 import { applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines } from '../lib/header_charges.js';
+import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
@@ -803,13 +804,11 @@ describe('reinterpretSinglePriceLinesForCharges with a tax-inclusive price besid
   });
 
   it.each([
-    ['no printed subtotal', { lineSubtotal: null }],
     ['a subtotal that with tax is not the amount due', { lineSubtotal: { label: 'Before taxes', amount: '$600.00' } }],
     ['no header tax', { tax: undefined }],
     ['a cleared header tax', { taxCleared: true }],
     ['a withheld charge', { chargeWithheld: true }],
     ['a printed deposit, payment, or balance', { settlementPrinted: true }],
-    ['an unlabeled subtotal', { lineSubtotal: { label: '  ', amount: '$659.00' } }],
     ['an unreadable amount due', { amountDue: null }],
   ])('leaves the line alone with %s', (_name, overrides) => {
     const result = reinterpretSinglePriceLinesForCharges([mobileKangarooDisplayRow], { ...context, ...overrides });
@@ -843,6 +842,150 @@ describe('reinterpretSinglePriceLinesForCharges with a tax-inclusive price besid
     const withFreight = { ...context, freight: '$10.00', amountDue: '$723.37' };
     const lines = [{ ...mobileKangarooDisplayRow, unitCost: '$723.37', totalPrice: '$723.37' }];
     expect(reinterpretSinglePriceLinesForCharges(lines, withFreight).lines[0].totalPrice).toBe('$659.00');
+  });
+});
+
+describe('reinterpretSinglePriceLinesForCharges with a row total that already contains the header tax', () => {
+  const context = {
+    amountDue: taxInclusiveHeader.extractedAmountDue,
+    tax: taxInclusiveHeader.extractedTaxAmount,
+    taxLabel: taxInclusiveHeader.extractedTaxLabel,
+    lineSubtotal: taxInclusiveHeader.extractedLineSubtotal,
+    freightCleared: false,
+    taxCleared: false,
+    summaryChargesPlaceable: true,
+  };
+
+  it('books the amount before tax and keeps the tax once', () => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], context);
+
+    expect(result.lines).toEqual([taxInclusiveCorrectedRow]);
+    expect(result.note).toBe(
+      '"Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax. '
+      + 'Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to $1,000.00 (the amount before tax) and the tax is not counted twice. '
+      + 'If the invoice\'s amount due does not include this tax, set the line back to $1,082.50 and check the amount due.'
+    );
+    expect(chargeReconciliationMessages(reconcileSubmittedCharges(result.lines, { amountDue: '$1,082.50', tax: '$82.50' }))).toEqual([]);
+  });
+
+  it('works when no line subtotal is printed or the printed subtotal is the pre-tax amount', () => {
+    expect(reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, lineSubtotal: null }).lines).toEqual([taxInclusiveCorrectedRow]);
+    expect(reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, lineSubtotal: { label: ' ', amount: '$1,000.00' } }).lines).toEqual([taxInclusiveCorrectedRow]);
+  });
+
+  it('moves a unit cost that repeats the row total', () => {
+    const result = reinterpretSinglePriceLinesForCharges([{ ...taxInclusiveRow, quantity: 1, unitCost: '$1,082.50' }], context);
+    expect(result.lines).toEqual([{ ...taxInclusiveCorrectedRow, quantity: 1, unitCost: '$1,000.00' }]);
+  });
+
+  it('leaves the line alone when it already prints the amount before tax', () => {
+    const result = reinterpretSinglePriceLinesForCharges([preTaxRow], context);
+    expect(result.lines).toEqual([preTaxRow]);
+    expect(result.note).toBeUndefined();
+  });
+
+  it('leaves a pre-tax line alone when the tax is only in the totals block', () => {
+    const lines = [{ ...preTaxRow, totalPrice: '$250.00' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$270.63', tax: '$20.63', lineSubtotal: { label: 'Subtotal', amount: '$250.00' } });
+    expect(result.lines).toEqual(lines);
+    expect(result.note).toBeUndefined();
+  });
+
+  it.each([
+    ['no header tax', { tax: undefined }],
+    ['a zero header tax', { tax: '$0.00' }],
+    ['a cleared header tax', { taxCleared: true }],
+    ['a withheld charge', { chargeWithheld: true }],
+    ['a printed deposit, payment, or balance', { settlementPrinted: true }],
+    ['an unreadable amount due', { amountDue: null }],
+    ['an amount due the line does not match with the tax taken out', { amountDue: '$1,100.00' }],
+    ['a printed line total that fits neither reading', { lineSubtotal: { label: 'Subtotal', amount: '$900.00' } }],
+    ['a tax as large as the line', { tax: '$1,082.50' }],
+  ])('leaves the line alone with %s', (_name, overrides) => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, ...overrides });
+    expect(result.lines).toEqual([taxInclusiveRow]);
+    expect(result.note).toBeUndefined();
+  });
+
+  it.each([
+    ['a quantity above one', { quantity: 2 }],
+    ['a discounted row', { hasDiscount: true }],
+    ['a freight row', { description: 'Delivery' }],
+    ['a tax row', { description: 'Sales Tax' }],
+    ['a unit cost that is not the row total', { quantity: 1, unitCost: '$900.00' }],
+  ])('leaves %s alone', (_name, overrides) => {
+    const lines = [{ ...taxInclusiveRow, ...overrides }];
+    expect(reinterpretSinglePriceLinesForCharges(lines, context).lines).toEqual(lines);
+  });
+
+  it('leaves two priced lines alone', () => {
+    const lines = [taxInclusiveRow, { ...taxInclusiveRow, description: 'Cable', totalPrice: '$5.00' }];
+    expect(reinterpretSinglePriceLinesForCharges(lines, context).lines).toEqual(lines);
+  });
+
+  it('counts header freight in the reconciliation', () => {
+    const lines = [{ ...taxInclusiveRow, totalPrice: '$1,072.50' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, freight: '$10.00', lineSubtotal: null });
+    expect(result.lines[0].totalPrice).toBe('$990.00');
+  });
+
+  it('leaves the line alone when another tax row is printed, because the split of the row total is unknown', () => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], {
+      ...context,
+      tax: '$50.00',
+      printedTaxCharges: [{ label: 'Local Tax', amount: '$32.50' }],
+    });
+    expect(result.lines).toEqual([taxInclusiveRow]);
+    expect(result.note).toBeUndefined();
+  });
+
+  it.each([[null, true], [false, true], [true, false]])('with hasDiscount %s the row is %s to the reading', (hasDiscount, corrected) => {
+    const lines = [{ ...taxInclusiveRow, hasDiscount }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, context);
+    expect(result.lines).toEqual(corrected ? [{ ...taxInclusiveCorrectedRow, hasDiscount }] : lines);
+  });
+
+  it('keeps the printed row when an unpriced companion row is still among the lines (processors drop free rows first)', () => {
+    const lines = [taxInclusiveRow, { ...taxInclusiveRow, description: 'Included service', totalPrice: null }];
+    expect(reinterpretSinglePriceLinesForCharges(lines, context).lines).toEqual(lines);
+  });
+
+  it('names the other reading in the note, because a correct pre-tax line beside a misread amount due looks the same', () => {
+    const lines = [{ ...preTaxRow, totalPrice: '$1,000.00' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$1,000.00', lineSubtotal: null });
+    expect(result.lines[0].totalPrice).toBe('$917.50');
+    expect(result.note).toContain('If the invoice\'s amount due does not include this tax, set the line back to $1,000.00 and check the amount due.');
+  });
+
+  it.each([
+    ['Use Tax', false],
+    ['Consumer Use Tax', false],
+    ['Self-Assessed Tax', false],
+    ['Self-Assessed Sales Tax', false],
+    ['Consumer Sales Tax', false],
+    ['Sales and Use Tax', true],
+    ['Sales Tax', true],
+    ['Tax', true],
+  ])('with a tax labeled "%s" the reading applies: %s', (taxLabel, applies) => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, taxLabel });
+    expect(result.lines).toEqual(applies ? [taxInclusiveCorrectedRow] : [taxInclusiveRow]);
+  });
+
+  it('subtracts the tax in whole cents', () => {
+    const lines = [{ ...taxInclusiveRow, totalPrice: '$10.31' }];
+    const result = reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$10.31', tax: '$0.31', lineSubtotal: null });
+    expect(result.lines[0].totalPrice).toBe('$10.00');
+  });
+
+  it('prefers the printed pre-tax subtotal reading', () => {
+    const result = reinterpretSinglePriceLinesForCharges([taxInclusiveRow], { ...context, lineSubtotal: { label: 'Before taxes', amount: '$1,000.00' } });
+    expect(result.lines).toEqual([taxInclusiveCorrectedRow]);
+    expect(result.note).toContain('the printed subtotal plus tax equals it');
+  });
+
+  it('does not touch a payroll Taxes row, which stays a line with no header tax', () => {
+    const lines = [{ ...taxInclusiveRow, description: 'Taxes', totalPrice: '$500.00' }];
+    expect(reinterpretSinglePriceLinesForCharges(lines, { ...context, amountDue: '$500.00', tax: '$0.00', taxCleared: true, lineSubtotal: null }).lines).toEqual(lines);
   });
 });
 
