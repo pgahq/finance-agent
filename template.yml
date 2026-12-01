@@ -739,6 +739,8 @@ Resources:
       Environment:
         Variables:
           INVOICE_VALIDATION_FAILURES_TABLE_NAME: !Ref InvoiceValidationFailuresTable
+          INTERCOM_ACCESS_TOKEN: ssm:/finance-agent/intercom-access-token
+          INTERCOM_API_BASE_URL: https://api.intercom.io
       VpcConfig:
         SecurityGroupIds:
           - !Ref LambdaSecurityGroup
