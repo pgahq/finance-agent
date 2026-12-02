@@ -261,6 +261,24 @@ describe('invoice OCR pass', () => {
     expect(discounted.hasDiscount).toBe(true);
   });
 
+  it.each(['0.00', '$0.00', '0%', '0.0 %', '-', '($0.00)', ' '])('does not treat the zero discount cell %j as a discount', (printed) => {
+    const [row] = normalizeInvoiceOcrResult({
+      ...ocrResponse,
+      extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], lineDiscount: printed }],
+    }).extractedInvoiceLines ?? [];
+
+    expect(row.hasDiscount).toBeNull();
+  });
+
+  it.each(['Promo', 'Discounted', '5% off', '-$20.00'])('treats %j as a printed discount', (printed) => {
+    const [row] = normalizeInvoiceOcrResult({
+      ...ocrResponse,
+      extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], lineDiscount: printed }],
+    }).extractedInvoiceLines ?? [];
+
+    expect(row.hasDiscount).toBe(true);
+  });
+
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
     const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
     const jsonSchema = await zodSchema(InvoiceOcrSchema).jsonSchema;

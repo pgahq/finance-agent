@@ -215,6 +215,13 @@ export function normalizePrintedDate(value: string | null | undefined, options: 
 
 // A pay application's retainage is read as one of the printed payment rows (a deduction from the contract total), then split out here.
 
+// A zero figure ("0.00", "$0.00", "0%", "-") is an empty Discount column, not a discount; a marker with no figure
+// ("Promo", "Discounted") still is one.
+function printsDiscount(lineDiscount: string | null | undefined): boolean {
+  const text = lineDiscount?.trim();
+  return Boolean(text) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
+}
+
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {
   const {
     printedSupplier, printedBillTo, extractedPaymentTerms, extractedInvoiceLines, extractedOtherCharges, extractedSummaryCharges,
@@ -263,7 +270,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedInvoiceLines: extractedInvoiceLines.length
       ? extractedInvoiceLines.map((line) => ({
         ...nullableTextFields(line),
-        hasDiscount: line.lineDiscount?.trim() ? true : null,
+        hasDiscount: printsDiscount(line.lineDiscount) ? true : null,
         description: line.description,
         descriptionCells: line.descriptionCells.length ? line.descriptionCells : null,
       }))
@@ -464,7 +471,7 @@ Extract the individual line items from the invoice document. A retainage or rete
    - **Quantity**: The quantity ordered/delivered when \`invoiceLineQuantityDisplayed\` is true and a value is shown. When \`invoiceLineQuantityDisplayed\` is false, leave quantity **null** on every line — do not infer quantity from unit cost and total.
    - **Unit Cost**: The price per unit only when a unit price is printed (a unit-price / rate column or per-unit value). When it is not stated, leave unitCost **null** — do not compute it from quantity and total.
    - **Total Price**: The total/extended price for the line (if stated). When the row prints its amount, its tax, and a row total in separate columns, return the amount BEFORE tax, never the row total that already includes the tax. For example, a row printing \`Amount 100.00\`, \`Tax 8.25\`, and \`Item Total 108.25\` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25". The tax is counted once, as the invoice tax, and is never also part of a line. A payroll \`Taxes\` row that is itself a line item is not this case. When the row prints a discount (a percentage or amount off), \`totalPrice\` is the amount AFTER that row's discount, the amount the row adds to the invoice subtotal, never the list price or a struck-through price before the discount. \`unitCost\` stays the printed unit price. A row that bills nothing after its discount is \`$0.00\`, and it stays a row. Never return the discount as its own negative row. For example, a row printing Qty 10, Unit price $100.00, a list amount of $1,000.00, 20% off, and a discounted amount of $800.00 must return quantity 10, unitCost "$100.00", totalPrice "$800.00", lineDiscount "20%".
-   - **Line Discount**: \`lineDiscount\` is the discount the row itself prints, copied as printed, either an amount ("-$200.00") or a percentage ("20%"). Return an empty string when the row prints no discount. Never compute it from the amounts, and never put a discount printed only in the totals block here.
+   - **Line Discount**: \`lineDiscount\` is what the row itself prints as a discount, copied as printed: an amount ("-$200.00") or a percentage ("20%"). When the row shows a discount marker with no figure (a struck-through list price, "Promo", "Discounted"), copy the marker text. Return an empty string when the row prints no discount, including when a Discount column is present but prints a zero ("0.00", "$0.00", "0%", "-"). Never compute it from the amounts, and never put a discount printed only in the totals block here.
    - **Section Label**: The heading the row is printed under, such as a date and event name ("Wednesday, November 4, 2026 - Awards Event Enhancements"). Empty string when the row has no heading. It is not part of the description.
    - **Table Number**: Which table on the document the row came from, numbered 1, 2, 3... in document order. Some invoices print the same charges in more than one table, for example an hourly line-item table and a monthly summary or remittance table that restates it. When you extract rows from more than one table, give each table its own number so code can tell a restated table from the original. Rows printed under different date or section headings in the same table share one table number. Use 1 when the document has one line-item table.
 
