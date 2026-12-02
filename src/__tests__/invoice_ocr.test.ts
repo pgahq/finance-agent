@@ -157,7 +157,6 @@ const ocrResponse: InvoiceOcrResponse = {
     quantity: 14,
     unitCost: '$110.00',
     totalPrice: '$1,540.00',
-    hasDiscount: null,
     lineDiscount: '',
     tableNumber: 1,
     sectionLabel: '',
@@ -247,17 +246,19 @@ describe('invoice OCR pass', () => {
     expect(invoiceOcrPrompt).toContain('A discount printed on a line-table row');
   });
 
-  it('turns an empty lineDiscount back into null and keeps a printed one', () => {
+  it('turns an empty lineDiscount back into null, and a printed one sets hasDiscount', () => {
     const [plain, discounted] = normalizeInvoiceOcrResult({
       ...ocrResponse,
       extractedInvoiceLines: [
         { ...ocrResponse.extractedInvoiceLines[0], lineDiscount: '' },
-        { ...ocrResponse.extractedInvoiceLines[0], hasDiscount: true, lineDiscount: '20%' },
+        { ...ocrResponse.extractedInvoiceLines[0], lineDiscount: '20%' },
       ],
     }).extractedInvoiceLines ?? [];
 
     expect(plain.lineDiscount).toBeNull();
+    expect(plain.hasDiscount).toBeNull();
     expect(discounted.lineDiscount).toBe('20%');
+    expect(discounted.hasDiscount).toBe(true);
   });
 
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
@@ -278,7 +279,7 @@ describe('invoice OCR pass', () => {
     walk(jsonSchema);
 
     expect(unions).toBeLessThanOrEqual(16);
-    expect(unions).toBe(3);
+    expect(unions).toBe(2);
     expect(optional).toBeLessThanOrEqual(24);
     expect(optional).toBe(0);
     expect((jsonSchema as any).properties.extractedDueDate).toMatchObject({ type: 'string' });
@@ -504,7 +505,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('does not read again when a row prints a net-of-discount total', async () => {
-        const discounted = productionRows.map((row, index) => (index === 0 ? { ...row, hasDiscount: true } : row));
+        const discounted = productionRows.map((row, index) => (index === 0 ? { ...row, lineDiscount: '10%' } : row));
         mockGetAiResponse.mockResolvedValueOnce(responseWith(discounted));
 
         await extractInvoiceDocuments([pdf]);
@@ -670,7 +671,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('reads again on a rental row that prints a discounted total, since the amount due still decides', async () => {
-        const discounted = supin472108ProductionRows.map((row, index) => (index === 1 ? { ...row, hasDiscount: true } : row));
+        const discounted = supin472108ProductionRows.map((row, index) => (index === 1 ? { ...row, lineDiscount: '10%' } : row));
         mockGetAiResponse
           .mockResolvedValueOnce(responseFor(discounted))
           .mockResolvedValueOnce(responseFor([...discounted, supin472108DeliveryRow, supin472108PickupRow]));

@@ -6,8 +6,9 @@ const enrichment = InvoiceEnrichmentSchema.shape;
 const extractedLine = enrichment.extractedInvoiceLines.unwrap().element.shape;
 
 // Anthropic structured outputs allow at most 16 union-typed (nullable) and 24 optional parameters, and no numeric
-// bounds. Text fields are therefore required strings where an empty string means "not printed"; only quantity,
-// hasDiscount and tableNumber stay nullable. normalizeInvoiceOcrResult turns empty values back into null.
+// bounds. Text fields are therefore required strings where an empty string means "not printed"; only quantity
+// and tableNumber stay nullable. normalizeInvoiceOcrResult turns empty values back into null. The row schema has no
+// hasDiscount: a non-empty lineDiscount sets it (one more field overflows the compiled grammar, SUPIN-477266).
 function printedText(field: z.ZodType): z.ZodString {
   return z.string().describe(`${field.description ?? ''} Return an empty string instead of null when it is not printed.`);
 }
@@ -24,7 +25,6 @@ const ocrInvoiceLine = z.object({
   quantity: extractedLine.quantity,
   unitCost: printedText(extractedLine.unitCost),
   totalPrice: printedText(extractedLine.totalPrice),
-  hasDiscount: extractedLine.hasDiscount,
   lineDiscount: printedText(extractedLine.lineDiscount),
   tableNumber: z.number().nullable().describe(`${extractedLine.tableNumber.description ?? ''} Whole numbers only.`),
   sectionLabel: printedText(extractedLine.sectionLabel),
@@ -117,6 +117,8 @@ export interface InvoiceOcrSummaryCharge {
   amount: string | null;
 }
 type InvoiceOcrLine = Omit<NullableText<InvoiceOcrResponse['extractedInvoiceLines'][number]>, 'description' | 'descriptionCells'> & {
+  /** True when the row prints a discount (a non-empty lineDiscount), else null. */
+  hasDiscount: boolean | null;
   description: string;
   descriptionCells: string[] | null;
 };
@@ -261,6 +263,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedInvoiceLines: extractedInvoiceLines.length
       ? extractedInvoiceLines.map((line) => ({
         ...nullableTextFields(line),
+        hasDiscount: line.lineDiscount.trim() ? true : null,
         description: line.description,
         descriptionCells: line.descriptionCells.length ? line.descriptionCells : null,
       }))
@@ -270,7 +273,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
 
 export const invoiceOcrPrompt = `You read supplier invoice documents (PDFs and images) and extract what is printed on them. You have no tools and no access to Workday. Do not guess Workday IDs, suppliers, or companies. A separate step matches the supplier and company and codes the invoice from your output, so report every printed detail that helps identify the supplier and the bill-to company.
 
-For any text field that is not printed on the document, return an empty string; return an empty array when there are no lines or description cells. Only quantity, hasDiscount, and tableNumber take null. Where a rule below says to omit a field or leave it null, use the empty value instead. Do not guess.
+For any text field that is not printed on the document, return an empty string; return an empty array when there are no lines or description cells. Only quantity and tableNumber take null. Where a rule below says to omit a field or leave it null, use the empty value instead. Do not guess.
 
 ---
 
@@ -461,7 +464,7 @@ Extract the individual line items from the invoice document. A retainage or rete
    - **Quantity**: The quantity ordered/delivered when \`invoiceLineQuantityDisplayed\` is true and a value is shown. When \`invoiceLineQuantityDisplayed\` is false, leave quantity **null** on every line — do not infer quantity from unit cost and total.
    - **Unit Cost**: The price per unit only when a unit price is printed (a unit-price / rate column or per-unit value). When it is not stated, leave unitCost **null** — do not compute it from quantity and total.
    - **Total Price**: The total/extended price for the line (if stated). When the row prints its amount, its tax, and a row total in separate columns, return the amount BEFORE tax, never the row total that already includes the tax. For example, a row printing \`Amount 100.00\`, \`Tax 8.25\`, and \`Item Total 108.25\` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25". The tax is counted once, as the invoice tax, and is never also part of a line. A payroll \`Taxes\` row that is itself a line item is not this case. When the row prints a discount (a percentage or amount off), \`totalPrice\` is the amount AFTER that row's discount, the amount the row adds to the invoice subtotal, never the list price or a struck-through price before the discount. \`unitCost\` stays the printed unit price. A row that bills nothing after its discount is \`$0.00\`, and it stays a row. Never return the discount as its own negative row. For example, a row printing Qty 10, Unit price $100.00, a list amount of $1,000.00, 20% off, and a discounted amount of $800.00 must return quantity 10, unitCost "$100.00", totalPrice "$800.00", hasDiscount true, lineDiscount "20%".
-   - **Line Discount**: \`lineDiscount\` is the discount the row itself prints, copied as printed, either an amount ("-$200.00") or a percentage ("20%"). Set \`hasDiscount\` true whenever it is non-empty. Return an empty string when the row prints no discount. Never compute it from the amounts, and never put a discount printed only in the totals block here.
+   - **Line Discount**: \`lineDiscount\` is the discount the row itself prints, copied as printed, either an amount ("-$200.00") or a percentage ("20%"). Return an empty string when the row prints no discount. Never compute it from the amounts, and never put a discount printed only in the totals block here.
    - **Section Label**: The heading the row is printed under, such as a date and event name ("Wednesday, November 4, 2026 - Awards Event Enhancements"). Empty string when the row has no heading. It is not part of the description.
    - **Table Number**: Which table on the document the row came from, numbered 1, 2, 3... in document order. Some invoices print the same charges in more than one table, for example an hourly line-item table and a monthly summary or remittance table that restates it. When you extract rows from more than one table, give each table its own number so code can tell a restated table from the original. Rows printed under different date or section headings in the same table share one table number. Use 1 when the document has one line-item table.
 
