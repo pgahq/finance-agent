@@ -6,8 +6,9 @@ const enrichment = InvoiceEnrichmentSchema.shape;
 const extractedLine = enrichment.extractedInvoiceLines.unwrap().element.shape;
 
 // Anthropic structured outputs allow at most 16 union-typed (nullable) and 24 optional parameters, and no numeric
-// bounds. Text fields are therefore required strings where an empty string means "not printed"; only quantity,
-// hasDiscount and tableNumber stay nullable. normalizeInvoiceOcrResult turns empty values back into null.
+// bounds. Text fields are therefore required strings where an empty string means "not printed"; only quantity
+// and tableNumber stay nullable. normalizeInvoiceOcrResult turns empty values back into null. The row schema has no
+// hasDiscount: a non-empty lineDiscount sets it (one more field overflows the compiled grammar, SUPIN-477266).
 function printedText(field: z.ZodType): z.ZodString {
   return z.string().describe(`${field.description ?? ''} Return an empty string instead of null when it is not printed.`);
 }
@@ -24,7 +25,7 @@ const ocrInvoiceLine = z.object({
   quantity: extractedLine.quantity,
   unitCost: printedText(extractedLine.unitCost),
   totalPrice: printedText(extractedLine.totalPrice),
-  hasDiscount: extractedLine.hasDiscount,
+  lineDiscount: printedText(extractedLine.lineDiscount),
   tableNumber: z.number().nullable().describe(`${extractedLine.tableNumber.description ?? ''} Whole numbers only.`),
   sectionLabel: printedText(extractedLine.sectionLabel),
 });
@@ -62,7 +63,7 @@ export const InvoiceOcrSchema = z.object({
   extractedLineSubtotal: z.object({
     label: z.string().describe('The exact printed label of the line-table total (e.g. "Total Cost of Contracted Services", "Sub Total").'),
     amount: z.string().describe('The amount as printed (e.g. "$38,255.00").'),
-  }).describe('The total the document prints for all of its line-table rows, before freight, tax, discounts, and any deposit or payment. On a construction pay application (AIA G702) it is the "Total Completed and Stored to Date" figure instead. A "Subtotal" column that adds the tax of each row to its amount is not this total. Use empty strings when none is printed.'),
+  }).describe('The total the document prints for all of its line-table rows, before freight, tax, discounts printed in the totals block, and any deposit or payment. When the rows print their own discounts, it is the printed total of the rows after those discounts. On a construction pay application (AIA G702) it is the "Total Completed and Stored to Date" figure instead. A "Subtotal" column that adds the tax of each row to its amount is not this total. Use empty strings when none is printed.'),
   extractedPartialPayment: z.object({
     label: z.string().describe('The exact printed label of the deposit or advance-payment row (e.g. "Advance Deposit Due").'),
     percent: z.string().describe('The percentage printed for the deposit (e.g. "90%"). Empty string when none is printed.'),
@@ -116,6 +117,8 @@ export interface InvoiceOcrSummaryCharge {
   amount: string | null;
 }
 type InvoiceOcrLine = Omit<NullableText<InvoiceOcrResponse['extractedInvoiceLines'][number]>, 'description' | 'descriptionCells'> & {
+  /** True when the row prints a discount (a non-empty lineDiscount), else null. */
+  hasDiscount: boolean | null;
   description: string;
   descriptionCells: string[] | null;
 };
@@ -212,6 +215,13 @@ export function normalizePrintedDate(value: string | null | undefined, options: 
 
 // A pay application's retainage is read as one of the printed payment rows (a deduction from the contract total), then split out here.
 
+// A zero figure ("0.00", "$0.00", "0%", "-") is an empty Discount column, not a discount; a marker with no figure
+// ("Promo", "Discounted") still is one.
+function printsDiscount(lineDiscount: string | null | undefined): boolean {
+  const text = lineDiscount?.trim();
+  return Boolean(text) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
+}
+
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {
   const {
     printedSupplier, printedBillTo, extractedPaymentTerms, extractedInvoiceLines, extractedOtherCharges, extractedSummaryCharges,
@@ -260,6 +270,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedInvoiceLines: extractedInvoiceLines.length
       ? extractedInvoiceLines.map((line) => ({
         ...nullableTextFields(line),
+        hasDiscount: printsDiscount(line.lineDiscount) ? true : null,
         description: line.description,
         descriptionCells: line.descriptionCells.length ? line.descriptionCells : null,
       }))
@@ -269,7 +280,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
 
 export const invoiceOcrPrompt = `You read supplier invoice documents (PDFs and images) and extract what is printed on them. You have no tools and no access to Workday. Do not guess Workday IDs, suppliers, or companies. A separate step matches the supplier and company and codes the invoice from your output, so report every printed detail that helps identify the supplier and the bill-to company.
 
-For any text field that is not printed on the document, return an empty string; return an empty array when there are no lines or description cells. Only quantity, hasDiscount, and tableNumber take null. Where a rule below says to omit a field or leave it null, use the empty value instead. Do not guess.
+For any text field that is not printed on the document, return an empty string; return an empty array when there are no lines or description cells. Only quantity and tableNumber take null. Where a rule below says to omit a field or leave it null, use the empty value instead. Do not guess.
 
 ---
 
@@ -322,7 +333,7 @@ Also populate \`extractedCurrency\` with the ISO 4217 code of the currency the i
 
 ## Part 4.5: Line Total and Deposits
 
-Populate \`extractedLineSubtotal\` with the total the document prints for all of its line-table rows (a construction pay application is the exception described below), before freight, tax, discounts, and any deposit or payment, using its exact printed label (for example "Total Cost of Contracted Services" or "Sub Total"). Return empty strings when the document prints no such total. A "Subtotal" column that adds each row's tax to its amount (the row total, tax included) is not the line total: report the pre-tax total when the document prints one, and empty strings when it does not. A document can print several subtotals, one per section and also a combined one that covers only some of the rows. Report the combined total of the line table, even when it leaves a separately printed row out. For example, an invoice with "Rental Subtotal $3,067.00", "Sales/Misc Subtotal $680.88", and "Agreement Subtotal $3,591.67", where a separately printed "Fuel" row of $156.21 follows the Agreement Subtotal, must return extractedLineSubtotal { label: "Agreement Subtotal", amount: "$3,591.67" }. When the document prints only per-section subtotals and no combined total, return empty strings; never add section subtotals together. Extract every row of every section whether or not the reported total includes it.
+Populate \`extractedLineSubtotal\` with the total the document prints for all of its line-table rows (a construction pay application is the exception described below), before freight, tax, discounts, and any deposit or payment, using its exact printed label (for example "Total Cost of Contracted Services" or "Sub Total"). Return empty strings when the document prints no such total. A "Subtotal" column that adds each row's tax to its amount (the row total, tax included) is not the line total: report the pre-tax total when the document prints one, and empty strings when it does not. When rows print their own discounts, the line total is the printed total of the rows after those discounts (the sum of the discounted row amounts), as printed. A document can print several subtotals, one per section and also a combined one that covers only some of the rows. Report the combined total of the line table, even when it leaves a separately printed row out. For example, an invoice with "Rental Subtotal $3,067.00", "Sales/Misc Subtotal $680.88", and "Agreement Subtotal $3,591.67", where a separately printed "Fuel" row of $156.21 follows the Agreement Subtotal, must return extractedLineSubtotal { label: "Agreement Subtotal", amount: "$3,591.67" }. When the document prints only per-section subtotals and no combined total, return empty strings; never add section subtotals together. Extract every row of every section whether or not the reported total includes it.
 
 When the invoice bills a deposit, advance, or partial payment instead of the full contract total, populate \`extractedPartialPayment\` with the printed label of the deposit row, the percentage when one is printed (for example "90%"), and the deposit amount as printed. For example, an invoice with Total Cost of Contracted Services $38,255.00, Deposit Required Upon Signing 90%, and Advance Deposit Due $34,429.50 must return extractedLineSubtotal { label: "Total Cost of Contracted Services", amount: "$38,255.00" }, extractedPartialPayment { label: "Advance Deposit Due", percent: "90%", amount: "$34,429.50" }, and extractedAmountDue "$34,429.50". Never compute an amount from a percentage. Leave extractedPartialPayment empty for a final invoice that only shows a deposit already paid ("Less deposit paid"), for retainers, and for ordinary invoices.
 
@@ -379,6 +390,7 @@ Many invoices print priced rows in the totals block (next to Sub Total and Total
 - Copy the label exactly as printed.
 - Copy the amount exactly as printed, keeping a minus sign or parentheses when they are printed ("-$13.80", "($13.80)"). Do not add a minus sign that is not printed.
 - If only a rate is printed (for example "Discount 10%") and no amount, list the row with an empty amount. Never compute an amount from a rate.
+- A discount printed on a line-table row (a percentage or amount beside that row) belongs to that row (Part 9, Total Price and Line Discount), never here. Only a discount printed on its own in the totals block, tied to no row, is listed here.
 - A row printed in the line table belongs in \`extractedInvoiceLines\`, not here. Do not list a totals-block row that only restates a line already in the line table.
 - For example, an invoice with Merchandise $282.50, Decoration $5.00, Sub Total $287.50, S&H $25.18, and Total $312.68 must return extractedFreightAmount "$25.18" and extractedSummaryCharges [{ label: "Decoration", amount: "$5.00" }].
 - If there is no such row, return an empty array.
@@ -458,7 +470,8 @@ Extract the individual line items from the invoice document. A retainage or rete
    - **Description**: Concatenate those cells with \` - \`. Do not summarize, paraphrase, or drop a name, SKU, or activity in favor of a shorter category. The terse 1-sentence summary belongs in memo later, not here. Do not include quantity, rate/unit price, amount/extended, tax, or freight. Do not include PO, account, job, customer ID, or header billing/service-period values — those are extracted separately. A date **on the row** that identifies the work may be included; header service dates must not be copied onto every line. Example: Activity \`Ryan Poland\` + Description \`Project Management\` → descriptionCells \`["Ryan Poland", "Project Management"]\` and description \`Ryan Poland - Project Management\`.
    - **Quantity**: The quantity ordered/delivered when \`invoiceLineQuantityDisplayed\` is true and a value is shown. When \`invoiceLineQuantityDisplayed\` is false, leave quantity **null** on every line — do not infer quantity from unit cost and total.
    - **Unit Cost**: The price per unit only when a unit price is printed (a unit-price / rate column or per-unit value). When it is not stated, leave unitCost **null** — do not compute it from quantity and total.
-   - **Total Price**: The total/extended price for the line (if stated). When the row prints its amount, its tax, and a row total in separate columns, return the amount BEFORE tax, never the row total that already includes the tax. For example, a row printing \`Amount 100.00\`, \`Tax 8.25\`, and \`Item Total 108.25\` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25". The tax is counted once, as the invoice tax, and is never also part of a line. A payroll \`Taxes\` row that is itself a line item is not this case.
+   - **Total Price**: The total/extended price for the line (if stated). When the row prints its amount, its tax, and a row total in separate columns, return the amount BEFORE tax, never the row total that already includes the tax. For example, a row printing \`Amount 100.00\`, \`Tax 8.25\`, and \`Item Total 108.25\` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25". The tax is counted once, as the invoice tax, and is never also part of a line. A payroll \`Taxes\` row that is itself a line item is not this case. When the row prints a discount (a percentage or amount off), \`totalPrice\` is the amount AFTER that row's discount, the amount the row adds to the invoice subtotal, never the list price or a struck-through price before the discount. \`unitCost\` stays the printed unit price. A row that bills nothing after its discount is \`$0.00\`, and it stays a row. Never return the discount as its own negative row. For example, a row printing Qty 10, Unit price $100.00, a list amount of $1,000.00, 20% off, and a discounted amount of $800.00 must return quantity 10, unitCost "$100.00", totalPrice "$800.00", lineDiscount "20%".
+   - **Line Discount**: \`lineDiscount\` is what the row itself prints as a discount, copied as printed: an amount ("-$200.00") or a percentage ("20%"). When the row shows a discount marker with no figure (a struck-through list price, "Promo", "Discounted"), copy the marker text. Return an empty string when the row prints no discount, including when a Discount column is present but prints a zero ("0.00", "$0.00", "0%", "-"). Never compute it from the amounts, and never put a discount printed only in the totals block here.
    - **Section Label**: The heading the row is printed under, such as a date and event name ("Wednesday, November 4, 2026 - Awards Event Enhancements"). Empty string when the row has no heading. It is not part of the description.
    - **Table Number**: Which table on the document the row came from, numbered 1, 2, 3... in document order. Some invoices print the same charges in more than one table, for example an hourly line-item table and a monthly summary or remittance table that restates it. When you extract rows from more than one table, give each table its own number so code can tell a restated table from the original. Rows printed under different date or section headings in the same table share one table number. Use 1 when the document has one line-item table.
 
