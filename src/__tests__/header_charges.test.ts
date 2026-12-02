@@ -1785,6 +1785,27 @@ describe('applyPrintedLineDiscounts', () => {
     expect(totals(result.lines)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
   });
 
+  it.each([
+    ['a discount phrase', 'Discount: -$200.00', ['800.00', '$0.00', '225.00', '$200.00']],
+    ['the word percent', '20 percent off', ['800.00', '$0.00', '225.00', '$200.00']],
+  ])('reads %s on the first row', (_name, printed, expected) => {
+    const rows = acmeListRows.map((row, index) => (index === 2 ? { ...row, lineDiscount: '10%' } : index === 0 ? { ...row, lineDiscount: printed } : row));
+
+    expect(totals(applyPrintedLineDiscounts(rows, input).lines)).toEqual(expected);
+  });
+
+  it.each([
+    ['prose around the amount', 'special pricing -$200.00 subject to renewal'],
+    ['an amount and a percentage together', '20% off (-$200.00)'],
+    ['an unbalanced parenthesis', '($200.00'],
+    ['two amounts', 'list $1,000.00 less $200.00'],
+    ['a trailing plus sign', '+$200.00 off'],
+  ])('leaves every row as read for %s', (_name, printed) => {
+    const rows = acmeListRows.map((row, index) => (index === 0 ? { ...row, lineDiscount: printed } : row));
+
+    expect(applyPrintedLineDiscounts(rows, input).lines).toBe(rows);
+  });
+
   it('keeps a $0.00 row and a row with no discount exactly as read', () => {
     const result = applyPrintedLineDiscounts(acmeListRows, input);
 

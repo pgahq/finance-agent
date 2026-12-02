@@ -754,14 +754,22 @@ type PrintedLineDiscount = { kind: 'amount'; cents: number } | { kind: 'percent'
 function parsePrintedLineDiscount(raw: string | null | undefined): PrintedLineDiscount | undefined {
   const text = raw?.trim();
   if (!text) return undefined;
-  const amounts = [...text.matchAll(/\$\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?/g)];
-  const percents = [...text.matchAll(/(\d+(?:\.\d+)?)\s*%/g)];
+  const amountPattern = /\$\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?/g;
+  const percentPattern = /(\d+(?:\.\d+)?)\s*(?:%|percent\b)/gi;
+  const amounts = [...text.matchAll(amountPattern)];
+  const percents = [...text.matchAll(percentPattern)];
   const centsOf = (whole: string, fraction: string | undefined) => toCents(Number(`${whole.replace(/,/g, '')}.${fraction ?? '0'}`));
-  if (amounts.length === 1) return { kind: 'amount', cents: centsOf(amounts[0][1], amounts[0][2]) };
-  if (amounts.length > 1) return undefined;
-  if (percents.length === 1) return { kind: 'percent', basisPoints: Math.round(Number(percents[0][1]) * 100) };
-  if (percents.length > 1) return undefined;
-  const bare = text.match(/^[-\u2212(]?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\)?$/);
+  if (amounts.length + percents.length === 1) {
+    // Only a plain discount phrase around the one figure ("-$200.00", "($25.00)", "Discount: $25.00", "5% off") counts.
+    const rest = text.replace(amountPattern, ' ').replace(percentPattern, ' ');
+    const opens = (text.match(/\(/g) ?? []).length;
+    const closes = (text.match(/\)/g) ?? []).length;
+    if (opens !== closes || !/^[\s\-\u2212():]*(?:(?:discount|off|less)\b[\s\-\u2212():]*)*$/i.test(rest)) return undefined;
+    if (amounts.length === 1) return { kind: 'amount', cents: centsOf(amounts[0][1], amounts[0][2]) };
+    return { kind: 'percent', basisPoints: Math.round(Number(percents[0][1]) * 100) };
+  }
+  if (amounts.length + percents.length > 1) return undefined;
+  const bare = text.match(/^(?:[-\u2212]\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?$/) ?? text.match(/^\(\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*\)$/);
   return bare ? { kind: 'amount', cents: centsOf(bare[1], bare[2]) } : undefined;
 }
 

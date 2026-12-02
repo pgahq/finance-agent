@@ -130,7 +130,7 @@ export const InvoiceEnrichmentSchema = z.object({
   extractedLineSubtotal: z.object({
     label: z.string().describe('The exact printed label of the line-table total (e.g. "Total Cost of Contracted Services", "Sub Total").'),
     amount: z.string().describe('The amount as printed (e.g. "$38,255.00").'),
-  }).nullable().optional().describe('The total the document prints for all of its line-table rows, before freight, tax, discounts, and any deposit or payment. Null when none is printed.'),
+  }).nullable().optional().describe('The total the document prints for all of its line-table rows, before freight, tax, discounts printed in the totals block, and any deposit or payment. When the rows print their own discounts, it is the printed total of the rows after those discounts. Null when none is printed.'),
 
   extractedPartialPayment: z.object({
     label: z.string().describe('The exact printed label of the deposit or advance-payment row (e.g. "Advance Deposit Due").'),
