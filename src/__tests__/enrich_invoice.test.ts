@@ -1696,7 +1696,7 @@ describe('enrich_invoice', () => {
     await expect(processor(mockEvent as any)).resolves.not.toThrow();
 
     expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([
-      { description: 'Widgets', descriptionCells: null, quantity: 2, unitCost: '50.00', totalPrice: '100.00', hasDiscount: false }
+      { description: 'Widgets', descriptionCells: null, quantity: 2, unitCost: '50.00', totalPrice: '100.00', hasDiscount: null }
     ]);
     expect(submitSupplierInvoiceUpdate).toHaveBeenCalledWith(
       expect.anything(),

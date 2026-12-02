@@ -263,7 +263,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedInvoiceLines: extractedInvoiceLines.length
       ? extractedInvoiceLines.map((line) => ({
         ...nullableTextFields(line),
-        hasDiscount: line.lineDiscount.trim() ? true : null,
+        hasDiscount: line.lineDiscount?.trim() ? true : null,
         description: line.description,
         descriptionCells: line.descriptionCells.length ? line.descriptionCells : null,
       }))

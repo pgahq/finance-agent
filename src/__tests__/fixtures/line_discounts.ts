@@ -20,7 +20,7 @@ function row(description: string, quantity: number, unitCost: string, totalPrice
 /** What OCR returns when it follows the prompt: each discounted row carries the amount after its discount. */
 export const acmeNetRows: Row[] = [
   row('Platform Seats (Pro)', 10, '$100.00', '$800.00', true, '20%'),
-  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, ''),
+  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, '100% off'),
   row('Messages Sent - Next 501 to 1,000', 500, '$0.50', '$225.00', true, '10%'),
   row('Support Add-on', 1, '$200.00', '$200.00', false, ''),
 ];
@@ -28,7 +28,7 @@ export const acmeNetRows: Row[] = [
 /** What OCR returned for SUPIN-477266: the list amount (quantity x unit price) beside a printed discount. */
 export const acmeListRows: Row[] = [
   row('Platform Seats (Pro)', 10, '$100.00', '$1,000.00', true, '20%'),
-  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, ''),
+  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, '100% off'),
   row('Messages Sent - Next 501 to 1,000', 500, '$0.50', '$250.00', true, '10%'),
   row('Support Add-on', 1, '$200.00', '$200.00', false, ''),
 ];
@@ -36,7 +36,7 @@ export const acmeListRows: Row[] = [
 /** The same list rows with the discount printed as an amount. */
 export const acmeListRowsWithAmounts: Row[] = [
   row('Platform Seats (Pro)', 10, '$100.00', '$1,000.00', true, '-$200.00'),
-  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, ''),
+  row('Messages Sent - First 500', 500, '$0.00', '$0.00', true, '100% off'),
   row('Messages Sent - Next 501 to 1,000', 500, '$0.50', '$250.00', true, '($25.00)'),
   row('Support Add-on', 1, '$200.00', '$200.00', false, ''),
 ];
