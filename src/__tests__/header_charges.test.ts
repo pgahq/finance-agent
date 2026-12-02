@@ -1,10 +1,11 @@
-import { applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines } from '../lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines } from '../lib/header_charges.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 import { chargeReconciliationMessages, prepareInvoiceCharges, reconcileSubmittedCharges, removeFreeRows, type FinalInvoiceLine } from '../lib/invoice_lines.js';
 import { supin477515Detail, supin477515Header, supin477515Rows, supin477515Tax } from './fixtures/supin_477515.js';
+import { acmeCityTax, acmeHeader, acmeListRows, acmeListRowsWithAmounts, acmeNetRows } from './fixtures/line_discounts.js';
 import { supin477265CityTax, supin477265FlatFeeDescriptions, supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 
 // SUPIN-467011: two lines, Sales Tax $28.26, a printed EnvChg tax row of $17.00, amount due $387.76.
@@ -1754,5 +1755,127 @@ describe('deriveTaxFromPrintedRate', () => {
 
   it('reads a rate with a leading text and a space before the percent sign', () => {
     expect(derive({ rate: 'TAX (5 %)' }).taxAmount).toBe('5.00');
+  });
+});
+
+describe('applyPrintedLineDiscounts', () => {
+  const input = {
+    lineSubtotal: acmeHeader.extractedLineSubtotal,
+    amountDue: acmeHeader.extractedAmountDue,
+    tax: acmeHeader.extractedTaxAmount,
+    taxLabel: acmeHeader.extractedTaxLabel,
+    printedTaxCharges: [acmeCityTax],
+  };
+  const totals = (lines: Array<{ totalPrice?: string | null }>) => lines.map(line => line.totalPrice);
+
+  it('books list-priced rows at their discounted amounts when that makes them equal the printed subtotal', () => {
+    const result = applyPrintedLineDiscounts(acmeListRows, input);
+
+    expect(totals(result.lines)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+    expect(result.lines[0]).toMatchObject({ quantity: 10, unitCost: '$100.00', hasDiscount: true, lineDiscount: '20%' });
+    expect(result.note).toBe(
+      'Booked 2 rows at the discounted amount the invoice prints a discount on, not the list price: list $1,250.00 less discounts $225.00 is $1,025.00. '
+      + 'With them the lines total $1,225.00, which equals the printed "Subtotal" $1,225.00.'
+    );
+  });
+
+  it('reads a discount printed as an amount, with a minus sign or in parentheses', () => {
+    const result = applyPrintedLineDiscounts(acmeListRowsWithAmounts, input);
+
+    expect(totals(result.lines)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+  });
+
+  it('keeps a $0.00 row and a row with no discount exactly as read', () => {
+    const result = applyPrintedLineDiscounts(acmeListRows, input);
+
+    expect(result.lines[1]).toBe(acmeListRows[1]);
+    expect(result.lines[3]).toBe(acmeListRows[3]);
+  });
+
+  it('leaves rows that already carry the discounted amount alone', () => {
+    const result = applyPrintedLineDiscounts(acmeNetRows, input);
+
+    expect(result.lines).toBe(acmeNetRows);
+    expect(result.note).toBeUndefined();
+  });
+
+  it('falls back to the amount due less freight, tax, and every printed tax row without a printed subtotal', () => {
+    const result = applyPrintedLineDiscounts(acmeListRows, { ...input, lineSubtotal: null });
+
+    expect(totals(result.lines)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+    expect(result.note).toContain('equals the amount due less freight and tax, $1,225.00');
+  });
+
+  it('changes nothing when the netted rows do not reach the printed subtotal, so the amount check still flags it', () => {
+    const result = applyPrintedLineDiscounts(acmeListRows, { ...input, lineSubtotal: { label: 'Subtotal', amount: '$1,300.00' }, amountDue: '$1,401.06' });
+
+    expect(result.lines).toBe(acmeListRows);
+    expect(result.note).toBeUndefined();
+  });
+
+  it('changes nothing when a row prints a discount the code cannot read', () => {
+    const rows = acmeListRows.map((line, index) => (index === 0 ? { ...line, lineDiscount: 'volume pricing' } : line));
+
+    expect(applyPrintedLineDiscounts(rows, input).lines).toBe(rows);
+  });
+
+  it('changes nothing when OCR gave no discount for the rows', () => {
+    const rows = acmeListRows.map(line => ({ ...line, lineDiscount: '' }));
+
+    expect(applyPrintedLineDiscounts(rows, input).lines).toBe(rows);
+  });
+
+  it('changes nothing when the row total is not quantity times unit price, so it already is a net amount', () => {
+    const rows = acmeListRows.map((line, index) => (index === 0 ? { ...line, totalPrice: '$900.00' } : line));
+
+    expect(applyPrintedLineDiscounts(rows, input).lines).toBe(rows);
+  });
+
+  it('changes nothing when the lines as read already equal the printed subtotal', () => {
+    const listSubtotal = { label: 'Subtotal', amount: '$1,450.00' };
+
+    expect(applyPrintedLineDiscounts(acmeListRows, { ...input, lineSubtotal: listSubtotal, amountDue: '$1,551.06' }).lines).toBe(acmeListRows);
+  });
+
+  it('changes nothing when a deposit, payment, or retainage is printed', () => {
+    expect(applyPrintedLineDiscounts(acmeListRows, { ...input, settlementPrinted: true }).lines).toBe(acmeListRows);
+  });
+
+  it('rounds a percentage discount to the cent, half up', () => {
+    const rows = [
+      { description: 'Widgets', quantity: 3, unitCost: '$3.35', totalPrice: '$10.05', hasDiscount: true, lineDiscount: '10%' },
+      { description: 'Gadgets', quantity: 1, unitCost: '$5.00', totalPrice: '$5.00', hasDiscount: false },
+    ];
+    const result = applyPrintedLineDiscounts(rows, { lineSubtotal: { label: 'Subtotal', amount: '$14.05' } });
+
+    expect(totals(result.lines)).toEqual(['9.05', '$5.00']);
+    expect(result.note).toContain('Booked 1 row at the discounted amount');
+    expect(result.note).toContain('With it the lines total $14.05');
+  });
+
+  it('does not net a discount printed only in the totals block, which stays a negative line', () => {
+    const rows = [{ description: 'Mugs', quantity: 10, unitCost: '$5.00', totalPrice: '$50.00', hasDiscount: false, lineDiscount: '' }];
+    const printed = { label: 'Merchandise Discount', amount: '-$5.00' };
+
+    expect(applyPrintedLineDiscounts(rows, { lineSubtotal: { label: 'Subtotal', amount: '$45.00' } }).lines).toBe(rows);
+    const placed = placeSummaryCharges({ charges: [printed], amountDue: '$45.00', lines: rows, freightCleared: true, taxCleared: true });
+    expect(placed.lines.map(line => line.totalPrice)).toEqual(['-5.00']);
+  });
+
+  it('is the only missing piece on the SUPIN-477266 shape: netted rows, both tax rows, and the amount due reconcile', () => {
+    const netted = applyPrintedLineDiscounts(acmeListRows, input).lines;
+    const tax = applyPrintedTaxCharges({
+      charges: [acmeCityTax],
+      amountDue: acmeHeader.extractedAmountDue,
+      lines: netted,
+      tax: acmeHeader.extractedTaxAmount,
+      taxLabel: acmeHeader.extractedTaxLabel,
+      taxCleared: false,
+      lineSubtotal: acmeHeader.extractedLineSubtotal,
+    });
+
+    expect(tax.taxAmount).toBe('101.06');
+    const reconciled = reconcileSubmittedCharges(netted, { amountDue: acmeHeader.extractedAmountDue, tax: tax.taxAmount }, { removeDuplicates: false });
+    expect(reconciled.unreconciled).toBeUndefined();
   });
 });

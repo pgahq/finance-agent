@@ -31,6 +31,7 @@ import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKang
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
+import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 
@@ -1731,6 +1732,94 @@ describe('create_invoice', () => {
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('so the printed "Subtotal" $126,622.20, freight, and tax equal the amount due. The invoice lines did not match that subtotal and are checked separately.');
       expect(notes).toContain('Line subtotal review');
+    });
+  });
+
+  describe('rows that print their own discounts (fictional subscription invoice)', () => {
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')) || undefined,
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')) || 0,
+        hasDiscount: line.hasDiscount,
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const run = async (rows: unknown[], overrides: Record<string, unknown> = {}) => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, ...acmeHeader, extractedInvoiceLines: rows, ...overrides });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-acme-discounts/invoice.pdf')] } as any);
+      return { ...mocks, submitArgs: mocks.workday.submitNewSupplierInvoice.mock.calls[0][1] };
+    };
+
+    it('submits rows OCR read at their discounted amounts, keeps the $0.00 row, and sums both tax rows', async () => {
+      const { submitArgs, slack } = await run(acmeNetRows);
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([800, 0, 225, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).not.toContain('Line discount review');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('but the amount due is');
+      expect(slack.notifyResult.mock.calls[0][3].amountMismatch).toBeUndefined();
+    });
+
+    it('nets rows OCR left at list price beside a printed discount, and says so in the notes and in Slack', async () => {
+      const { submitArgs, slack, invoiceLines } = await run(acmeListRows);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].map((line: { totalPrice: string }) => line.totalPrice)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([800, 0, 225, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line discount review: Booked 2 rows at the discounted amount the invoice prints a discount on, not the list price: list $1,250.00 less discounts $225.00 is $1,025.00.');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('but the amount due is');
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.lineReview).toEqual([expect.stringMatching(/^Line discount review: Booked 2 rows/)]);
+      expect(slackDetails.amountMismatch).toBeUndefined();
+    });
+
+    it('still flags the invoice when OCR gave no discount to net the list-priced rows with, and still sums both tax rows', async () => {
+      const { submitArgs, slack } = await run(acmeListRows.map(row => ({ ...row, lineDiscount: null })));
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([1000, 0, 250, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line subtotal review: The extracted lines total $1,450.00, but the document prints $1,225.00 as "Subtotal".');
+      expect(notes).not.toContain('Line discount review');
+      expect(slack.notifyResult.mock.calls[0][3].lineReview).toEqual(expect.arrayContaining([expect.stringMatching(/^Line subtotal review/)]));
+    });
+
+    it('does not net rows whose discounted amounts miss the printed subtotal', async () => {
+      const { submitArgs } = await run(acmeListRows, { extractedLineSubtotal: { label: 'Subtotal', amount: '$1,300.00' } });
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([1000, 0, 250, 200]);
+      expect(submitArgs.buildNotes([])).not.toContain('Line discount review');
+    });
+
+    it('books a discount printed only in the totals block as a negative line, with no row discounts to net', async () => {
+      const rows = [
+        { description: 'Platform Seats (Pro)', descriptionCells: null, quantity: 10, unitCost: '$100.00', totalPrice: '$1,000.00', hasDiscount: false, lineDiscount: null, tableNumber: 1, sectionLabel: null },
+        { description: 'Support Add-on', descriptionCells: null, quantity: 1, unitCost: '$200.00', totalPrice: '$200.00', hasDiscount: false, lineDiscount: null, tableNumber: 1, sectionLabel: null },
+      ];
+      const { submitArgs } = await run(rows, {
+        extractedAmountDue: '$1,100.00',
+        extractedTaxAmount: null,
+        extractedTaxLabel: null,
+        extractedOtherCharges: null,
+        extractedLineSubtotal: { label: 'Subtotal', amount: '$1,200.00' },
+        extractedSummaryCharges: [{ label: 'Discount', amount: '-$100.00' }],
+      });
+
+      expect(submitArgs.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount]))
+        .toEqual([['Platform Seats (Pro)', 1000], ['Support Add-on', 200], ['Discount', -100]]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Added "Discount" -$100.00 from the invoice totals as an invoice line');
+      expect(notes).not.toContain('Line discount review');
     });
   });
 

@@ -499,6 +499,10 @@ export function formatRepeatedLineNotes(note: string | undefined): string {
   return note ? `\n\nRepeated line review: ${note}` : '';
 }
 
+export function formatLineDiscountNotes(note: string | undefined): string {
+  return note ? `\n\nLine discount review: ${note}` : '';
+}
+
 export function formatBreakdownRowNotes(note: string | undefined): string {
   return note ? `\n\nBreakdown rows review: ${note}` : '';
 }

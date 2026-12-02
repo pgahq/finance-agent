@@ -32,6 +32,7 @@ import {
   formatPurchaseOrderNotes,
   formatRepeatedLineNotes,
   formatBreakdownRowNotes,
+  formatLineDiscountNotes,
   formatSupplierNotes,
   formatTotalsChargeReviewNotes,
   formatTaxAmountNotes,
@@ -109,7 +110,7 @@ import {
   withComposedLineDescriptions,
   type FinalInvoiceLine,
 } from './lib/invoice_lines.js';
-import { applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollTaxCharge, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollTaxCharge, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, planPartialPayment, poTotalReviewNote, secondReadRowsNote } from './lib/partial_payment.js';
 import {
   findNotePurchaseOrders,
@@ -1303,20 +1304,27 @@ async function processInvoiceCluster(
       extractedRetainage: result.extractedRetainage,
       emailBalanceDue: result.emailBalanceDue,
     });
+    // A row that prints a discount is booked at its discounted amount. Both steps below hold the lines to the same
+    // printed figures and run before any tax or freight gap is judged, which assumes the lines are right.
+    const printedTotals = {
+      lineSubtotal: result.extractedLineSubtotal,
+      amountDue: extractedAmountDue,
+      freight: headerFreightCleared ? undefined : resolvedFreightAmount,
+      tax: resolvedTaxAmount,
+      taxLabel: result.extractedTaxLabel,
+      printedTaxCharges: placedCharges.otherCharges,
+      settlementPrinted,
+      poLines,
+    };
+    const lineDiscounts = chargeWithheld
+      ? { lines: printedLines, note: undefined }
+      : applyPrintedLineDiscounts(printedLines, printedTotals);
+    if (lineDiscounts.note) debug(`Line discounts: ${lineDiscounts.note}`);
     // A charge printed with its own breakdown under it (a usage total and its tier rows) is booked once, at the level
-    // that matches the printed subtotal. This runs before any tax or freight gap is judged, which assumes the lines are right.
+    // that matches the printed subtotal.
     const breakdown = chargeWithheld
-      ? { lines: printedLines, removed: [] as typeof printedLines, note: undefined }
-      : removeBreakdownRows(printedLines, {
-        lineSubtotal: result.extractedLineSubtotal,
-        amountDue: extractedAmountDue,
-        freight: headerFreightCleared ? undefined : resolvedFreightAmount,
-        tax: resolvedTaxAmount,
-        taxLabel: result.extractedTaxLabel,
-        printedTaxCharges: placedCharges.otherCharges,
-        settlementPrinted,
-        poLines,
-      });
+      ? { lines: lineDiscounts.lines, removed: [] as typeof printedLines, note: undefined }
+      : removeBreakdownRows(lineDiscounts.lines, printedTotals);
     if (breakdown.note) debug(`Breakdown rows: ${breakdown.note}`);
     const breakdownLines = breakdown.lines;
     const printedRowCount = extractedRows.length + payrollTaxCharges.addedLines + placedCharges.addedLines - breakdown.removed.length;
@@ -1728,6 +1736,7 @@ async function processInvoiceCluster(
     if (lineTotalReviewNote) debug(`Line total review: ${lineTotalReviewNote}`);
     const lineReview = [
       lineSubtotalNote && `Line subtotal review: ${lineSubtotalNote}`,
+      lineDiscounts.note && `Line discount review: ${lineDiscounts.note}`,
       breakdown.note && `Breakdown rows review: ${breakdown.note}`,
       repeatedLines.note && `Repeated line review: ${repeatedLines.note}`,
       totalsChargeReview && `Totals charge review: ${totalsChargeReview}`,
@@ -1819,7 +1828,7 @@ async function processInvoiceCluster(
     const suffixedNumberReview = generatedNumberClash && extractedSuppliersInvoiceNumber
       ? `Supplier invoice number ${extractedSuppliersInvoiceNumber}: ${describeGeneratedNumberClash(generatedNumberClash)}`
       : undefined;
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(extractedTaxAmount, taxCleared, taxCharges.breakdown, taxCharges.computedFromRate) + formatChargeReviewNotes(chargeReviewNote) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(extractedTaxAmount, taxCleared, taxCharges.breakdown, taxCharges.computedFromRate) + formatChargeReviewNotes(chargeReviewNote) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,

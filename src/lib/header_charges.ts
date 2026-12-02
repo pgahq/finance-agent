@@ -630,16 +630,13 @@ function sameSection(a: ExtractedInvoiceLine, b: ExtractedInvoiceLine): boolean 
     && (a.sectionLabel?.trim() ?? '') === (b.sectionLabel?.trim() ?? '');
 }
 
-/**
- * A priced row followed by its own breakdown (a usage total with its tier rows under it) bills the same charge
- * twice when both are booked. Each parent row whose next rows, in the same table and section, add up to its
- * amount exactly is a candidate; the breakdown rows are removed only when that, and nothing else, makes the lines
- * equal what the document prints: the line subtotal, or without one, the amount due less freight, tax, and every
- * printed tax row. A coincidental sum on an invoice whose lines already reconcile, several ways to reconcile, or a
- * printed deposit, payment, or retainage leaves every row in place for the amount check. The parent stays because
- * it names the service and is the single sum.
- */
-export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[], input: {
+interface PrintedLinesTarget {
+  cents: number;
+  /** The figure the lines are held to, worded for a review note. */
+  text: string;
+}
+
+interface PrintedLinesTargetInput {
   lineSubtotal?: PrintedLineSubtotal | null;
   amountDue?: string | null;
   /** Header freight and tax as they will be submitted (undefined when cleared). */
@@ -649,7 +646,39 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
   printedTaxCharges?: PrintedCharge[] | null;
   settlementPrinted?: boolean;
   poLines?: PayrollTaxContext['poLines'];
-}): RemovedBreakdownRows<T> {
+}
+
+// What the merchandise lines should total: the printed line subtotal, or without one, the amount due less freight,
+// tax, and every printed tax row.
+function printedLinesTarget(input: PrintedLinesTargetInput, lines: ExtractedInvoiceLine[]): PrintedLinesTarget | undefined {
+  const printedSubtotal = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
+  if (printedSubtotal != null) {
+    return { cents: printedSubtotal, text: `the printed "${printable(input.lineSubtotal?.label)}" ${formatChargeDollars(printedSubtotal / 100)}` };
+  }
+  const amountDue = chargeAmount(input.amountDue);
+  if (amountDue == null) return undefined;
+  const headerTaxCents = toCents(chargeAmount(input.tax) ?? 0);
+  const printedTaxCents = printedTaxCandidates({
+    charges: input.printedTaxCharges,
+    lines,
+    poLines: input.poLines,
+    taxLabel: input.taxLabel,
+    currentTaxCents: headerTaxCents,
+  }).reduce((sum, candidate) => sum + candidate.cents, 0);
+  const cents = toCents(amountDue) - toCents(chargeAmount(input.freight) ?? 0) - headerTaxCents - printedTaxCents;
+  return { cents, text: `the amount due less freight and tax, ${formatChargeDollars(cents / 100)}` };
+}
+
+/**
+ * A priced row followed by its own breakdown (a usage total with its tier rows under it) bills the same charge
+ * twice when both are booked. Each parent row whose next rows, in the same table and section, add up to its
+ * amount exactly is a candidate; the breakdown rows are removed only when that, and nothing else, makes the lines
+ * equal what the document prints: the line subtotal, or without one, the amount due less freight, tax, and every
+ * printed tax row. A coincidental sum on an invoice whose lines already reconcile, several ways to reconcile, or a
+ * printed deposit, payment, or retainage leaves every row in place for the amount check. The parent stays because
+ * it names the service and is the single sum.
+ */
+export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[], input: PrintedLinesTargetInput): RemovedBreakdownRows<T> {
   const unchanged: RemovedBreakdownRows<T> = { lines: allLines, removed: [] };
   // Freight rows are not part of the target (it leaves header freight out), so only merchandise rows are searched.
   const { merchandiseLines: lines } = splitFreightLines(allLines);
@@ -661,23 +690,9 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
   const cents = amounts.map(amount => toCents(amount as number));
   const totalCents = cents.reduce((sum, value) => sum + value, 0);
 
-  const printedSubtotal = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
-  let targetCents = printedSubtotal;
-  let targetText = printedSubtotal == null ? '' : `the printed "${printable(input.lineSubtotal?.label)}" ${formatChargeDollars(printedSubtotal / 100)}`;
-  if (targetCents == null) {
-    const amountDue = chargeAmount(input.amountDue);
-    if (amountDue == null) return unchanged;
-    const headerTaxCents = toCents(chargeAmount(input.tax) ?? 0);
-    const printedTaxCents = printedTaxCandidates({
-      charges: input.printedTaxCharges,
-      lines,
-      poLines: input.poLines,
-      taxLabel: input.taxLabel,
-      currentTaxCents: headerTaxCents,
-    }).reduce((sum, candidate) => sum + candidate.cents, 0);
-    targetCents = toCents(amountDue) - toCents(chargeAmount(input.freight) ?? 0) - headerTaxCents - printedTaxCents;
-    targetText = `the amount due less freight and tax, ${formatChargeDollars(targetCents / 100)}`;
-  }
+  const target = printedLinesTarget(input, lines);
+  if (!target) return unchanged;
+  const { cents: targetCents, text: targetText } = target;
   if (targetCents <= 0 || totalCents <= targetCents) return unchanged;
 
   const groupable = (index: number) => cents[index] > 0
@@ -725,6 +740,85 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
     lines: allLines.filter(line => !removedRows.has(line)),
     removed: allLines.filter(line => removedRows.has(line)),
     note: `Left off ${removed.size === 1 ? 'row' : 'rows'} that break down a charge printed above ${removed.size === 1 ? 'it' : 'them'}: ${parts.join('; ')}. With ${removed.size === 1 ? 'it' : 'them'} left off the lines total ${remainingTotal}, ${targetText}.`,
+  };
+}
+
+export interface NettedLineDiscounts<T extends ExtractedInvoiceLine> {
+  lines: T[];
+  /** Review sentence naming the rows booked at their discounted amounts and the total they now reach. */
+  note?: string;
+}
+
+type PrintedLineDiscount = { kind: 'amount'; cents: number } | { kind: 'percent'; basisPoints: number };
+
+function parsePrintedLineDiscount(raw: string | null | undefined): PrintedLineDiscount | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  const amounts = [...text.matchAll(/\$\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?/g)];
+  const percents = [...text.matchAll(/(\d+(?:\.\d+)?)\s*%/g)];
+  const centsOf = (whole: string, fraction: string | undefined) => toCents(Number(`${whole.replace(/,/g, '')}.${fraction ?? '0'}`));
+  if (amounts.length === 1) return { kind: 'amount', cents: centsOf(amounts[0][1], amounts[0][2]) };
+  if (amounts.length > 1) return undefined;
+  if (percents.length === 1) return { kind: 'percent', basisPoints: Math.round(Number(percents[0][1]) * 100) };
+  if (percents.length > 1) return undefined;
+  const bare = text.match(/^[-\u2212(]?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\)?$/);
+  return bare ? { kind: 'amount', cents: centsOf(bare[1], bare[2]) } : undefined;
+}
+
+// The row's amount after its printed discount, when the row still shows the list amount (quantity x unit price) in
+// its total and prints a discount that can be applied.
+function discountedRowCents(line: ExtractedInvoiceLine): { listCents: number; netCents: number } | undefined {
+  if (line.hasDiscount !== true || line.quantity == null || !Number.isFinite(line.quantity) || line.quantity <= 0) return undefined;
+  const discount = parsePrintedLineDiscount(line.lineDiscount);
+  const unitCost = line.unitCost?.trim() ? parseExtractedUnitCost(line.unitCost) : undefined;
+  const total = line.totalPrice?.trim() ? parseExtractedLineAmount(line.totalPrice) : undefined;
+  if (!discount || unitCost == null || total == null || total <= 0) return undefined;
+  const listCents = toCents(total);
+  if (toCents(unitCost * line.quantity) !== listCents) return undefined;
+  const netCents = discount.kind === 'amount'
+    ? listCents - discount.cents
+    : Math.floor((listCents * (10000 - discount.basisPoints) + 5000) / 10000);
+  if (discount.kind === 'amount' ? discount.cents <= 0 : discount.basisPoints <= 0 || discount.basisPoints > 10000) return undefined;
+  return netCents >= 0 && netCents < listCents ? { listCents, netCents } : undefined;
+}
+
+/**
+ * A row that prints a discount is booked at its discounted amount, not its list price and not as list price plus a
+ * separate negative line. OCR is asked to return the discounted amount; when it returned the list amount (quantity x
+ * unit price) beside a printed discount, the row is netted here, but only when the netted rows, with every other
+ * row as read, equal what the document prints (the line subtotal, or without one, the amount due less freight, tax,
+ * and every printed tax row) and the lines did not already. Anything else leaves every row as read for the amount
+ * check. A printed deposit, payment, or retainage leaves the rows alone too. A discount printed only in the totals
+ * block is not a row discount here (`placeSummaryCharges` books it as a negative line).
+ */
+export function applyPrintedLineDiscounts<T extends ExtractedInvoiceLine>(allLines: T[], input: PrintedLinesTargetInput): NettedLineDiscounts<T> {
+  const unchanged: NettedLineDiscounts<T> = { lines: allLines };
+  if (input.settlementPrinted) return unchanged;
+  const { merchandiseLines: lines } = splitFreightLines(allLines);
+  const netted = new Map<T, { listCents: number; netCents: number }>();
+  for (const line of lines) {
+    const row = discountedRowCents(line);
+    if (row) netted.set(line, row);
+  }
+  if (netted.size === 0) return unchanged;
+  const amounts = lines.map(line => signedChargeLineAmount(line));
+  if (amounts.some(amount => amount == null)) return unchanged;
+  const target = printedLinesTarget(input, lines);
+  if (!target) return unchanged;
+  const asReadCents = amounts.reduce<number>((total, amount) => total + toCents(amount ?? 0), 0);
+  if (asReadCents === target.cents) return unchanged;
+  const nettedCents = asReadCents + [...netted.values()].reduce((total, row) => total + row.netCents - row.listCents, 0);
+  if (nettedCents !== target.cents) return unchanged;
+
+  const listCents = [...netted.values()].reduce((total, row) => total + row.listCents, 0);
+  const netCents = [...netted.values()].reduce((total, row) => total + row.netCents, 0);
+  const rows = netted.size === 1 ? 'row' : 'rows';
+  return {
+    lines: allLines.map(line => {
+      const row = netted.get(line);
+      return row ? { ...line, totalPrice: (row.netCents / 100).toFixed(2) } : line;
+    }),
+    note: `Booked ${netted.size} ${rows} at the discounted amount the invoice prints a discount on, not the list price: list ${formatChargeDollars(listCents / 100)} less discounts ${formatChargeDollars((listCents - netCents) / 100)} is ${formatChargeDollars(netCents / 100)}. With ${netted.size === 1 ? 'it' : 'them'} the lines total ${formatChargeDollars(nettedCents / 100)}, which equals ${target.text}.`,
   };
 }
 
