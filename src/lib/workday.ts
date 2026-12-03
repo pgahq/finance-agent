@@ -2724,6 +2724,79 @@ export async function getSupplierInvoice(
   return invoice;
 }
 
+const EARLIER_INVOICE_PAGE_SIZE = 100;
+const EARLIER_INVOICE_MAX_PAGES = 10;
+const NOT_A_BILL_STATUS = /cancel|denied|rescind/i;
+
+/**
+ * The invoice numbers (SUPIN) of the supplier's invoices in a Get_Supplier_Invoices response whose Control_Amount_Total
+ * is exactly `totalCents`, leaving out canceled, denied, or rescinded invoices, the invoices in `excludeWids`, and
+ * any invoice that carries the supplier invoice number of the bill being processed (an earlier run of that same bill).
+ */
+export function supplierInvoiceNumbersWithTotal(
+  response: any,
+  totalCents: number,
+  exclude: { wids?: string[]; suppliersInvoiceNumber?: string } = {}
+): string[] {
+  const sameNumber = (value: unknown) => exclude.suppliersInvoiceNumber != null
+    && String(value ?? '').trim().toLowerCase() === exclude.suppliersInvoiceNumber.trim().toLowerCase();
+  const numbers: string[] = [];
+  for (const entry of ([] as any[]).concat(response?.Response_Data?.Supplier_Invoice ?? [])) {
+    const data = ([] as any[]).concat(entry?.Supplier_Invoice_Data ?? [])[0];
+    if (!data) continue;
+    const total = parseExtractedAmount(String(data.Control_Amount_Total ?? ''));
+    if (total == null || Math.round(total * 100) !== totalCents) continue;
+    if (extractIdsByType(entry.Supplier_Invoice_Reference, 'WID').some(wid => exclude.wids?.includes(wid))) continue;
+    if (exclude.suppliersInvoiceNumber && sameNumber(data.Suppliers_Invoice_Number)) continue;
+    if (data.Invoice_Cancel_Reason_Reference) continue;
+    const status = parseStatusReference(data.Invoice_Document_Status_Reference, 'Document_Status_ID');
+    if (NOT_A_BILL_STATUS.test(`${status?.id ?? ''} ${status?.descriptor ?? ''}`)) continue;
+    const number = readInvoiceNumber(data);
+    if (number) numbers.push(number);
+  }
+  return numbers;
+}
+
+/**
+ * Looks for the supplier's earlier invoices whose total is `totalCents`, dated `onOrAfter` to `onOrBefore`
+ * (YYYY-MM-DD): the bill a statement's previous balance should already be on. Read-only.
+ */
+export async function findSupplierInvoiceNumbersByTotal(
+  context: { workdayConfig: WorkdayConfig },
+  options: { supplierWID: string; totalCents: number; onOrAfter: string; onOrBefore: string; excludeWids?: string[]; excludeSuppliersInvoiceNumber?: string }
+): Promise<string[]> {
+  const client = await buildResourceManagementClient(context);
+  const numbers: string[] = [];
+  let totalPages = 1;
+  for (let page = 1; page <= Math.min(totalPages, EARLIER_INVOICE_MAX_PAGES); page++) {
+    const response = await new Promise<any>((resolve, reject) => {
+      client.Get_Supplier_Invoices({
+        Get_Supplier_Invoices_Request: {
+          Request_Criteria: {
+            Supplier_Reference: [createReference('WID', options.supplierWID)],
+            Invoice_Date_On_or_After: options.onOrAfter,
+            Invoice_Date_On_or_Before: options.onOrBefore,
+          },
+          Response_Filter: { Page: page, Count: EARLIER_INVOICE_PAGE_SIZE },
+          Response_Group: { Include_Reference: true, Include_Attachment_Data: false },
+        },
+      }, (err: any, result: any) => {
+        if (err) {
+          debug('Error from Workday SOAP (Get_Supplier_Invoices):', summarizeSoapError(err));
+          return reject(err);
+        }
+        resolve(result);
+      });
+    });
+    totalPages = relatedWorktagsTotalPages(response);
+    numbers.push(...supplierInvoiceNumbersWithTotal(response, options.totalCents, {
+      wids: options.excludeWids,
+      suppliersInvoiceNumber: options.excludeSuppliersInvoiceNumber,
+    }));
+  }
+  return numbers;
+}
+
 export interface SupplierInvoiceEditability {
   found: boolean;
   editable: boolean;
