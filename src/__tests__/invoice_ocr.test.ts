@@ -83,6 +83,7 @@ const ocrResult: InvoiceOcrResult = {
   extractedLineSubtotal: null,
   extractedPartialPayment: null,
   extractedPriorPayments: null,
+  extractedStatementBalances: null,
   extractedRetainage: null,
   extractedPurchaseOrderNumber: 'PO-414007',
   extractedAccountNumber: 'AC-1033562',
@@ -141,6 +142,7 @@ const ocrResponse: InvoiceOcrResponse = {
   extractedLineSubtotal: { label: '', amount: '' },
   extractedPartialPayment: { label: '', percent: '', amount: '' },
   extractedPriorPayments: [],
+  extractedStatementBalances: { previousBalance: '', newCharges: '' },
   extractedPurchaseOrderNumber: 'PO-414007',
   extractedAccountNumber: 'AC-1033562',
   bankingInfoPrinted: true,
@@ -805,6 +807,61 @@ describe('invoice OCR pass', () => {
       });
     });
 
+    describe('statement that carries a previous balance forward (fictional)', () => {
+      // previous balance $800.00 + payments $0.00 + new charges $1,091.00 = balance due $1,891.00; the new charges are
+      // lines $1,000.00 + a membership tax of $60.00 + folio taxes of $31.00 inside the printed Subtotal of $1,031.00.
+      const statementResponse = (overrides: Partial<InvoiceOcrResponse> = {}): InvoiceOcrResponse => ({
+        ...ocrResponse,
+        extractedAmountDue: '$1,891.00',
+        extractedTaxAmount: '',
+        extractedTaxLabel: '',
+        extractedTaxRate: '',
+        extractedOtherCharges: [
+          { label: 'Membership Sales Tax', amount: '$60.00' },
+          { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+          { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+          { label: 'Folio 200 - Local Tax 2%', amount: '$10.00' },
+          { label: 'Folio 200 - Sales Tax 6%', amount: '$11.00' },
+        ],
+        extractedSummaryCharges: [],
+        extractedLineSubtotal: { label: 'Subtotal', amount: '$1,031.00' },
+        extractedPriorPayments: [{ label: 'Payments', amount: '$0.00' }],
+        extractedStatementBalances: { previousBalance: '$800.00', newCharges: '$1,091.00' },
+        extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], description: 'Dining and pro shop', quantity: 1, unitCost: '$1,000.00', totalPrice: '$1,000.00' }],
+        ...overrides,
+      });
+
+      it('books the new charges and does not spend a second read on the carried-forward balance', async () => {
+        mockGetAiResponse.mockResolvedValueOnce(statementResponse());
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
+        expect(result?.extractedAmountDue).toBe('$1,091.00');
+        expect(result?.extractedPriorPayments).toBeNull();
+        expect(result?.extractedStatementCarryForward).toMatchObject({ previousBalanceCents: 80000, newChargesCents: 109100, printedBalanceDue: '$1,891.00' });
+      });
+
+      it('carries the carry-forward through the merged enrichment', async () => {
+        mockGetAiResponse.mockResolvedValueOnce(statementResponse());
+        const ocr = await extractInvoiceDocuments([pdf]);
+
+        const merged = mergeInvoiceEnrichment({ supplier: {}, companyVerification: {} } as any, ocr);
+
+        expect(merged.extractedAmountDue).toBe('$1,091.00');
+        expect(merged.extractedStatementCarryForward?.previousBalance).toBe('$800.00');
+      });
+
+      it('keeps the printed balance due when the statement figures do not add up', async () => {
+        mockGetAiResponse.mockResolvedValue(statementResponse({ extractedStatementBalances: { previousBalance: '$700.00', newCharges: '$1,091.00' } }));
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(result?.extractedAmountDue).toBe('$1,891.00');
+        expect(result?.extractedStatementCarryForward).toBeUndefined();
+      });
+    });
+
     describe('payroll recharge missing-row retry (fictional)', () => {
       const withCells = (rows: typeof payrollRechargeRows) => rows.map(row => ({
         ...row,
@@ -1044,6 +1101,17 @@ describe('invoice OCR pass', () => {
       }))).toMatchObject({ extractedLineSubtotal: null, extractedPartialPayment: null });
     });
 
+    it('normalizes the printed statement balances and drops them unless both are printed', () => {
+      expect(normalizeInvoiceOcrResult(response({
+        extractedStatementBalances: { previousBalance: ' $800.00 ', newCharges: ' $1,091.00 ' },
+      })).extractedStatementBalances).toEqual({ previousBalance: '$800.00', newCharges: '$1,091.00' });
+      expect(normalizeInvoiceOcrResult(response({
+        extractedStatementBalances: { previousBalance: '$800.00', newCharges: '' },
+      })).extractedStatementBalances).toBeNull();
+      const { extractedStatementBalances: _balances, ...older } = ocrResponse;
+      expect(normalizeInvoiceOcrResult(older as InvoiceOcrResponse).extractedStatementBalances).toBeNull();
+    });
+
     it('normalizes printed prior payments, dropping rows without an amount, and tolerates an older response', () => {
       const normalized = normalizeInvoiceOcrResult(response({
         extractedPriorPayments: [
@@ -1258,7 +1326,7 @@ describe('invoice OCR pass', () => {
         invoiceLineQuantityDisplayed: true,
         extractedInvoiceLines: ocrResult.extractedInvoiceLines,
       });
-      expect(Object.keys(merged).sort()).toEqual(Object.keys({ ...InvoiceMatchingSchema.shape, ...ocrResult, extractedRowsAddedOnSecondRead: null, extractedSecondReadOutcome: null }).filter((key) => !key.startsWith('printed')).sort());
+      expect(Object.keys(merged).sort()).toEqual(Object.keys({ ...InvoiceMatchingSchema.shape, ...ocrResult, extractedRowsAddedOnSecondRead: null, extractedSecondReadOutcome: null, extractedStatementCarryForward: null }).filter((key) => !key.startsWith('printed')).sort());
     });
 
     it('keeps the OCR payment terms name and drops terms the document does not print', () => {
