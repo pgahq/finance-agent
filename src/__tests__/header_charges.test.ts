@@ -238,10 +238,10 @@ describe('applyPrintedTaxCharges with tax credits and refunds (fictional)', () =
   });
 
   it('counts a credit-worded tax row without a sign as a charge when only that reading ties', () => {
-    const applied = applyPrintedTaxCharges({ ...base, amountDue: '$173.72', charges: [cityTaxRefundCityTax, { label: 'Tax Adjustment', amount: '$0.42' }] });
+    const applied = applyPrintedTaxCharges({ ...base, amountDue: '$173.72', charges: [cityTaxRefundCityTax, { label: 'Tax Rebate', amount: '$0.42' }] });
 
     expect(applied.taxAmount).toBe('13.24');
-    expect(applied.message).toContain('"Tax Adjustment" is printed without a sign and was counted as a charge');
+    expect(applied.message).toContain('"Tax Rebate" is printed without a sign and was counted as a charge');
   });
 
   it('adds nothing and names the rows when no reading of the credit-worded row ties', () => {
@@ -260,7 +260,46 @@ describe('applyPrintedTaxCharges with tax credits and refunds (fictional)', () =
     });
 
     expect(applied.taxAmount).toBe('$9.70');
-    expect(applied.reviewNote).toContain('were printed as tax but not added');
+    expect(applied.reviewNote).toBe('"Tax Refund" $1.00 and "Tax Credit" $1.00 and "Tax Adjustment" $3.00 were printed as tax but not added to header Tax_Amount: they can be read as a charge or as a credit, and both readings make lines, freight, and tax equal the amount due. Check them against the document before approving.');
+  });
+
+  it('says adding the rows would leave header tax at or below zero when they do tie', () => {
+    const applied = applyPrintedTaxCharges({
+      lines: [{ description: 'Service', quantity: null, unitCost: null, totalPrice: '100.49', hasDiscount: null }],
+      amountDue: '$100.00',
+      charges: [{ label: 'State Tax Refund', amount: '-$0.49' }],
+      taxCleared: false,
+    });
+
+    expect(applied.taxAmount).toBeUndefined();
+    expect(applied.reviewNote).toBe('"State Tax Refund" -$0.49 was printed as tax but not added to header Tax_Amount: adding it would leave header tax at or below zero. Check it against the document before approving.');
+  });
+
+  it('does not count an unsigned adjustment or reversal as a credit', () => {
+    const lines = [{ description: 'Service', quantity: null, unitCost: null, totalPrice: '100.00', hasDiscount: null }, { description: 'Part', quantity: null, unitCost: null, totalPrice: '5.00', hasDiscount: null }];
+    const applied = applyPrintedTaxCharges({
+      lines,
+      amountDue: '$110.00',
+      tax: '$10.00',
+      charges: [{ label: 'Sales Tax Adjustment', amount: '$5.00' }],
+      taxCleared: false,
+    });
+
+    expect(applied.taxAmount).toBe('$10.00');
+    expect(applied.message).toBeUndefined();
+    expect(applied.reviewNote).toContain('not added to header Tax_Amount');
+  });
+
+  it('folds an adjustment that prints its minus sign', () => {
+    const applied = applyPrintedTaxCharges({
+      lines: [{ description: 'Service', quantity: null, unitCost: null, totalPrice: '100.00', hasDiscount: null }, { description: 'Part', quantity: null, unitCost: null, totalPrice: '5.00', hasDiscount: null }],
+      amountDue: '$110.00',
+      tax: '$10.00',
+      charges: [{ label: 'Sales Tax Adjustment', amount: '-$5.00' }],
+      taxCleared: false,
+    });
+
+    expect(applied.taxAmount).toBe('5.00');
   });
 
   it('names a city tax that does not close the gap on its own', () => {
@@ -344,6 +383,11 @@ describe('mergePrintedTaxRows', () => {
     );
 
     expect(merged).toEqual([cityTaxRefundCityTax, cityTaxRefundRefund]);
+  });
+
+  it('does not add a total or subtotal tax row, which restates the tax rows above it', () => {
+    const rows = [cityTaxRefundCityTax];
+    expect(mergePrintedTaxRows(rows, [{ label: 'Total Taxes', amount: '$12.40' }, { label: 'Tax Subtotal', amount: '$12.40' }])).toBe(rows);
   });
 
   it('does not repeat a row already listed with the same label and amount', () => {

@@ -392,6 +392,8 @@ export interface AppliedTaxCharges {
   reviewNote?: string;
 }
 
+type NotAddedReason = 'noTie' | 'nonPositiveTax' | 'ambiguous';
+
 interface TaxCandidate {
   label: string;
   /** Signed: a printed credit (`State Tax Refund -$0.40`) is negative. */
@@ -403,9 +405,10 @@ interface TaxCandidate {
   unsignedCredit?: boolean;
 }
 
-// A printed tax row with one of these words reduces the tax when its sign is not printed.
+// A printed tax row with one of these words reduces the tax when its sign is not printed. "Adjustment" and
+// "reversal" can go either way, so they are folded only with a printed sign (or as a charge, when that ties).
 const TAX_CREDIT_WORDS = new Set([
-  'refund', 'refunds', 'refunded', 'credit', 'credits', 'rebate', 'rebates', 'adjustment', 'adjustments', 'reversal', 'reversals',
+  'refund', 'refunds', 'refunded', 'credit', 'credits', 'rebate', 'rebates',
 ]);
 const MAX_UNSIGNED_CREDIT_ROWS = 4;
 
@@ -479,6 +482,9 @@ function printedTaxCandidates(input: {
   return candidates;
 }
 
+// A "Total Taxes" or subtotal row restates the tax rows above it, so it is never a tax row of its own.
+const TOTAL_ROW_LABEL = /\b(?:sub)?total\b/;
+
 /**
  * OCR files a printed tax row under `extractedOtherCharges`, but a tax row printed in the totals block can come back
  * under `extractedSummaryCharges` (which never books tax-like labels). Tax-like rows with an amount are added to the
@@ -494,7 +500,7 @@ export function mergePrintedTaxRows(
   const added: PrintedCharge[] = [];
   for (const charge of summaryCharges ?? []) {
     const amount = charge.amount?.trim();
-    if (!amount || !isTaxLikeChargeLabel(charge.label)) continue;
+    if (!amount || !isTaxLikeChargeLabel(charge.label) || TOTAL_ROW_LABEL.test(normalizeLabel(charge.label) ?? '')) continue;
     const key = rowKey(charge.label, amount);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -516,15 +522,19 @@ function signedReadings(candidates: TaxCandidate[]): TaxCandidate[][] {
 
 // Every candidate when together they are the gap (state + county + city, less a refund), else the one candidate that
 // is the gap. A credit-worded row without a printed sign counts as a credit only when that reading is what ties; two
-// readings that both tie leave the rows alone.
-function candidatesClosingGap(candidates: TaxCandidate[], gapCents: number): TaxCandidate[] {
-  if (candidates.length === 0 || gapCents === 0) return [];
+// readings that both tie leave the rows alone and say so.
+function closeGap(candidates: TaxCandidate[], gapCents: number): { applied: TaxCandidate[]; ambiguous: boolean } {
+  if (candidates.length === 0 || gapCents === 0) return { applied: [], ambiguous: false };
   const readings = signedReadings(candidates);
   const together = readings.filter(reading => reading.reduce((total, candidate) => total + candidate.cents, 0) === gapCents);
-  if (together.length === 1) return together[0];
-  if (together.length > 1) return [];
+  if (together.length === 1) return { applied: together[0], ambiguous: false };
+  if (together.length > 1) return { applied: [], ambiguous: true };
   const single = readings.flat().find(candidate => candidate.cents === gapCents);
-  return single ? [single] : [];
+  return { applied: single ? [single] : [], ambiguous: false };
+}
+
+function candidatesClosingGap(candidates: TaxCandidate[], gapCents: number): TaxCandidate[] {
+  return closeGap(candidates, gapCents).applied;
 }
 
 // The printed line total counts as evidence only when it is labeled, parses to a positive amount, and no deposit,
@@ -604,37 +614,46 @@ export function applyPrintedTaxCharges(input: {
   if (!totals) return unchanged;
   const submittedCents = toCents(totals.lineTotal) + toCents(totals.freight) + toCents(totals.tax);
   const gapCents = toCents(totals.amountDue) - submittedCents;
-  // Rows read but not added are named, so AP is told rather than left to find a gap with no explanation.
-  const notAdded = (): AppliedTaxCharges => {
+  // Rows read but not added are named, with the reason, so AP is told rather than left to find a gap with no explanation.
+  const notAdded = (reason: NotAddedReason): AppliedTaxCharges => {
     const plural = candidates.length > 1;
     const shown = candidates.map(candidate => `"${printable(candidate.label)}" ${formatChargeDollars((candidate.unsignedCredit ? Math.abs(candidate.cents) : candidate.cents) / 100)}`).join(' and ');
+    const because = {
+      noTie: `${plural ? 'they do' : 'it does'} not make lines, freight, and tax (${formatChargeDollars(submittedCents / 100)}) equal the amount due (${formatChargeDollars(amountDue)})`,
+      nonPositiveTax: `adding ${plural ? 'them' : 'it'} would leave header tax at or below zero`,
+      ambiguous: `${plural ? 'they' : 'it'} can be read as a charge or as a credit, and both readings make lines, freight, and tax equal the amount due`,
+    }[reason];
     return {
       ...unchanged,
-      reviewNote: `${shown} ${plural ? 'were' : 'was'} printed as tax but not added to header Tax_Amount: ${plural ? 'they do' : 'it does'} not make lines, freight, and tax (${formatChargeDollars(submittedCents / 100)}) equal the amount due (${formatChargeDollars(amountDue)}). Check ${plural ? 'them' : 'it'} against the document before approving.`,
+      reviewNote: `${shown} ${plural ? 'were' : 'was'} printed as tax but not added to header Tax_Amount: ${because}. Check ${plural ? 'them' : 'it'} against the document before approving.`,
     };
   };
+  let reason: NotAddedReason = 'noTie';
   if (gapCents !== 0) {
-    const applied = candidatesClosingGap(candidates, gapCents);
+    const { applied, ambiguous } = closeGap(candidates, gapCents);
     if (applied.length) {
       const closed = result(applied, 'Added {charges} to header Tax_Amount so lines, freight, and tax equal the amount due.');
       if (closed) return closed;
+      reason = 'nonPositiveTax';
+    } else if (ambiguous) {
+      reason = 'ambiguous';
     }
   }
 
   // The lines are off (a duplicated or mispriced row), so they cannot say what tax is missing. The printed
   // subtotal can: it is the figure the document's own tax and amount due were computed from.
   const subtotalCents = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
-  if (subtotalCents == null) return notAdded();
+  if (subtotalCents == null) return notAdded(reason);
   const freightCents = toCents(chargeAmount(input.freight) ?? 0);
   const subtotalGapCents = toCents(amountDue) - subtotalCents - freightCents - currentTaxCents;
-  if (subtotalGapCents === 0) return notAdded();
-  const applied = candidatesClosingGap(candidates, subtotalGapCents);
-  if (applied.length === 0) return notAdded();
+  if (subtotalGapCents === 0) return notAdded(reason);
+  const { applied, ambiguous } = closeGap(candidates, subtotalGapCents);
+  if (applied.length === 0) return notAdded(ambiguous ? 'ambiguous' : reason);
   const label = printable(input.lineSubtotal?.label);
   return result(
     applied,
     `Added {charges} to header Tax_Amount so the printed "${label}" ${formatChargeDollars(subtotalCents / 100)}, freight, and tax equal the amount due. The invoice lines did not match that subtotal and are checked separately.`
-  ) ?? notAdded();
+  ) ?? notAdded('nonPositiveTax');
 }
 
 // Cents of difference allowed between the tax the amount due implies and the printed rate applied to the pre-tax total.
