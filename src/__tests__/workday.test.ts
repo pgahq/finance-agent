@@ -9454,6 +9454,22 @@ describe('Workday utilities', () => {
       expect(mockClient.Get_Supplier_Invoices.mock.calls[1][0].Get_Supplier_Invoices_Request.Response_Filter).toEqual({ Page: 2, Count: 100 });
     });
 
+    it('stops at the first page that has a match', async () => {
+      const { soap } = require('strong-soap');
+      const mockClient = { setSecurity: jest.fn(), setEndpoint: jest.fn(), Get_Supplier_Invoices: jest.fn() };
+      soap.createClient.mockImplementation((_wsdlPath: any, _options: any, callback: any) => callback(null, mockClient));
+      mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => callback(null, {
+        Response_Results: { Total_Pages: 5 },
+        Response_Data: { Supplier_Invoice: [invoice('SUPIN-1', '800.00')] },
+      }));
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ access_token: 'mock-access-token' }) });
+
+      await expect(findSupplierInvoiceNumbersByTotal(mockContext, {
+        supplierWID: 'supplier-wid-001', totalCents: 80000, onOrAfter: '2026-06-04', onOrBefore: '2026-11-01',
+      })).resolves.toEqual(['SUPIN-1']);
+      expect(mockClient.Get_Supplier_Invoices).toHaveBeenCalledTimes(1);
+    });
+
     it('rejects when Workday returns a fault, so the caller notes the search was not made', async () => {
       const { soap } = require('strong-soap');
       const mockClient = { setSecurity: jest.fn(), setEndpoint: jest.fn(), Get_Supplier_Invoices: jest.fn((_r: any, cb: any) => cb(new Error('SOAP fault'), null)) };

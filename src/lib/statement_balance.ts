@@ -108,45 +108,69 @@ export type PriorInvoiceLookup =
   | { status: 'none' }
   | { status: 'not_checked' };
 
+export const PRIOR_INVOICE_LOOKUP_TIMEOUT_MS = 20_000;
+
 /**
- * Looks for earlier invoices of the supplier whose total is the previous balance. A lookup that cannot run (no
- * supplier, the default supplier, or a Workday error) never blocks the invoice; the note says it was not checked.
+ * Looks for earlier invoices of the supplier whose total is the previous balance. The note is never worth the
+ * invoice: a lookup that cannot run (no supplier, the default supplier), fails, or outlasts the time budget (the
+ * Lambda also has to submit the invoice) reports `not_checked`.
  */
 export async function lookupPriorInvoices(
   carry: StatementCarryForward,
-  options: { supplierWID: string | undefined; defaultSupplierWID?: string; find: (supplierWID: string, totalCents: number) => Promise<string[]> }
+  options: {
+    supplierWID: string | undefined;
+    defaultSupplierWID?: string;
+    find: (supplierWID: string, totalCents: number) => Promise<string[]>;
+    timeoutMs?: number;
+  }
 ): Promise<PriorInvoiceLookup> {
-  const { supplierWID, defaultSupplierWID, find } = options;
+  const { supplierWID, defaultSupplierWID, find, timeoutMs = PRIOR_INVOICE_LOOKUP_TIMEOUT_MS } = options;
   if (!supplierWID || supplierWID === defaultSupplierWID) return { status: 'not_checked' };
+  let timer: NodeJS.Timeout | undefined;
   try {
-    const invoiceNumbers = [...new Set(await find(supplierWID, carry.previousBalanceCents))];
+    const timedOut = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    });
+    const found = await Promise.race([find(supplierWID, carry.previousBalanceCents), timedOut]);
+    if (found === 'timeout') {
+      debug('Earlier invoice lookup for the previous balance timed out', { timeoutMs });
+      return { status: 'not_checked' };
+    }
+    const invoiceNumbers = [...new Set(found)];
     return invoiceNumbers.length ? { status: 'found', invoiceNumbers } : { status: 'none' };
   } catch (error) {
     debug('Earlier invoice lookup for the previous balance failed', error);
     return { status: 'not_checked' };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 const INVOICES_LISTED = 3;
 
-/** The Workday note: what was left off and why, and whether the earlier bill is already in Workday. */
-export function statementCarryForwardNote(carry: StatementCarryForward, lookup: PriorInvoiceLookup): string {
+/**
+ * The Workday note: what was left off and why, and what the earlier-invoice search found. A match on supplier and
+ * total is a lead for AP, not proof, so the note asks AP to confirm it. `supplierChanged` is set when a repair retry
+ * saved the invoice under the default supplier, so the matches belong to the supplier first matched.
+ */
+export function statementCarryForwardNote(carry: StatementCarryForward, lookup: PriorInvoiceLookup, options: { supplierChanged?: boolean } = {}): string {
   const previous = money(carry.previousBalanceCents);
   const shortBy = carry.previousBalanceCents - carry.paymentsCents;
   const paymentText = carry.payments === null
     ? 'and no payment is shown against it'
     : `but the payments shown (${carry.payments}) do not cover it (${money(shortBy)} short)`;
   const head = `The document prints a previous balance of ${previous} ${paymentText}, so the previous balance was left off as prior-period charges and only the ${money(carry.newChargesCents)} of new charges was booked. The printed balance due of ${printable(carry.printedBalanceDue)} includes that previous balance.`;
+  const who = options.supplierChanged ? 'the supplier first matched (this invoice was saved under the default supplier)' : 'this supplier';
   if (lookup.status === 'found') {
     const listed = lookup.invoiceNumbers.slice(0, INVOICES_LISTED).join(', ');
     const more = lookup.invoiceNumbers.length > INVOICES_LISTED ? `, and ${lookup.invoiceNumbers.length - INVOICES_LISTED} more` : '';
     return lookup.invoiceNumbers.length === 1
-      ? `${head} ${listed} for this supplier has a total of ${previous}, so the bill for that period is already in Workday.`
-      : `${head} These invoices for this supplier each have a total of ${previous}: ${listed}${more}. Check which one covers the previous balance.`;
+      ? `${head} ${listed} from ${who} has the same total (${previous}) and is probably the bill for that period; confirm it covers the previous balance.`
+      : `${head} These invoices from ${who} each have a total of ${previous}: ${listed}${more}. Confirm which one, if any, covers the previous balance.`;
   }
   const ask = 'Ask the supplier for the missing statement or bill for that period.';
   return lookup.status === 'none'
-    ? `${head} No earlier invoice for this supplier with a total of ${previous} was found in Workday, so the bill for that period may be missing. ${ask}`
+    ? `${head} No earlier invoice from ${who} with a total of ${previous} was found in Workday, so the bill for that period may be missing. ${ask}`
     : `${head} Workday was not searched for an earlier invoice, so the bill for that period may be missing. ${ask}`;
 }
 
@@ -170,10 +194,19 @@ export function earlierInvoiceWindow(invoiceDate: string | undefined, now: Date 
   return { onOrAfter: day(new Date(reference.getTime() - EARLIER_INVOICE_WINDOW_DAYS * DAY_MS)), onOrBefore: day(reference) };
 }
 
-/** The Workday note block for a bill that carried a previous balance forward, or an empty string for any other bill. */
-export async function statementNotesFor(
+/** Searches for the earlier bill once per bill; undefined for a bill that carried no balance forward. */
+export async function statementLookupFor(
   carry: StatementCarryForward | null | undefined,
   options: Parameters<typeof lookupPriorInvoices>[1]
-): Promise<string> {
-  return carry ? formatStatementNotes(statementCarryForwardNote(carry, await lookupPriorInvoices(carry, options))) : '';
+): Promise<PriorInvoiceLookup | undefined> {
+  return carry ? lookupPriorInvoices(carry, options) : undefined;
+}
+
+/** The Workday note block, rebuilt for each submit attempt so it follows the supplier Workday accepted. */
+export function statementNotesFor(
+  carry: StatementCarryForward | null | undefined,
+  lookup: PriorInvoiceLookup | undefined,
+  options: { supplierChanged?: boolean } = {}
+): string {
+  return carry && lookup ? formatStatementNotes(statementCarryForwardNote(carry, lookup, options)) : '';
 }

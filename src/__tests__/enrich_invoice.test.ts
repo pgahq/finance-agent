@@ -2894,7 +2894,52 @@ describe('enrich_invoice', () => {
     const notes = params.buildNotes([]);
     expect(notes).toContain('Previous balance: The document prints a previous balance of $800.00');
     expect(notes).toContain('Ask the supplier for the missing statement or bill for that period.');
+    expect(params.buildNotes([{ field: 'supplier', label: 'default supplier' }])).toContain('from the supplier first matched (this invoice was saved under the default supplier)');
+    expect(require('../lib/slack.js').notifyEnrichmentResult.mock.calls.at(-1)[0].extracted.amountDueNote).toBe('new charges only, $800.00 previous balance left off');
     expect(notes).toContain('Added 5 printed tax rows totaling $91.00 to header Tax_Amount');
+  });
+
+  it('leaves the previous-balance note and the Slack hint off when it only annotates, because nothing was booked', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { annotateSupplierInvoice, submitSupplierInvoiceUpdate, findSupplierInvoiceNumbersByTotal } = require('../lib/workday.js');
+    const { notifyEnrichmentResult } = require('../lib/slack.js');
+    findSupplierInvoiceNumbersByTotal.mockClear();
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'not_found',
+        confidence: 0.2,
+        extractedInformation: { supplierName: 'Unknown Supplier', memo: 'monthly statement' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'No supplier match' },
+        reason: 'No match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      extractedAmountDue: '$919.10',
+      extractedPriorPayments: [{ label: 'Payment Received', amount: '$100.00' }],
+      extractedStatementBalances: { previousBalance: '$142.50', newCharges: '$86.60' },
+      extractedInvoiceLines: [{ description: 'Service', quantity: 1, unitCost: '86.60', totalPrice: '86.60', hasDiscount: false }],
+    });
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    expect(submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
+    expect(findSupplierInvoiceNumbersByTotal).not.toHaveBeenCalled();
+    expect(annotateSupplierInvoice.mock.calls.at(-1)[1].notes).not.toContain('Previous balance:');
+    expect(notifyEnrichmentResult.mock.calls.at(-1)[0].extracted).not.toHaveProperty('amountDueNote');
   });
 
   describe('printed due date', () => {

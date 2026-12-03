@@ -4191,7 +4191,7 @@ describe('create_invoice', () => {
       return mocks;
     };
 
-    it('submits the new charges with every tax row in header tax, as a draft, and says the earlier bill is already in Workday', async () => {
+    it('submits the new charges with every tax row in header tax, as a draft, and names the earlier bill as a lead to confirm', async () => {
       const { workday, slack } = await run(statementEnrichment(), ['SUPIN-100001']);
 
       const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
@@ -4206,8 +4206,9 @@ describe('create_invoice', () => {
 
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('Previous balance: The document prints a previous balance of $800.00');
-      expect(notes).toContain('SUPIN-100001 for this supplier has a total of $800.00, so the bill for that period is already in Workday.');
+      expect(notes).toContain('SUPIN-100001 from this supplier has the same total ($800.00) and is probably the bill for that period; confirm it covers the previous balance.');
       expect(notes).not.toContain('Ask the supplier');
+      expect(submitArgs.buildNotes([{ field: 'supplier', label: 'default supplier' }])).toContain('SUPIN-100001 from the supplier first matched (this invoice was saved under the default supplier) has the same total');
       expect(notes).toContain('Amount check: Added 5 printed tax rows totaling $91.00 to header Tax_Amount so lines, freight, and tax equal the amount due. $31.00 of that is already inside the printed "Subtotal" $1,031.00');
       expect(notes).not.toContain('Review lines and header charges');
       expect(notes).not.toContain('Line subtotal review');
@@ -4221,7 +4222,7 @@ describe('create_invoice', () => {
       const { workday } = await run(statementEnrichment(), []);
 
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
-      expect(notes).toContain('No earlier invoice for this supplier with a total of $800.00 was found in Workday');
+      expect(notes).toContain('No earlier invoice from this supplier with a total of $800.00 was found in Workday');
       expect(notes).toContain('Ask the supplier for the missing statement or bill for that period.');
     });
 

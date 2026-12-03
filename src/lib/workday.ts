@@ -2759,7 +2759,8 @@ export function supplierInvoiceNumbersWithTotal(
 
 /**
  * Looks for the supplier's earlier invoices whose total is `totalCents`, dated `onOrAfter` to `onOrBefore`
- * (YYYY-MM-DD): the bill a statement's previous balance should already be on. Read-only.
+ * (YYYY-MM-DD): the bill a statement's previous balance should already be on. Read-only; stops at the first page
+ * that has a match, because one lead is enough for the note.
  */
 export async function findSupplierInvoiceNumbersByTotal(
   context: { workdayConfig: WorkdayConfig },
@@ -2793,6 +2794,7 @@ export async function findSupplierInvoiceNumbersByTotal(
       wids: options.excludeWids,
       suppliersInvoiceNumber: options.excludeSuppliersInvoiceNumber,
     }));
+    if (numbers.length) break;
   }
   return numbers;
 }

@@ -5,6 +5,7 @@ import {
   lookupPriorInvoices,
   statementAmountDueNote,
   statementCarryForwardNote,
+  statementLookupFor,
   statementNotesFor,
   type StatementBalanceInput,
   type StatementCarryForward,
@@ -129,19 +130,20 @@ describe('applyStatementCurrentCharges', () => {
 describe('statementCarryForwardNote', () => {
   const carry = applyStatementCurrentCharges(memberStatement).extractedStatementCarryForward as StatementCarryForward;
 
-  it('names the earlier invoice and drops the ask-supplier sentence when one with that total is found', () => {
+  it('names the earlier invoice as a lead to confirm, and drops the ask-supplier sentence, when one with that total is found', () => {
     const note = statementCarryForwardNote(carry, { status: 'found', invoiceNumbers: ['SUPIN-100001'] });
 
     expect(note).toBe(
-      'The document prints a previous balance of $800.00 but the payments shown ($0.00) do not cover it ($800.00 short), so the previous balance was left off as prior-period charges and only the $1,091.00 of new charges was booked. The printed balance due of $1,891.00 includes that previous balance. SUPIN-100001 for this supplier has a total of $800.00, so the bill for that period is already in Workday.'
+      'The document prints a previous balance of $800.00 but the payments shown ($0.00) do not cover it ($800.00 short), so the previous balance was left off as prior-period charges and only the $1,091.00 of new charges was booked. The printed balance due of $1,891.00 includes that previous balance. SUPIN-100001 from this supplier has the same total ($800.00) and is probably the bill for that period; confirm it covers the previous balance.'
     );
     expect(note).not.toContain('Ask the supplier');
+    expect(note).not.toContain('already in Workday');
   });
 
   it('asks AP to request the missing statement when no earlier invoice has that total', () => {
     const note = statementCarryForwardNote(carry, { status: 'none' });
 
-    expect(note).toContain('No earlier invoice for this supplier with a total of $800.00 was found in Workday');
+    expect(note).toContain('No earlier invoice from this supplier with a total of $800.00 was found in Workday');
     expect(note).toContain('Ask the supplier for the missing statement or bill for that period.');
   });
 
@@ -155,7 +157,15 @@ describe('statementCarryForwardNote', () => {
   it('lists several matching invoices without claiming one', () => {
     const note = statementCarryForwardNote(carry, { status: 'found', invoiceNumbers: ['A-1', 'A-2', 'A-3', 'A-4', 'A-5'] });
 
-    expect(note).toContain('each have a total of $800.00: A-1, A-2, A-3, and 2 more. Check which one covers the previous balance.');
+    expect(note).toContain('each have a total of $800.00: A-1, A-2, A-3, and 2 more. Confirm which one, if any, covers the previous balance.');
+  });
+
+  it('names the supplier first matched when a repair retry saved the invoice under the default supplier', () => {
+    const found = statementCarryForwardNote(carry, { status: 'found', invoiceNumbers: ['SUPIN-100001'] }, { supplierChanged: true });
+    const none = statementCarryForwardNote(carry, { status: 'none' }, { supplierChanged: true });
+
+    expect(found).toContain('SUPIN-100001 from the supplier first matched (this invoice was saved under the default supplier) has the same total');
+    expect(none).toContain('No earlier invoice from the supplier first matched (this invoice was saved under the default supplier)');
   });
 
   it('says no payment is shown when the bill prints no payment row', () => {
@@ -196,6 +206,31 @@ describe('lookupPriorInvoices', () => {
     expect(find).not.toHaveBeenCalled();
   });
 
+  it('gives up after the time budget so a slow Workday cannot push the invoice past the Lambda timeout', async () => {
+    jest.useFakeTimers();
+    try {
+      const find = jest.fn().mockReturnValue(new Promise(() => undefined));
+      const lookup = lookupPriorInvoices(carry, { supplierWID: 'supplier-1', find, timeoutMs: 5_000 });
+
+      await jest.advanceTimersByTimeAsync(5_000);
+
+      await expect(lookup).resolves.toEqual({ status: 'not_checked' });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('clears the timer when the search finishes first', async () => {
+    jest.useFakeTimers();
+    try {
+      await lookupPriorInvoices(carry, { supplierWID: 'supplier-1', find: async () => ['SUPIN-1'] });
+
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('never blocks the invoice when Workday fails', async () => {
     const find = jest.fn().mockRejectedValue(new Error('SOAP fault'));
 
@@ -203,15 +238,21 @@ describe('lookupPriorInvoices', () => {
   });
 });
 
-describe('statementNotesFor', () => {
-  it('is empty for a bill that carried no balance forward', async () => {
-    await expect(statementNotesFor(undefined, { supplierWID: 's', find: async () => [] })).resolves.toBe('');
-    await expect(statementNotesFor(null, { supplierWID: 's', find: async () => [] })).resolves.toBe('');
+describe('statementLookupFor and statementNotesFor', () => {
+  it('search and note nothing for a bill that carried no balance forward', async () => {
+    const find = jest.fn();
+
+    await expect(statementLookupFor(undefined, { supplierWID: 's', find })).resolves.toBeUndefined();
+    await expect(statementLookupFor(null, { supplierWID: 's', find })).resolves.toBeUndefined();
+    expect(find).not.toHaveBeenCalled();
+    expect(statementNotesFor(null, undefined)).toBe('');
+    expect(statementNotesFor(undefined, { status: 'none' })).toBe('');
   });
 
-  it('builds the note block with the lookup result', async () => {
+  it('builds the note block from the lookup result', async () => {
     const carry = applyStatementCurrentCharges(phoneBill).extractedStatementCarryForward as StatementCarryForward;
-    const notes = await statementNotesFor(carry, { supplierWID: 's', find: async () => [] });
+    const lookup = await statementLookupFor(carry, { supplierWID: 's', find: async () => [] });
+    const notes = statementNotesFor(carry, lookup);
 
     expect(notes.startsWith('\n\nPrevious balance: The document prints a previous balance of $142.50')).toBe(true);
     expect(notes).toContain('($42.50 short)');
