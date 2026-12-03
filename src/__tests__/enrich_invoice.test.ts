@@ -49,6 +49,7 @@ jest.mock('../lib/workday.js', () => ({
   }),
   submitSupplierInvoiceUpdate: jest.fn().mockResolvedValue({ success: true, appliedFallbacks: [] }),
   getSupplierAcceptedCurrencies: jest.fn(),
+  findSupplierInvoiceNumbersByTotal: jest.fn().mockResolvedValue([]),
   getSupplierInvoice: jest.fn().mockResolvedValue({ Invoice_Number: 'SUPIN-412727' }),
   annotateSupplierInvoice: jest.fn().mockResolvedValue(undefined),
   getPurchaseOrder: jest.fn().mockResolvedValue(undefined),
@@ -118,7 +119,7 @@ jest.mock('../lib/ai.js', () => {
   const toOcrResult = (full: any) => {
     const headerText = Object.fromEntries(
       Object.entries(full ?? {})
-        .filter(([key]) => key.startsWith('extracted') && !['extractedPaymentTerms', 'extractedInvoiceLines', 'extractedOtherCharges', 'extractedSummaryCharges', 'extractedLineSubtotal', 'extractedPartialPayment', 'extractedPriorPayments', 'extractedRetainage'].includes(key))
+        .filter(([key]) => key.startsWith('extracted') && !['extractedPaymentTerms', 'extractedInvoiceLines', 'extractedOtherCharges', 'extractedSummaryCharges', 'extractedLineSubtotal', 'extractedPartialPayment', 'extractedPriorPayments', 'extractedRetainage', 'extractedStatementBalances'].includes(key))
         .map(([key, value]) => [key, text(value)])
     );
     return {
@@ -132,6 +133,7 @@ jest.mock('../lib/ai.js', () => {
       extractedPartialPayment: full?.extractedPartialPayment ?? { label: '', percent: '', amount: '' },
       // The model lists retainage among the printed payment rows; code splits it out.
       extractedPriorPayments: [...(full?.extractedRetainage ? [{ label: full.extractedRetainage.label, amount: full.extractedRetainage.amount }] : []), ...(full?.extractedPriorPayments ?? [])],
+      extractedStatementBalances: full?.extractedStatementBalances ? `${full.extractedStatementBalances.previousBalance}; ${full.extractedStatementBalances.newCharges}` : '',
       extractedPaymentTerms: text(full?.extractedPaymentTerms?.name),
       invoiceLineQuantityDisplayed: full?.invoiceLineQuantityDisplayed,
       extractedInvoiceLines: (full?.extractedInvoiceLines ?? []).map((line: any) => ({
@@ -2877,6 +2879,119 @@ describe('enrich_invoice', () => {
     const notes = params.buildNotes([]);
     expect(notes).toContain('The invoice was booked for $12,000.00 on the PO\'s "Final payment for all remaining event charges" line ($13,500.00), $1,500.00 under that line; AP should follow up with the PO owner about the difference.');
     expect(notes).not.toContain('Line total review');
+  });
+
+  it('updates a statement draft with only the new charges, every tax row in header tax, and the previous-balance note', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate, findSupplierInvoiceNumbersByTotal } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    findSupplierInvoiceNumbersByTotal.mockResolvedValueOnce([]);
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'A Fictional Club', memo: 'monthly statement' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      extractedInvoiceDate: '2026-11-01',
+      extractedSuppliersInvoiceNumber: 'STMT-112626',
+      extractedAmountDue: '$1,891.00',
+      extractedLineSubtotal: { label: 'Subtotal', amount: '$1,031.00' },
+      extractedPriorPayments: [{ label: 'Payments', amount: '$0.00' }],
+      extractedStatementBalances: { previousBalance: '$800.00', newCharges: '$1,091.00' },
+      extractedOtherCharges: [
+        { label: 'Membership Sales Tax', amount: '$60.00' },
+        { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+        { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+        { label: 'Folio 200 - Local Tax 2%', amount: '$10.00' },
+        { label: 'Folio 200 - Sales Tax 6%', amount: '$11.00' },
+      ],
+      extractedInvoiceLines: [{ description: 'Dining and pro shop', quantity: 1, unitCost: '1000.00', totalPrice: '$1,000.00', hasDiscount: false }],
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementationOnce(async (extracted: Array<{ description: string }>) => ({
+      lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 1000, extendedAmount: 1000 })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.extractedAmountDue).toBe('$1,091.00');
+    expect(params.extractedTaxAmount).toBe('91.00');
+    expect(params.finalLines).toEqual([expect.objectContaining({ extendedAmount: 1000 })]);
+    expect(findSupplierInvoiceNumbersByTotal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ totalCents: 80000, excludeWids: ['test-invoice-id'], excludeSuppliersInvoiceNumber: 'STMT-112626' })
+    );
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('Previous balance: The document prints a previous balance of $800.00');
+    expect(notes).toContain('Ask the supplier for the missing statement or bill for that period.');
+    expect(params.buildNotes([{ field: 'supplier', label: 'default supplier' }])).toContain('from the supplier first matched (this invoice was saved under the default supplier)');
+    expect(require('../lib/slack.js').notifyEnrichmentResult.mock.calls.at(-1)[0].extracted.amountDueNote).toBe('new charges only, $800.00 previous balance left off');
+    expect(notes).toContain('Added 5 printed tax rows totaling $91.00 to header Tax_Amount');
+  });
+
+  it('leaves the previous-balance note and the Slack hint off when it only annotates, because nothing was booked', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { annotateSupplierInvoice, submitSupplierInvoiceUpdate, findSupplierInvoiceNumbersByTotal } = require('../lib/workday.js');
+    const { notifyEnrichmentResult } = require('../lib/slack.js');
+    findSupplierInvoiceNumbersByTotal.mockClear();
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'not_found',
+        confidence: 0.2,
+        extractedInformation: { supplierName: 'Unknown Supplier', memo: 'monthly statement' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'No supplier match' },
+        reason: 'No match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      extractedAmountDue: '$919.10',
+      extractedPriorPayments: [{ label: 'Payment Received', amount: '$100.00' }],
+      extractedStatementBalances: { previousBalance: '$142.50', newCharges: '$86.60' },
+      extractedInvoiceLines: [{ description: 'Service', quantity: 1, unitCost: '86.60', totalPrice: '86.60', hasDiscount: false }],
+    });
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    expect(submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
+    expect(findSupplierInvoiceNumbersByTotal).not.toHaveBeenCalled();
+    expect(annotateSupplierInvoice.mock.calls.at(-1)[1].notes).not.toContain('Previous balance:');
+    expect(notifyEnrichmentResult.mock.calls.at(-1)[0].extracted).not.toHaveProperty('amountDueNote');
   });
 
   describe('printed due date', () => {

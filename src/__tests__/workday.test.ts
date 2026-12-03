@@ -1,5 +1,5 @@
 import { debug } from '@pga/logger';
-import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, getSupplierAcceptedCurrencies, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
+import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
 import { isWorkdayValidationError } from '../lib/invoice_validation_failures.js';
 import { normalizeSupplierInvoiceLineAmounts, resolveHeaderChargeAmounts } from '../lib/invoice_lines.js';
@@ -9368,6 +9368,117 @@ describe('Workday utilities', () => {
       await annotateSupplierInvoice(mockContext, { invoiceWorkdayID: mockInvoiceWorkdayID });
 
       expect(capturedRequest.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Invoice_Date).toBe('2024-03-15');
+    });
+  });
+
+  describe('earlier supplier invoices with a given total', () => {
+    const mockContext = {
+      workdayConfig: {
+        domain: 'test.workday.com',
+        tenant: 'test-tenant',
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        refreshToken: 'test-refresh-token'
+      }
+    };
+    const invoice = (number: string, total: string, extra: Record<string, unknown> = {}, wid = `wid-${number}`) => ({
+      Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: wid }] },
+      Supplier_Invoice_Data: {
+        Invoice_Number: number,
+        Control_Amount_Total: total,
+        Invoice_Document_Status_Reference: { ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'APPROVED' }] },
+        ...extra,
+      },
+    });
+    const canceled = { Invoice_Document_Status_Reference: { ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'CANCELED' }] } };
+
+    it('keeps the invoices whose total is the amount, and skips canceled, denied, and excluded ones', () => {
+      const response = {
+        Response_Data: {
+          Supplier_Invoice: [
+            invoice('SUPIN-1', '800.00'),
+            invoice('SUPIN-2', '800.00', canceled),
+            invoice('SUPIN-3', '800.00', { Invoice_Cancel_Reason_Reference: { ID: [] } }),
+            invoice('SUPIN-4', '799.99'),
+            invoice('SUPIN-5', '800.00', { Suppliers_Invoice_Number: ' stmt-112 ' }),
+            invoice('SUPIN-6', '800.00', {}, 'wid-current'),
+            invoice('SUPIN-7', '800'),
+            invoice('SUPIN-8', '800.00', { Invoice_Document_Status_Reference: { ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'DENIED' }] } }),
+          ],
+        },
+      };
+
+      expect(supplierInvoiceNumbersWithTotal(response, 80000, { wids: ['wid-current'], suppliersInvoiceNumber: 'STMT-112' })).toEqual(['SUPIN-1', 'SUPIN-7']);
+      expect(supplierInvoiceNumbersWithTotal({ Response_Data: {} }, 80000)).toEqual([]);
+    });
+
+    it('reads a single invoice returned as an object', () => {
+      expect(supplierInvoiceNumbersWithTotal({ Response_Data: { Supplier_Invoice: invoice('SUPIN-9', '10.50') } }, 1050)).toEqual(['SUPIN-9']);
+    });
+
+    it('searches the supplier by invoice date window, page by page, with a read-only request', async () => {
+      const { soap } = require('strong-soap');
+      const mockClient = { setSecurity: jest.fn(), setEndpoint: jest.fn(), Get_Supplier_Invoices: jest.fn() };
+      soap.createClient.mockImplementation((_wsdlPath: any, _options: any, callback: any) => callback(null, mockClient));
+      mockClient.Get_Supplier_Invoices
+        .mockImplementationOnce((_request: any, callback: any) => callback(null, {
+          Response_Results: { Total_Pages: 2 },
+          Response_Data: { Supplier_Invoice: [invoice('SUPIN-1', '12.00')] },
+        }))
+        .mockImplementationOnce((_request: any, callback: any) => callback(null, {
+          Response_Results: { Total_Pages: 2 },
+          Response_Data: { Supplier_Invoice: [invoice('SUPIN-2', '800.00')] },
+        }));
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ access_token: 'mock-access-token' }) });
+
+      const numbers = await findSupplierInvoiceNumbersByTotal(mockContext, {
+        supplierWID: 'supplier-wid-001',
+        totalCents: 80000,
+        onOrAfter: '2026-06-04',
+        onOrBefore: '2026-11-01',
+      });
+
+      expect(numbers).toEqual(['SUPIN-2']);
+      expect(mockClient.Get_Supplier_Invoices).toHaveBeenCalledTimes(2);
+      expect(mockClient.Get_Supplier_Invoices.mock.calls[0][0]).toEqual({
+        Get_Supplier_Invoices_Request: {
+          Request_Criteria: {
+            Supplier_Reference: [{ ID: [{ $attributes: { type: 'WID' }, $value: 'supplier-wid-001' }] }],
+            Invoice_Date_On_or_After: '2026-06-04',
+            Invoice_Date_On_or_Before: '2026-11-01',
+          },
+          Response_Filter: { Page: 1, Count: 100 },
+          Response_Group: { Include_Reference: true, Include_Attachment_Data: false },
+        },
+      });
+      expect(mockClient.Get_Supplier_Invoices.mock.calls[1][0].Get_Supplier_Invoices_Request.Response_Filter).toEqual({ Page: 2, Count: 100 });
+    });
+
+    it('stops at the first page that has a match', async () => {
+      const { soap } = require('strong-soap');
+      const mockClient = { setSecurity: jest.fn(), setEndpoint: jest.fn(), Get_Supplier_Invoices: jest.fn() };
+      soap.createClient.mockImplementation((_wsdlPath: any, _options: any, callback: any) => callback(null, mockClient));
+      mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => callback(null, {
+        Response_Results: { Total_Pages: 5 },
+        Response_Data: { Supplier_Invoice: [invoice('SUPIN-1', '800.00')] },
+      }));
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ access_token: 'mock-access-token' }) });
+
+      await expect(findSupplierInvoiceNumbersByTotal(mockContext, {
+        supplierWID: 'supplier-wid-001', totalCents: 80000, onOrAfter: '2026-06-04', onOrBefore: '2026-11-01',
+      })).resolves.toEqual(['SUPIN-1']);
+      expect(mockClient.Get_Supplier_Invoices).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects when Workday returns a fault, so the caller notes the search was not made', async () => {
+      const { soap } = require('strong-soap');
+      const mockClient = { setSecurity: jest.fn(), setEndpoint: jest.fn(), Get_Supplier_Invoices: jest.fn((_r: any, cb: any) => cb(new Error('SOAP fault'), null)) };
+      soap.createClient.mockImplementation((_wsdlPath: any, _options: any, callback: any) => callback(null, mockClient));
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ access_token: 'mock-access-token' }) });
+
+      await expect(findSupplierInvoiceNumbersByTotal(mockContext, {
+        supplierWID: 'supplier-wid-001', totalCents: 80000, onOrAfter: '2026-06-04', onOrBefore: '2026-11-01',
+      })).rejects.toThrow('SOAP fault');
     });
   });
 

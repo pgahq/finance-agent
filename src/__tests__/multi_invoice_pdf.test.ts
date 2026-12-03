@@ -72,6 +72,7 @@ function ocrResponseFor(numbers: string[], amountDue: string, poNumber: string):
     extractedLineSubtotal: { label: '', amount: '' },
     extractedPartialPayment: { label: '', percent: '', amount: '' },
     extractedPriorPayments: [],
+    extractedStatementBalances: '',
     extractedPurchaseOrderNumber: poNumber,
     extractedAccountNumber: '',
     bankingInfoPrinted: false,

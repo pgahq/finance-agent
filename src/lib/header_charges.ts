@@ -445,7 +445,13 @@ function toCents(value: number): number {
   return Math.round(value * 100);
 }
 
+const CHARGES_LISTED = 4;
+
 function describeCharges(candidates: TaxCandidate[]): string {
+  if (candidates.length > CHARGES_LISTED) {
+    const totalCents = candidates.reduce((total, candidate) => total + candidate.cents, 0);
+    return `${candidates.length} printed tax rows totaling ${formatChargeDollars(totalCents / 100)}`;
+  }
   return candidates.map(candidate => `"${printable(candidate.label)}" ${formatChargeDollars(candidate.cents / 100)}`).join(' and ');
 }
 
@@ -456,13 +462,15 @@ export interface PrintedLineSubtotal {
 }
 
 // Printed tax-like rows that could join header tax: label says tax, not payroll or employment tax, a nonzero amount
-// (a refund or credit is negative), not a restatement of the tax already read, and one entry per label and amount.
+// (a refund or credit is negative), not a restatement of the tax already read, and one entry per label and amount
+// unless `keepRepeats`.
 function printedTaxCandidates(input: {
   charges?: PrintedCharge[] | null;
   lines: ExtractedInvoiceLine[];
   poLines?: PayrollTaxContext['poLines'];
   taxLabel?: string | null;
   currentTaxCents: number;
+  keepRepeats?: boolean;
 }): TaxCandidate[] {
   const seen = new Set<string>();
   const candidates: TaxCandidate[] = [];
@@ -475,7 +483,7 @@ function printedTaxCandidates(input: {
     const unsignedCredit = !parsed.printedCredit && labelTokens(charge.label).some(token => TAX_CREDIT_WORDS.has(token));
     const cents = parsed.printedCredit ? -parsed.cents : parsed.cents;
     const key = `${normalizeLabel(charge.label)}|${cents}`;
-    if (seen.has(key)) continue;
+    if (!input.keepRepeats && seen.has(key)) continue;
     seen.add(key);
     candidates.push({ label: charge.label, cents, ...(unsignedCredit && { unsignedCredit: true }) });
   }
@@ -585,6 +593,22 @@ export function applyPrintedTaxCharges(input: {
   });
   if (candidates.length === 0) return unchanged;
 
+  // The same folio or check can print one tax several times at equal amounts. Those rows are separate money, so
+  // when the one-per-label-and-amount reading closes no gap, every printed row is tried, and only as an exact total.
+  const closingGap = (gapCents: number): { applied: TaxCandidate[]; ambiguous: boolean } => {
+    const closed = closeGap(candidates, gapCents);
+    if (closed.applied.length || closed.ambiguous) return closed;
+    const withRepeats = printedTaxCandidates({
+      charges: input.charges,
+      lines: input.lines,
+      poLines: input.poLines,
+      taxLabel: input.taxLabel,
+      currentTaxCents,
+      keepRepeats: true,
+    });
+    return withRepeats.length > candidates.length ? closeGap(withRepeats, gapCents) : closed;
+  };
+
   const printedTax = currentTaxCents > 0
     ? `${input.taxLabel ? `"${printable(input.taxLabel)}" ` : ''}${formatChargeDollars(currentTax)}`
     : undefined;
@@ -630,9 +654,15 @@ export function applyPrintedTaxCharges(input: {
   };
   let reason: NotAddedReason = 'noTie';
   if (gapCents !== 0) {
-    const { applied, ambiguous } = closeGap(candidates, gapCents);
+    const { applied, ambiguous } = closingGap(gapCents);
     if (applied.length) {
-      const closed = result(applied, 'Added {charges} to header Tax_Amount so lines, freight, and tax equal the amount due.');
+      const subtotalCents = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
+      const insideSubtotalCents = subtotalCents == null ? 0 : subtotalCents - toCents(totals.lineTotal) - toCents(totals.freight);
+      const addedCents = applied.reduce((total, candidate) => total + candidate.cents, 0);
+      const inside = insideSubtotalCents > 0 && insideSubtotalCents < addedCents
+        ? ` ${formatChargeDollars(insideSubtotalCents / 100)} of that is already inside the printed "${printable(input.lineSubtotal?.label)}" ${formatChargeDollars((subtotalCents ?? 0) / 100)}, which is why the lines come to less than that subtotal.`
+        : '';
+      const closed = result(applied, `Added {charges} to header Tax_Amount so lines, freight, and tax equal the amount due.${inside}`);
       if (closed) return closed;
       reason = 'nonPositiveTax';
     } else if (ambiguous) {
@@ -647,7 +677,7 @@ export function applyPrintedTaxCharges(input: {
   const freightCents = toCents(chargeAmount(input.freight) ?? 0);
   const subtotalGapCents = toCents(amountDue) - subtotalCents - freightCents - currentTaxCents;
   if (subtotalGapCents === 0) return notAdded(reason);
-  const { applied, ambiguous } = closeGap(candidates, subtotalGapCents);
+  const { applied, ambiguous } = closingGap(subtotalGapCents);
   if (applied.length === 0) return notAdded(ambiguous ? 'ambiguous' : reason);
   const label = printable(input.lineSubtotal?.label);
   return result(

@@ -151,6 +151,21 @@ export const InvoiceEnrichmentSchema = z.object({
 
   invoiceNumbersInDocument: z.array(z.string()).nullable().optional().describe('Every separate invoice number the document reader found in the supplier invoice document, set by code from the document read and never by a model. Null when none was printed.'),
 
+  extractedStatementBalances: z.object({
+    previousBalance: z.string(),
+    newCharges: z.string(),
+  }).nullable().optional().describe('The printed previous balance and new charges of a bill that carries a balance forward. Null when the document is not laid out that way.'),
+
+  extractedStatementCarryForward: z.object({
+    previousBalance: z.string(),
+    previousBalanceCents: z.number(),
+    payments: z.string().nullable(),
+    paymentsCents: z.number(),
+    newCharges: z.string(),
+    newChargesCents: z.number(),
+    printedBalanceDue: z.string(),
+  }).nullable().optional().describe('Set by code and never by a model: the previous balance left off when extractedAmountDue was replaced by the new charges of a bill that carries a balance forward. Null otherwise.'),
+
   extractedRowsAddedOnSecondRead: z.array(z.object({
     description: z.string(),
     totalPrice: z.string().nullable(),

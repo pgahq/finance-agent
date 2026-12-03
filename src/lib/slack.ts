@@ -858,6 +858,7 @@ export interface EnrichmentNotification {
     dueDate?: string;
     dueDateNotApplied?: boolean;
     amountDue?: string;
+    amountDueNote?: string;
     suppliersInvoiceNumber?: string;
     freightAmount?: string;
     taxAmount?: string;
@@ -960,7 +961,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
 
   if (extracted.invoiceDate) changeLines.push(`*Invoice Date* → ${extracted.invoiceDate}`);
   if (extracted.dueDate) changeLines.push(dueDateChangeLine(extracted.dueDate, extracted.dueDateNotApplied));
-  if (extracted.amountDue) changeLines.push(`*Amount Due* → ${extracted.amountDue}`);
+  if (extracted.amountDue) changeLines.push(`*Amount Due* → ${extracted.amountDue}${extracted.amountDueNote ? ` (${extracted.amountDueNote})` : ''}`);
   if (extracted.suppliersInvoiceNumber) changeLines.push(`*Supplier Invoice #* → ${extracted.suppliersInvoiceNumber}`);
   if (extracted.freightCleared) changeLines.push('*Freight* → none');
   else if (extracted.freightAmount) changeLines.push(`*Freight* → ${extracted.freightAmount}`);

@@ -941,6 +941,7 @@ export function reimbursementOcr(reimbursement: AppliedReimbursement): InvoiceOc
     extractedLineSubtotal: null,
     extractedPartialPayment: null,
     extractedPriorPayments: null,
+    extractedStatementBalances: null,
     extractedRetainage: null,
     extractedPurchaseOrderNumber: null,
     bankingInfoPrinted: false,

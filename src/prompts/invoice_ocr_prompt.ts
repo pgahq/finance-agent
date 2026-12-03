@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { InvoiceEnrichmentSchema } from './enrich_invoice_prompt.js';
 import { isRetainageHeldLabel } from '../lib/retainage_label.js';
+import type { StatementCarryForward } from '../lib/statement_balance.js';
 
 const enrichment = InvoiceEnrichmentSchema.shape;
 const extractedLine = enrichment.extractedInvoiceLines.unwrap().element.shape;
@@ -73,6 +74,7 @@ export const InvoiceOcrSchema = z.object({
     label: z.string().describe('The exact printed label of the row (e.g. "Less deposit paid", "Previous payments").'),
     amount: z.string().describe('The amount as printed (e.g. "$17,977.50"). Never compute it.'),
   })).describe('Payments, deposits, or credits the document shows as already received, which reduce the amount due. Return an empty array when none is printed.'),
+  extractedStatementBalances: z.string().describe('Only for a bill laid out as previous balance, payments, and new charges adding up to a balance due, such as a phone, utility, or member account statement: the printed previous balance (the carried-forward balance from the earlier period, on a row such as "Previous Balance", "Balance Forward", or "Prior Balance"), a semicolon, then the printed total of the current period\'s new charges (a row such as "New Charges" or "Current Charges"), exactly like "$142.50; $86.60". Empty string for any other document, including an invoice that only shows payments against a contract total, and when either figure is not printed.'),
   bankingInfoPrinted: z.boolean().describe('True when any document prints bank details a payer would use to send money to the supplier: a bank account number, a routing or ABA number, a SWIFT/BIC or IBAN, or ACH or wire instructions. False otherwise. Never copy the numbers themselves.'),
   extractedPurchaseOrderNumber: printedText(enrichment.extractedPurchaseOrderNumber),
   extractedAccountNumber: printedText(enrichment.extractedAccountNumber),
@@ -124,7 +126,7 @@ type InvoiceOcrLine = Omit<NullableText<InvoiceOcrResponse['extractedInvoiceLine
 };
 
 // The model response with empty strings and arrays turned back into null, matching InvoiceEnrichmentResult.
-export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNumbersInDocument' | 'printedSupplier' | 'printedBillTo' | 'extractedPaymentTerms' | 'extractedInvoiceLines' | 'extractedOtherCharges' | 'extractedSummaryCharges' | 'extractedLineSubtotal' | 'extractedPartialPayment' | 'extractedPriorPayments'> & {
+export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNumbersInDocument' | 'printedSupplier' | 'printedBillTo' | 'extractedPaymentTerms' | 'extractedInvoiceLines' | 'extractedOtherCharges' | 'extractedSummaryCharges' | 'extractedLineSubtotal' | 'extractedPartialPayment' | 'extractedPriorPayments' | 'extractedStatementBalances'> & {
   /** Every separate invoice number the model saw in the supplier invoice document; null when none. */
   invoiceNumbersInDocument?: string[] | null;
   extractedLineSubtotal: InvoiceOcrLineSubtotal | null;
@@ -134,6 +136,10 @@ export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNu
   extractedSecondReadOutcome?: 'rejected' | 'inconclusive' | 'not_lines' | 'failed' | 'skipped' | null;
   extractedPartialPayment: InvoiceOcrPartialPayment | null;
   extractedPriorPayments: InvoiceOcrPriorPayment[] | null;
+  /** The printed previous balance and new charges of a bill that carries a balance forward; null unless both are printed. */
+  extractedStatementBalances: { previousBalance: string; newCharges: string } | null;
+  /** Set by code when the amount due was replaced by the new charges of a bill that carries a previous balance forward. */
+  extractedStatementCarryForward?: StatementCarryForward | null;
   /** The retainage row of a pay application, split out of the printed payment rows by code (the schema has no room for another object). */
   extractedRetainage: InvoiceOcrRetainage | null;
   extractedOtherCharges: InvoiceOcrOtherCharge[] | null;
@@ -225,7 +231,7 @@ function printsDiscount(lineDiscount: string | null | undefined): boolean {
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {
   const {
     printedSupplier, printedBillTo, extractedPaymentTerms, extractedInvoiceLines, extractedOtherCharges, extractedSummaryCharges,
-    invoiceNumbersInDocument, extractedLineSubtotal, extractedPartialPayment, extractedPriorPayments,
+    invoiceNumbersInDocument, extractedLineSubtotal, extractedPartialPayment, extractedPriorPayments, extractedStatementBalances,
     ...headerFields
   } = response;
   const paymentTerms = textOrNull(extractedPaymentTerms);
@@ -253,6 +259,8 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
   const retainage = retainageRow
     ? { label: retainageRow.label, percent: retainageRow.label.match(/(\d+(?:\.\d+)?)\s*%/)?.[0].replace(/\s+/g, '') ?? null, amount: retainageRow.amount }
     : null;
+  const [previousBalance, newCharges, ...extraFigures] = (typeof extractedStatementBalances === 'string' ? extractedStatementBalances : '').split(';').map(figure => figure.trim());
+  const statementBalances = previousBalance && newCharges && extraFigures.length === 0 ? { previousBalance, newCharges } : null;
   const invoiceNumbers = (invoiceNumbersInDocument ?? []).map(number => number.trim()).filter(Boolean);
   return {
     ...nullableTextFields(headerFields),
@@ -260,6 +268,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedLineSubtotal: lineSubtotal,
     extractedPartialPayment: partialPayment,
     extractedPriorPayments: priorPayments.length ? priorPayments : null,
+    extractedStatementBalances: statementBalances,
     extractedRetainage: retainage,
     extractedDueDate: normalizePrintedDate(headerFields.extractedDueDate),
     extractedOtherCharges: otherCharges.length ? otherCharges : null,
@@ -339,6 +348,8 @@ When the invoice bills a deposit, advance, or partial payment instead of the ful
 
 When the document shows payments, deposits, or credits already received that reduce the amount due (for example "Less deposit paid", "Previous payments", "Payments received", or "Payments applied"), list each such row in \`extractedPriorPayments\` with its exact printed label and amount as printed. These rows are settled, so they never go in \`extractedPartialPayment\`, \`extractedLineSubtotal\`, or the other charge fields. For example, an invoice with Total Contract Price $23,887.00, Payments Received $17,977.50, and Balance Due $5,909.50 must return extractedLineSubtotal { label: "Total Contract Price", amount: "$23,887.00" }, extractedPriorPayments [{ label: "Payments Received", amount: "$17,977.50" }], and extractedAmountDue "$5,909.50". Never compute an amount, and return an empty array when the document prints no such row.
 
+A bill can instead be laid out as a carried-forward balance plus the current period's charges: a phone, utility, or member account statement that prints a previous balance (\`Previous Balance\`, \`Balance Forward\`, \`Prior Balance\`), the payments received since, the new charges for this period (\`New Charges\`, \`Current Charges\`), and a balance due that adds them up. For that layout, populate \`extractedStatementBalances\` with the printed previous balance, a semicolon, and the printed total of the new charges, list the payments row in \`extractedPriorPayments\`, and put the printed balance due in \`extractedAmountDue\` as usual (code books only the new charges). Never compute an amount. Leave \`extractedStatementBalances\` empty when the document prints no carried-forward balance or no total of new charges, and for an invoice that only shows payments against a contract total. For example, a statement with Previous Balance $142.50, Payment Received ($100.00), New Charges $86.60, and Balance Due $129.10 must return extractedStatementBalances "$142.50; $86.60", extractedPriorPayments [{ label: "Payment Received", amount: "($100.00)" }], and extractedAmountDue "$129.10". The charge rows and taxes belong to the new charges, and \`extractedLineSubtotal\` stays the printed total of the line rows, not the new charges.
+
 A construction pay application or progress billing (an AIA G702 "Application and Certificate for Payment") bills only what was earned since the last certificate, so the contract sum is never the amount to book. Its lines run: 3 Contract Sum to Date, 4 Total Completed and Stored to Date, 5 Retainage (a percentage of the completed work), 6 Total Earned Less Retainage, 7 Less Previous Certificates for Payment, 8 Current Payment Due, and 9 Balance to Finish. Put the work completed to date in \`extractedLineSubtotal\`: "Total Completed and Stored to Date" (line 4) when the form prints it, and "Contract Sum to Date" (line 3) only when no completed-to-date figure is printed, which is not expected on a G702 (the two match only when the work is 100% done). On a pay application this overrides the line-table total above. List "Less Previous Certificates for Payment" in \`extractedPriorPayments\`, and also list the retainage row there when it prints a retainage amount (keeping any percentage in the label; code separates it from the payments). Put "Current Payment Due" in \`extractedAmountDue\`. "Balance to Finish, including retainage" (line 9) and the per-line BALANCE column are what remains of the contract, never retainage or a payment, so never list them in \`extractedPriorPayments\`. Retainage never goes in \`extractedSummaryCharges\`, \`extractedOtherCharges\`, or \`extractedPartialPayment\`. For example, a pay application with Contract Sum to Date $612,500.00, Total Completed and Stored to Date $551,250.00, Total retainage $0.00, Less Previous Certificates for Payment $367,500.00, Current Payment Due $183,750.00, and Balance to Finish $61,250.00 must return extractedLineSubtotal { label: "Total Completed and Stored to Date", amount: "$551,250.00" } (not the contract sum), extractedPriorPayments [{ label: "Less Previous Certificates for Payment", amount: "$367,500.00" }] (the $61,250.00 balance to finish is not listed), and extractedAmountDue "$183,750.00". When the same form holds back 10% ($55,125.00), it also lists { label: "Retainage 10%", amount: "$55,125.00" }. Never compute an amount, and list no retainage row when the document prints none.
 
 ---
@@ -369,8 +380,9 @@ Also populate \`extractedTaxRate\` with the sales or use tax rate the invoice pr
 
 An invoice can print more than one tax row, for example "Sales Tax 8.25%" and "5% EnvChg Tax". Put the main sales tax in \`extractedTaxAmount\`. List every additional row whose printed label says tax in \`extractedOtherCharges\` with its exact printed label and printed amount, even when the row is printed in the line table, and do not put it in \`extractedInvoiceLines\`.
 
-- A row in the line table that prints a quantity, a unit price, and its own extended amount (for example \`1 PROPERTY TAX SURCHARGE 20.220 EACH 20.22\`) is a priced line item, not an additional tax row, even when its label contains the word tax. Return it in \`extractedInvoiceLines\`. Rows that print only a label and an amount (\`Sales Tax\`, \`5% EnvChg Tax\`) are tax rows.
+- A row in the line table that prints a quantity, a unit price, and its own extended amount (for example \`1 PROPERTY TAX SURCHARGE 20.220 EACH 20.22\`) is a priced line item, not an additional tax row, even when its label contains the word tax. Return it in \`extractedInvoiceLines\`. Rows that print only a label and an amount (\`Sales Tax\`, \`5% EnvChg Tax\`) are tax rows. A row whose own label prints a percentage tax rate is covered by the next bullet.
 - Header tax is only sales and use tax. A "Taxes" or "Tax" row on an invoice that bills payroll cost back to PGA (its line items are wages, 401K, benefits, medical, workers comp, and similar) is employer payroll tax, a billed charge, even when the invoice also prints "Sales Tax Amount $0.00". Do not list it here or in \`extractedTaxAmount\`: return it in \`extractedInvoiceLines\` with the other rows, with its printed amount. A row labeled payroll tax, employer tax, employment tax, or FICA is the same.
+- A tax whose own label prints a percentage rate and that is computed on the charge it sits beside or under is a tax row even when it prints a quantity and a unit price: a tax column or tax row on a charge (\`Golf Local Tax 2%  5.76\`, \`Sales Tax Add On 8.25%  0.80\`). List each nonzero printed amount in \`extractedOtherCharges\`, never in \`extractedInvoiceLines\`, and skip a $0.00 one. Such taxes repeat for many charges, so list every nonzero amount as its own entry, including repeats of the same label and amount, and prefix the label with the folio, check, heading, or item it is printed under (\`Folio 349284 - Golf Local Tax 2%\`) so equal amounts under different charges stay distinct. This prefix is the one exception to copying the label exactly.
 - A tax refund, credit, or adjustment row (\`State Tax Refund -$0.40\`) is a tax row too. List it here with its printed sign: keep the minus sign or parentheses exactly as printed, and do not drop the sign or turn it positive. It belongs here wherever it prints, including inside a group of charges that has its own subtotal (a refund listed among the gas charges before a "Current Charges Total"), not in \`extractedInvoiceLines\`.
 - Only rows whose label says tax (tax, VAT, GST, HST). Do not list any other fee or charge here: fuel surcharges, service charges, convenience fees, and similar rows stay exactly where Parts 5 and 9 put them (freight in the freight fields, everything else as a line item).
 - Copy the label exactly as printed. Do not rename a row or add the word "Tax" to a label that does not print it.
@@ -478,7 +490,7 @@ Extract the individual line items from the invoice document. A retainage or rete
 
 Extract every printed row, in document order. Two rows with the same description, quantity, and price are two separate charges when they are printed under different dates, events, or section headings, or in different places; return both. Only skip a row that is clearly the same printed row repeated, such as a page header or a table carried over onto the next page.
 
-Exclude any lines that represent tax charges (e.g. "VAT", "GST", "HST", "Sales Tax", "EnvChg Tax") — capture the main tax in \`extractedTaxAmount\` and any additional tax row in \`extractedOtherCharges\` instead. The exception is employer payroll tax: on an invoice that bills payroll cost (wages, 401K, benefits, medical, workers comp), a "Taxes" row is a line item, so return it as a row (Part 5.6).
+Exclude any lines that represent tax charges (e.g. "VAT", "GST", "HST", "Sales Tax", "EnvChg Tax", a tax printed with a percentage rate such as "Local Tax 2%") — capture the main tax in \`extractedTaxAmount\` and any additional tax row in \`extractedOtherCharges\` instead. The exception is employer payroll tax: on an invoice that bills payroll cost (wages, 401K, benefits, medical, workers comp), a "Taxes" row is a line item, so return it as a row (Part 5.6).
 Exclude a single freight, shipping, handling, or delivery charge from the lines — capture it in \`extractedFreightAmount\` instead. When several separate delivery, pickup, or similar rows are printed as priced table rows (Part 5), return every one of them as a line.
 
 Populate \`extractedInvoiceLines\` with all remaining line items found. If no line items can be extracted, omit the field.
