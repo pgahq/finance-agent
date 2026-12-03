@@ -133,7 +133,7 @@ jest.mock('../lib/ai.js', () => {
       extractedPartialPayment: full?.extractedPartialPayment ?? { label: '', percent: '', amount: '' },
       // The model lists retainage among the printed payment rows; code splits it out.
       extractedPriorPayments: [...(full?.extractedRetainage ? [{ label: full.extractedRetainage.label, amount: full.extractedRetainage.amount }] : []), ...(full?.extractedPriorPayments ?? [])],
-      extractedStatementBalances: full?.extractedStatementBalances ?? { previousBalance: '', newCharges: '' },
+      extractedStatementBalances: full?.extractedStatementBalances ? `${full.extractedStatementBalances.previousBalance}; ${full.extractedStatementBalances.newCharges}` : '',
       extractedPaymentTerms: text(full?.extractedPaymentTerms?.name),
       invoiceLineQuantityDisplayed: full?.invoiceLineQuantityDisplayed,
       extractedInvoiceLines: (full?.extractedInvoiceLines ?? []).map((line: any) => ({

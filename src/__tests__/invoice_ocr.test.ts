@@ -142,7 +142,7 @@ const ocrResponse: InvoiceOcrResponse = {
   extractedLineSubtotal: { label: '', amount: '' },
   extractedPartialPayment: { label: '', percent: '', amount: '' },
   extractedPriorPayments: [],
-  extractedStatementBalances: { previousBalance: '', newCharges: '' },
+  extractedStatementBalances: '',
   extractedPurchaseOrderNumber: 'PO-414007',
   extractedAccountNumber: 'AC-1033562',
   bankingInfoPrinted: true,
@@ -279,6 +279,15 @@ describe('invoice OCR pass', () => {
     }).extractedInvoiceLines ?? [];
 
     expect(row.hasDiscount).toBe(true);
+  });
+
+  it('reads the statement balances as one string, because a second field or a nested object overflows the compiled grammar (SUPIN-478192)', async () => {
+    const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
+    const jsonSchema: any = await zodSchema(InvoiceOcrSchema).jsonSchema;
+
+    expect(jsonSchema.properties.extractedStatementBalances).toMatchObject({ type: 'string' });
+    expect(jsonSchema.required).toContain('extractedStatementBalances');
+    expect(Object.keys(jsonSchema.properties.printedSupplier.properties)).toContain('industry');
   });
 
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
@@ -826,7 +835,7 @@ describe('invoice OCR pass', () => {
         extractedSummaryCharges: [],
         extractedLineSubtotal: { label: 'Subtotal', amount: '$1,031.00' },
         extractedPriorPayments: [{ label: 'Payments', amount: '$0.00' }],
-        extractedStatementBalances: { previousBalance: '$800.00', newCharges: '$1,091.00' },
+        extractedStatementBalances: '$800.00; $1,091.00',
         extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], description: 'Dining and pro shop', quantity: 1, unitCost: '$1,000.00', totalPrice: '$1,000.00' }],
         ...overrides,
       });
@@ -853,7 +862,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('keeps the printed balance due when the statement figures do not add up', async () => {
-        mockGetAiResponse.mockResolvedValue(statementResponse({ extractedStatementBalances: { previousBalance: '$700.00', newCharges: '$1,091.00' } }));
+        mockGetAiResponse.mockResolvedValue(statementResponse({ extractedStatementBalances: '$700.00; $1,091.00' }));
 
         const result = await extractInvoiceDocuments([pdf]);
 
@@ -1101,13 +1110,15 @@ describe('invoice OCR pass', () => {
       }))).toMatchObject({ extractedLineSubtotal: null, extractedPartialPayment: null });
     });
 
-    it('normalizes the printed statement balances and drops them unless both are printed', () => {
-      expect(normalizeInvoiceOcrResult(response({
-        extractedStatementBalances: { previousBalance: ' $800.00 ', newCharges: ' $1,091.00 ' },
-      })).extractedStatementBalances).toEqual({ previousBalance: '$800.00', newCharges: '$1,091.00' });
-      expect(normalizeInvoiceOcrResult(response({
-        extractedStatementBalances: { previousBalance: '$800.00', newCharges: '' },
-      })).extractedStatementBalances).toBeNull();
+    it('normalizes the printed statement balances and drops them unless both figures are printed', () => {
+      const balances = (extractedStatementBalances: string) => normalizeInvoiceOcrResult(response({ extractedStatementBalances })).extractedStatementBalances;
+
+      expect(balances(' $800.00 ;  $1,091.00 ')).toEqual({ previousBalance: '$800.00', newCharges: '$1,091.00' });
+      expect(balances('$800.00; ')).toBeNull();
+      expect(balances('; $1,091.00')).toBeNull();
+      expect(balances('$800.00')).toBeNull();
+      expect(balances('$800.00; $1,091.00; $5.00')).toBeNull();
+      expect(balances('')).toBeNull();
       const { extractedStatementBalances: _balances, ...older } = ocrResponse;
       expect(normalizeInvoiceOcrResult(older as InvoiceOcrResponse).extractedStatementBalances).toBeNull();
     });
