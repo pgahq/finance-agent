@@ -630,16 +630,13 @@ function sameSection(a: ExtractedInvoiceLine, b: ExtractedInvoiceLine): boolean 
     && (a.sectionLabel?.trim() ?? '') === (b.sectionLabel?.trim() ?? '');
 }
 
-/**
- * A priced row followed by its own breakdown (a usage total with its tier rows under it) bills the same charge
- * twice when both are booked. Each parent row whose next rows, in the same table and section, add up to its
- * amount exactly is a candidate; the breakdown rows are removed only when that, and nothing else, makes the lines
- * equal what the document prints: the line subtotal, or without one, the amount due less freight, tax, and every
- * printed tax row. A coincidental sum on an invoice whose lines already reconcile, several ways to reconcile, or a
- * printed deposit, payment, or retainage leaves every row in place for the amount check. The parent stays because
- * it names the service and is the single sum.
- */
-export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[], input: {
+interface PrintedLinesTarget {
+  cents: number;
+  /** The figure the lines are held to, worded for a review note. */
+  text: string;
+}
+
+interface PrintedLinesTargetInput {
   lineSubtotal?: PrintedLineSubtotal | null;
   amountDue?: string | null;
   /** Header freight and tax as they will be submitted (undefined when cleared). */
@@ -649,7 +646,39 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
   printedTaxCharges?: PrintedCharge[] | null;
   settlementPrinted?: boolean;
   poLines?: PayrollTaxContext['poLines'];
-}): RemovedBreakdownRows<T> {
+}
+
+// What the merchandise lines should total: the printed line subtotal, or without one, the amount due less freight,
+// tax, and every printed tax row.
+function printedLinesTarget(input: PrintedLinesTargetInput, lines: ExtractedInvoiceLine[]): PrintedLinesTarget | undefined {
+  const printedSubtotal = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
+  if (printedSubtotal != null) {
+    return { cents: printedSubtotal, text: `the printed "${printable(input.lineSubtotal?.label)}" ${formatChargeDollars(printedSubtotal / 100)}` };
+  }
+  const amountDue = chargeAmount(input.amountDue);
+  if (amountDue == null) return undefined;
+  const headerTaxCents = toCents(chargeAmount(input.tax) ?? 0);
+  const printedTaxCents = printedTaxCandidates({
+    charges: input.printedTaxCharges,
+    lines,
+    poLines: input.poLines,
+    taxLabel: input.taxLabel,
+    currentTaxCents: headerTaxCents,
+  }).reduce((sum, candidate) => sum + candidate.cents, 0);
+  const cents = toCents(amountDue) - toCents(chargeAmount(input.freight) ?? 0) - headerTaxCents - printedTaxCents;
+  return { cents, text: `the amount due less freight and tax, ${formatChargeDollars(cents / 100)}` };
+}
+
+/**
+ * A priced row followed by its own breakdown (a usage total with its tier rows under it) bills the same charge
+ * twice when both are booked. Each parent row whose next rows, in the same table and section, add up to its
+ * amount exactly is a candidate; the breakdown rows are removed only when that, and nothing else, makes the lines
+ * equal what the document prints: the line subtotal, or without one, the amount due less freight, tax, and every
+ * printed tax row. A coincidental sum on an invoice whose lines already reconcile, several ways to reconcile, or a
+ * printed deposit, payment, or retainage leaves every row in place for the amount check. The parent stays because
+ * it names the service and is the single sum.
+ */
+export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[], input: PrintedLinesTargetInput): RemovedBreakdownRows<T> {
   const unchanged: RemovedBreakdownRows<T> = { lines: allLines, removed: [] };
   // Freight rows are not part of the target (it leaves header freight out), so only merchandise rows are searched.
   const { merchandiseLines: lines } = splitFreightLines(allLines);
@@ -661,23 +690,9 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
   const cents = amounts.map(amount => toCents(amount as number));
   const totalCents = cents.reduce((sum, value) => sum + value, 0);
 
-  const printedSubtotal = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
-  let targetCents = printedSubtotal;
-  let targetText = printedSubtotal == null ? '' : `the printed "${printable(input.lineSubtotal?.label)}" ${formatChargeDollars(printedSubtotal / 100)}`;
-  if (targetCents == null) {
-    const amountDue = chargeAmount(input.amountDue);
-    if (amountDue == null) return unchanged;
-    const headerTaxCents = toCents(chargeAmount(input.tax) ?? 0);
-    const printedTaxCents = printedTaxCandidates({
-      charges: input.printedTaxCharges,
-      lines,
-      poLines: input.poLines,
-      taxLabel: input.taxLabel,
-      currentTaxCents: headerTaxCents,
-    }).reduce((sum, candidate) => sum + candidate.cents, 0);
-    targetCents = toCents(amountDue) - toCents(chargeAmount(input.freight) ?? 0) - headerTaxCents - printedTaxCents;
-    targetText = `the amount due less freight and tax, ${formatChargeDollars(targetCents / 100)}`;
-  }
+  const target = printedLinesTarget(input, lines);
+  if (!target) return unchanged;
+  const { cents: targetCents, text: targetText } = target;
   if (targetCents <= 0 || totalCents <= targetCents) return unchanged;
 
   const groupable = (index: number) => cents[index] > 0
@@ -725,6 +740,89 @@ export function removeBreakdownRows<T extends ExtractedInvoiceLine>(allLines: T[
     lines: allLines.filter(line => !removedRows.has(line)),
     removed: allLines.filter(line => removedRows.has(line)),
     note: `Left off ${removed.size === 1 ? 'row' : 'rows'} that break down a charge printed above ${removed.size === 1 ? 'it' : 'them'}: ${parts.join('; ')}. With ${removed.size === 1 ? 'it' : 'them'} left off the lines total ${remainingTotal}, ${targetText}.`,
+  };
+}
+
+export interface NettedLineDiscounts<T extends ExtractedInvoiceLine> {
+  lines: T[];
+  /** Review sentence naming the rows booked at their discounted amounts and the total they now reach. */
+  note?: string;
+}
+
+type PrintedLineDiscount = { kind: 'amount'; cents: number } | { kind: 'percent'; basisPoints: number };
+
+function parsePrintedLineDiscount(raw: string | null | undefined): PrintedLineDiscount | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  const percentPattern = /(\d+(?:\.\d+)?)\s*(?:%|percent\b)/gi;
+  const percents = [...text.matchAll(percentPattern)];
+  const withoutPercents = text.replace(percentPattern, ' ');
+  const amountPattern = /\$?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?/g;
+  const amounts = [...withoutPercents.matchAll(amountPattern)];
+  if (amounts.length + percents.length !== 1) return undefined;
+  // Only a plain discount phrase around the one figure ("-$200.00", "($25.00)", "Discount: 25.00", "5% off") counts.
+  const rest = withoutPercents.replace(amountPattern, ' ');
+  const opens = (text.match(/\(/g) ?? []).length;
+  const closes = (text.match(/\)/g) ?? []).length;
+  if (opens !== closes || !/^[\s\-\u2212():]*(?:(?:discount|off|less)\b[\s\-\u2212():]*)*$/i.test(rest)) return undefined;
+  if (percents.length === 1) return { kind: 'percent', basisPoints: Math.round(Number(percents[0][1]) * 100) };
+  return { kind: 'amount', cents: toCents(Number(`${amounts[0][1].replace(/,/g, '')}.${amounts[0][2] ?? '0'}`)) };
+}
+
+// The row's amount after its printed discount, when the row still shows the list amount (quantity x unit price) in
+// its total and prints a discount that can be applied.
+function discountedRowCents(line: ExtractedInvoiceLine): { listCents: number; netCents: number } | undefined {
+  if (line.hasDiscount !== true || line.quantity == null || !Number.isFinite(line.quantity) || line.quantity <= 0) return undefined;
+  const discount = parsePrintedLineDiscount(line.lineDiscount);
+  const unitCost = line.unitCost?.trim() ? parseExtractedUnitCost(line.unitCost) : undefined;
+  const total = line.totalPrice?.trim() ? parseExtractedLineAmount(line.totalPrice) : undefined;
+  if (!discount || unitCost == null || total == null || total <= 0) return undefined;
+  const listCents = toCents(total);
+  if (toCents(unitCost * line.quantity) !== listCents) return undefined;
+  const netCents = discount.kind === 'amount'
+    ? listCents - discount.cents
+    : Math.floor((listCents * (10000 - discount.basisPoints) + 5000) / 10000);
+  if (discount.kind === 'amount' ? discount.cents <= 0 : discount.basisPoints <= 0 || discount.basisPoints > 10000) return undefined;
+  return netCents >= 0 && netCents < listCents ? { listCents, netCents } : undefined;
+}
+
+/**
+ * A row that prints a discount is booked at its discounted amount, not its list price and not as list price plus a
+ * separate negative line. OCR is asked to return the discounted amount; when it returned the list amount (quantity x
+ * unit price) beside a printed discount, the row is netted here, but only when the netted rows, with every other
+ * row as read, equal what the document prints (the line subtotal, or without one, the amount due less freight, tax,
+ * and every printed tax row) and the lines did not already. Anything else leaves every row as read for the amount
+ * check. A printed deposit, payment, or retainage leaves the rows alone too. A discount printed only in the totals
+ * block is not a row discount here (`placeSummaryCharges` books it as a negative line).
+ */
+export function applyPrintedLineDiscounts<T extends ExtractedInvoiceLine>(allLines: T[], input: PrintedLinesTargetInput): NettedLineDiscounts<T> {
+  const unchanged: NettedLineDiscounts<T> = { lines: allLines };
+  if (input.settlementPrinted) return unchanged;
+  const { merchandiseLines: lines } = splitFreightLines(allLines);
+  const netted = new Map<T, { listCents: number; netCents: number }>();
+  for (const line of lines) {
+    const row = discountedRowCents(line);
+    if (row) netted.set(line, row);
+  }
+  if (netted.size === 0) return unchanged;
+  const amounts = lines.map(line => signedChargeLineAmount(line));
+  if (amounts.some(amount => amount == null)) return unchanged;
+  const target = printedLinesTarget(input, lines);
+  if (!target) return unchanged;
+  const asReadCents = amounts.reduce<number>((total, amount) => total + toCents(amount ?? 0), 0);
+  if (asReadCents === target.cents) return unchanged;
+  const nettedCents = asReadCents + [...netted.values()].reduce((total, row) => total + row.netCents - row.listCents, 0);
+  if (nettedCents !== target.cents) return unchanged;
+
+  const listCents = [...netted.values()].reduce((total, row) => total + row.listCents, 0);
+  const netCents = [...netted.values()].reduce((total, row) => total + row.netCents, 0);
+  const rows = netted.size === 1 ? 'row' : 'rows';
+  return {
+    lines: allLines.map(line => {
+      const row = netted.get(line);
+      return row ? { ...line, totalPrice: (row.netCents / 100).toFixed(2) } : line;
+    }),
+    note: `Booked ${netted.size} ${rows} at the discounted amount the invoice prints a discount on, not the list price: list ${formatChargeDollars(listCents / 100)} less discounts ${formatChargeDollars((listCents - netCents) / 100)} is ${formatChargeDollars(netCents / 100)}. With ${netted.size === 1 ? 'it' : 'them'} the lines total ${formatChargeDollars(nettedCents / 100)}, which equals ${target.text}.`,
   };
 }
 
@@ -1147,7 +1245,7 @@ function wholeCents(amount: number): number | undefined {
   return Math.abs(cents - Math.round(cents)) < 1e-6 ? Math.round(cents) : undefined;
 }
 
-type LinePriceReadingKind = 'unitPrice' | 'extension' | 'subtotal';
+type LinePriceReadingKind = 'unitPrice' | 'extension' | 'subtotal' | 'taxInclusive';
 
 interface LinePriceReading {
   kind: LinePriceReadingKind;
@@ -1201,8 +1299,29 @@ function subtotalReading(line: ExtractedInvoiceLine, pretax: PretaxSubtotal | un
   return { kind: 'subtotal', cents: pretax.cents };
 }
 
-function linePriceReading(line: ExtractedInvoiceLine, allowExtension: boolean, pretax?: PretaxSubtotal): LinePriceReading | undefined {
-  return singlePriceReading(line) ?? (allowExtension ? extensionReading(line) : undefined) ?? subtotalReading(line, pretax);
+// The only priced row prints a total that already contains the header tax: its amount, tax, and total print as
+// separate figures and OCR took the total. With no printed pre-tax figure to point at, the only evidence is the math,
+// so the reading is the price less the header tax, and the caller's reconcile check decides whether it holds.
+function taxInclusiveReading(line: ExtractedInvoiceLine, tax: TaxInclusiveContext | undefined): LinePriceReading | undefined {
+  if (!tax || line.hasDiscount === true || isChargeRowDescription(line.description)) return undefined;
+  if (line.quantity != null && line.quantity !== 1) return undefined;
+  const total = line.totalPrice ? chargeAmount(line.totalPrice) : undefined;
+  if (total == null) return undefined;
+  const totalCents = Math.round(total * 100);
+  if (line.unitCost?.trim()) {
+    const unitCost = parseExtractedUnitCost(line.unitCost);
+    if (unitCost == null || Math.round(unitCost * 100) !== totalCents) return undefined;
+  }
+  const cents = totalCents - tax.taxCents;
+  if (cents <= 0) return undefined;
+  // A printed line total is either the row total itself (a Subtotal column that includes tax) or the pre-tax amount;
+  // any other figure means the document's own numbers disagree with this reading.
+  if (tax.printedSubtotalCents != null && tax.printedSubtotalCents !== totalCents && tax.printedSubtotalCents !== cents) return undefined;
+  return { kind: 'taxInclusive', cents };
+}
+
+function linePriceReading(line: ExtractedInvoiceLine, allowExtension: boolean, pretax?: PretaxSubtotal, taxInclusive?: TaxInclusiveContext): LinePriceReading | undefined {
+  return singlePriceReading(line) ?? (allowExtension ? extensionReading(line) : undefined) ?? subtotalReading(line, pretax) ?? taxInclusiveReading(line, taxInclusive);
 }
 
 function describeSubtotalLines(lines: ExtractedInvoiceLine[], pretax: PretaxSubtotal): string {
@@ -1213,6 +1332,20 @@ function describeSubtotalLines(lines: ExtractedInvoiceLine[], pretax: PretaxSubt
 
 function subtotalNote(changed: ExtractedInvoiceLine[], pretax: PretaxSubtotal): string {
   return `${describeSubtotalLines(changed, pretax)}. Counted with that tax, the line overshoots the amount due, but the printed subtotal plus tax equals it, so the line total was set to ${formatChargeDollars(pretax.cents / 100)} and the tax is not counted twice.`;
+}
+
+function describeTaxInclusiveLines(lines: ExtractedInvoiceLine[], tax: TaxInclusiveContext): string {
+  return lines
+    .map(line => `"${printable(line.description)}" prints ${formatChargeDollars(chargeAmount(line.totalPrice) ?? 0)} as its total and the invoice also prints ${formatChargeDollars(tax.taxCents / 100)} of tax`)
+    .join('; ');
+}
+
+// Nothing printed proves the row holds the tax: the reading rests on the amount due. The note names the other reading
+// AP must rule out so it stays true even when the change is wrong.
+function taxInclusiveNote(changed: ExtractedInvoiceLine[], tax: TaxInclusiveContext, readings: Map<ExtractedInvoiceLine, number>): string {
+  const cents = changed.length ? readings.get(changed[0]) ?? 0 : 0;
+  const printed = formatChargeDollars(chargeAmount(changed[0]?.totalPrice) ?? 0);
+  return `${describeTaxInclusiveLines(changed, tax)}. Counted with that tax, the line overshoots the amount due, but taking the tax out of the line makes the line plus the tax equal it, so the line total was set to ${formatChargeDollars(cents / 100)} (the amount before tax) and the tax is not counted twice. If the invoice's amount due does not include this tax, set the line back to ${printed} and check the amount due.`;
 }
 
 function describeSinglePriceLines(lines: ExtractedInvoiceLine[]): string {
@@ -1253,9 +1386,18 @@ export interface PretaxSubtotal {
   amountDueCents: number;
 }
 
+/** The header tax a single priced line may already contain. */
+export interface TaxInclusiveContext {
+  taxCents: number;
+  /** The total OCR read for the line table, when one is printed; a printed total that fits neither reading argues against it. */
+  printedSubtotalCents?: number;
+}
+
 export interface LinePriceReadingOptions {
   /** Set when a single priced line may be the tax-inclusive total of an invoice that prints its subtotal and tax. */
   pretaxSubtotal?: PretaxSubtotal;
+  /** Set when a single priced line may be a row total that already contains the header tax, with no printed pre-tax figure. */
+  taxInclusive?: TaxInclusiveContext;
   /**
    * Whether a line whose printed total differs from quantity x unit price may take the product as its total.
    * Callers turn it off when a deposit, prior payment, or balance due is printed, because the lines then
@@ -1284,8 +1426,9 @@ export function reinterpretSinglePriceLines(
   const unchanged: SinglePriceReinterpretation = { lines };
   const allowExtension = options.allowExtension ?? true;
   const pretax = lines.length === 1 ? options.pretaxSubtotal : undefined;
+  const taxInclusive = lines.length === 1 ? options.taxInclusive : undefined;
   const eligible = lines.flatMap((line, index) => {
-    const reading = linePriceReading(line, allowExtension, pretax);
+    const reading = linePriceReading(line, allowExtension, pretax, taxInclusive);
     return reading == null ? [] : [{ index, reading }];
   });
   // Quantity x unit price rows share the cap with single-price rows, so too many of them must not switch off the
@@ -1303,7 +1446,7 @@ export function reinterpretSinglePriceLines(
       if (reading == null) return line;
       const totalPrice = formatChargeDollars(reading.cents / 100);
       if (reading.kind === 'unitPrice') return { ...line, unitCost: line.totalPrice, totalPrice };
-      if (reading.kind === 'subtotal') return { ...line, totalPrice, ...(line.unitCost?.trim() && { unitCost: totalPrice }) };
+      if (reading.kind === 'subtotal' || reading.kind === 'taxInclusive') return { ...line, totalPrice, ...(line.unitCost?.trim() && { unitCost: totalPrice }) };
       return { ...line, totalPrice };
     });
   };
@@ -1319,6 +1462,7 @@ export function reinterpretSinglePriceLines(
   const singlePrice = ofKind('unitPrice');
   const extension = ofKind('extension');
   const subtotal = ofKind('subtotal');
+  const taxIncluded = ofKind('taxInclusive');
   const products = new Map(changedEntries.map(entry => [lines[entry.index], entry.reading.cents]));
   return {
     lines: reinterpreted,
@@ -1326,6 +1470,7 @@ export function reinterpretSinglePriceLines(
       ...(singlePrice.length ? [singlePriceNote(singlePrice)] : []),
       ...(extension.length ? [extensionNote(extension, products)] : []),
       ...(subtotal.length && pretax ? [subtotalNote(subtotal, pretax)] : []),
+      ...(taxIncluded.length && taxInclusive ? [taxInclusiveNote(taxIncluded, taxInclusive, products)] : []),
     ].join(' '),
   };
 }
@@ -1371,6 +1516,32 @@ function pretaxSubtotalFor(context: SinglePriceChargeContext, lines: ExtractedIn
   );
   const taxCents = headerTaxCents + additional.reduce((total, candidate) => total + candidate.cents, 0);
   return additional.length && beforeTax + taxCents === amountDueCents ? { label, cents, taxCents, amountDueCents } : undefined;
+}
+
+// A use, consumer, or self-assessed tax is often one the customer pays on its own rather than a charge in the amount
+// due, so it is not evidence that the row total contains it. "Sales and use tax" is the ordinary billed tax.
+function isSelfAssessedTaxLabel(label: string | null | undefined): boolean {
+  const text = label?.toLowerCase() ?? '';
+  if (/\bconsumers?\b|\bself[\s-]*assess/.test(text)) return true;
+  if (/\bsales\b/.test(text)) return false;
+  return /\buse\s+tax(?:es)?\b/.test(text);
+}
+
+// A row total can hold the header tax only when the tax is printed and booked as header tax, and no deposit, payment,
+// or balance is printed (the lines are then expected to differ from the amount due, so a match proves nothing).
+function taxInclusiveFor(context: SinglePriceChargeContext): TaxInclusiveContext | undefined {
+  if (context.settlementPrinted || context.taxCleared) return undefined;
+  // Another printed tax row means the row total may hold both taxes while only one is the header tax, so the split
+  // cannot be established from the math alone.
+  if (context.printedTaxCharges?.length) return undefined;
+  if (isSelfAssessedTaxLabel(context.taxLabel)) return undefined;
+  const tax = chargeAmount(context.tax);
+  if (tax == null || tax <= 0) return undefined;
+  const subtotal = chargeAmount(context.lineSubtotal?.amount);
+  return {
+    taxCents: Math.round(tax * 100),
+    ...(subtotal != null && subtotal > 0 && { printedSubtotalCents: Math.round(subtotal * 100) }),
+  };
 }
 
 /** Whether the document or email prints a deposit, a payment already received, retainage, or a remaining balance. */
@@ -1430,5 +1601,6 @@ export function reinterpretSinglePriceLinesForCharges(
   return reinterpretSinglePriceLines(lines, reconciles, {
     allowExtension: !context.settlementPrinted,
     pretaxSubtotal: pretaxSubtotalFor(context, lines),
+    taxInclusive: taxInclusiveFor(context),
   });
 }

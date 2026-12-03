@@ -28,8 +28,10 @@ import {
 import { supin472322Header, supin472322PoLines, supin472322ProductionRows, supin472322Rows } from './fixtures/supin_472322.js';
 import { supin472108Header, supin472108PickupRow, supin472108ProductionRows, supin472108Rows } from './fixtures/supin_472108.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooFreeRow, mobileKangarooHeader, mobileKangarooRows } from './fixtures/mobile_kangaroo_2007056.js';
+import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
+import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 
@@ -121,6 +123,14 @@ jest.mock('../lib/invoice_enrichment.js', () => {
   return {
     ...actual,
     enrichInvoiceFromAttachments: jest.fn()
+  };
+});
+
+jest.mock('../lib/coding_reference.js', () => {
+  const actual = jest.requireActual('../lib/coding_reference.js');
+  return {
+    ...actual,
+    lookupCodingReference: jest.fn()
   };
 });
 
@@ -249,6 +259,7 @@ function freshRequire() {
     invoiceEnrichment: require('../lib/invoice_enrichment.js'),
     invoiceLines: require('../lib/invoice_lines.js'),
     reimbursementPacket: require('../lib/reimbursement_packet.js'),
+    codingReference: require('../lib/coding_reference.js'),
     database: require('../lib/database.js'),
     clustering: require('../lib/invoice_attachment_clustering.js'),
     s3: require('../lib/s3.js'),
@@ -1501,17 +1512,18 @@ describe('create_invoice', () => {
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([{ ...mobileKangarooCorrectedDisplayRow, unitCost: null }]);
     });
 
-    it('keeps the amount mismatch when no pre-tax subtotal is printed', async () => {
+    it('takes the tax out of the price when no pre-tax subtotal is printed', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
       invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedLineSubtotal: null }));
-      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built([builtLine(1, 'Display', 1, 713.37, 713.37)]));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built([builtLine(1, 'Display', 1, 659, 659)]));
 
       await processor({ data: [attachmentRequest('new-invoices/req-free-row-no-subtotal/invoice.pdf')] } as any);
 
-      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([mobileKangarooDisplayRow]);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([mobileKangarooCorrectedDisplayRow]);
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
       expect(notes).toContain('Free rows:');
-      expect(notes).not.toContain('Line price review');
+      expect(notes).toContain('Line price review: "Display" prints $713.37 as its total and the invoice also prints $54.37 of tax.');
+      expect(notes).not.toContain('Amount check');
     });
 
     it.each([
@@ -1543,6 +1555,48 @@ describe('create_invoice', () => {
       const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
       expect(submitArgs.finalLines.map((line: any) => line.description)).toEqual(['Display']);
       expect(submitArgs.buildNotes([])).toContain('Free rows: Line "Business Approved Free Diagnostics" bills $0.00 as read, so it was left off the invoice lines.');
+    });
+  });
+
+  describe('row printing amount, tax, and total as separate figures (SUPIN-478258)', () => {
+    const built = (extendedAmount: number) => ({
+      lines: [{ lineOrder: 1, description: taxInclusiveCorrectedRow.description, extendedAmount }],
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const enrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...taxInclusiveHeader,
+      extractedInvoiceLines: [taxInclusiveRow],
+      ...overrides
+    });
+
+    it('books the amount before tax and keeps the tax once as header tax', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built(1000));
+
+      await processor({ data: [attachmentRequest('new-invoices/req-tax-inclusive-row/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([taxInclusiveCorrectedRow]);
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toHaveLength(1);
+      expect(submitArgs.finalLines[0]).toMatchObject({ extendedAmount: 1000 });
+      expect(submitArgs.extractedTaxAmount).toBe('82.50');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line price review: "Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax.');
+      expect(notes).not.toContain('Amount check');
+    });
+
+    it('leaves a line that already prints the amount before tax alone', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedInvoiceLines: [preTaxRow] }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built(1000));
+
+      await processor({ data: [attachmentRequest('new-invoices/req-pre-tax-row/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([preTaxRow]);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Line price review');
     });
   });
 
@@ -1678,6 +1732,94 @@ describe('create_invoice', () => {
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('so the printed "Subtotal" $126,622.20, freight, and tax equal the amount due. The invoice lines did not match that subtotal and are checked separately.');
       expect(notes).toContain('Line subtotal review');
+    });
+  });
+
+  describe('rows that print their own discounts (fictional subscription invoice)', () => {
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')) || undefined,
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')) || 0,
+        hasDiscount: line.hasDiscount,
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const run = async (rows: unknown[], overrides: Record<string, unknown> = {}) => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, ...acmeHeader, extractedInvoiceLines: rows, ...overrides });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-acme-discounts/invoice.pdf')] } as any);
+      return { ...mocks, submitArgs: mocks.workday.submitNewSupplierInvoice.mock.calls[0][1] };
+    };
+
+    it('submits rows OCR read at their discounted amounts, keeps the $0.00 row, and sums both tax rows', async () => {
+      const { submitArgs, slack } = await run(acmeNetRows);
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([800, 0, 225, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).not.toContain('Line discount review');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('but the amount due is');
+      expect(slack.notifyResult.mock.calls[0][3].amountMismatch).toBeUndefined();
+    });
+
+    it('nets rows OCR left at list price beside a printed discount, and says so in the notes and in Slack', async () => {
+      const { submitArgs, slack, invoiceLines } = await run(acmeListRows);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].map((line: { totalPrice: string }) => line.totalPrice)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([800, 0, 225, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line discount review: Booked 2 rows at the discounted amount the invoice prints a discount on, not the list price: list $1,250.00 less discounts $225.00 is $1,025.00.');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('but the amount due is');
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.lineReview).toEqual([expect.stringMatching(/^Line discount review: Booked 2 rows/)]);
+      expect(slackDetails.amountMismatch).toBeUndefined();
+    });
+
+    it('still flags the invoice when OCR gave no discount to net the list-priced rows with, and still sums both tax rows', async () => {
+      const { submitArgs, slack } = await run(acmeListRows.map(row => ({ ...row, lineDiscount: null })));
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([1000, 0, 250, 200]);
+      expect(submitArgs.extractedTaxAmount).toBe('101.06');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Line subtotal review: The extracted lines total $1,450.00, but the document prints $1,225.00 as "Subtotal".');
+      expect(notes).not.toContain('Line discount review');
+      expect(slack.notifyResult.mock.calls[0][3].lineReview).toEqual(expect.arrayContaining([expect.stringMatching(/^Line subtotal review/)]));
+    });
+
+    it('does not net rows whose discounted amounts miss the printed subtotal', async () => {
+      const { submitArgs } = await run(acmeListRows, { extractedLineSubtotal: { label: 'Subtotal', amount: '$1,300.00' } });
+
+      expect(submitArgs.finalLines.map((line: { extendedAmount: number }) => line.extendedAmount)).toEqual([1000, 0, 250, 200]);
+      expect(submitArgs.buildNotes([])).not.toContain('Line discount review');
+    });
+
+    it('books a discount printed only in the totals block as a negative line, with no row discounts to net', async () => {
+      const rows = [
+        { description: 'Platform Seats (Pro)', descriptionCells: null, quantity: 10, unitCost: '$100.00', totalPrice: '$1,000.00', hasDiscount: false, lineDiscount: null, tableNumber: 1, sectionLabel: null },
+        { description: 'Support Add-on', descriptionCells: null, quantity: 1, unitCost: '$200.00', totalPrice: '$200.00', hasDiscount: false, lineDiscount: null, tableNumber: 1, sectionLabel: null },
+      ];
+      const { submitArgs } = await run(rows, {
+        extractedAmountDue: '$1,100.00',
+        extractedTaxAmount: null,
+        extractedTaxLabel: null,
+        extractedOtherCharges: null,
+        extractedLineSubtotal: { label: 'Subtotal', amount: '$1,200.00' },
+        extractedSummaryCharges: [{ label: 'Discount', amount: '-$100.00' }],
+      });
+
+      expect(submitArgs.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount]))
+        .toEqual([['Platform Seats (Pro)', 1000], ['Support Add-on', 200], ['Discount', -100]]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Added "Discount" -$100.00 from the invoice totals as an invoice line');
+      expect(notes).not.toContain('Line discount review');
     });
   });
 
@@ -5471,6 +5613,150 @@ describe('create_invoice', () => {
     expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][4]).toEqual(expect.objectContaining({
       costCenterId: '72200',
     }));
+  });
+
+  describe('coding copied from an earlier invoice named in an AP note', () => {
+    const AP_NOTE = 'Use exact same coding as SUPIN-900124 for Company, CC, SC, LOB, Memo';
+    const referenceCoding = {
+      invoiceNumber: 'SUPIN-900124',
+      workdayId: 'reference-invoice-wid',
+      canceled: false,
+      company: { workdayId: 'company-alpha-wid', referenceId: '801', name: 'Sample Company Alpha', origin: 'reference' },
+      lines: [
+        { costCenterId: 'CC-ALPHA', spendCategoryId: 'SC-ALPHA', lineOfBusiness: { id: 'LOB-ALPHA' }, memo: 'Alpha memo', otherWorktags: [] },
+        { costCenterId: 'CC-BETA', spendCategoryId: 'SC-BETA', lineOfBusiness: { id: 'LOB-BETA' }, memo: 'Beta memo', otherWorktags: [] },
+      ],
+    };
+    const twoLines = {
+      lines: [
+        { lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 60, extendedAmount: 60 },
+        { lineOrder: 2, description: 'Gadgets', quantity: 1, unitCost: 40, extendedAmount: 40 },
+      ],
+      appliedFallbacks: { fund: false, costCenter: true, spendCategory: true, lineOfBusiness: true },
+    };
+    const request = () => ({
+      data: [{
+        ...attachmentRequest('new-invoices/req-ref/invoice.pdf'),
+        emailContext: {
+          emailFrom: 'supplier@example.com',
+          subject: 'Invoice',
+          plainTextBody: `Invoice attached.\n\n${AP_NOTE}`,
+          conversationParts: AP_NOTE,
+          adminConversationParts: AP_NOTE,
+        },
+      }]
+    } as any);
+
+    it('copies company and line coding line by line and keeps the invoice number away from the matching model', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      expect(codingReference.lookupCodingReference).toHaveBeenCalledWith(
+        expect.anything(),
+        { invoiceNumber: 'SUPIN-900124', fields: ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'memo'] },
+        expect.anything()
+      );
+      const modelContext = invoiceEnrichment.enrichInvoiceFromAttachments.mock.calls[0][4];
+      expect(JSON.stringify(modelContext)).not.toContain('900124');
+      expect(modelContext.adminConversationParts).toContain('[earlier invoice]');
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('company-alpha-wid');
+      expect(submitArgs.companyReferenceType).toBe('WID');
+      expect(submitArgs.finalLines.map((line: any) => [line.costCenterId, line.spendCategoryId, line.lineOfBusinessId, line.memo])).toEqual([
+        ['CC-ALPHA', 'SC-ALPHA', 'LOB-ALPHA', 'Alpha memo'],
+        ['CC-BETA', 'SC-BETA', 'LOB-BETA', 'Beta memo'],
+      ]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Coding reference: copied Company, Cost Center, Spend Category, Line of Business, Line Memo from SUPIN-900124, line by line across 2 lines.');
+      expect(notes).not.toContain('SUPIN-900124 (no Workday match found)');
+    });
+
+    it('falls back to the usual coding and says why when the line counts differ', async () => {
+      const { processor, workday, slack, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('Default_OCR_Company');
+      expect(submitArgs.finalLines).toHaveLength(1);
+      expect(submitArgs.finalLines[0].costCenterId).not.toBe('CC-ALPHA');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('SUPIN-900124 was named for coding, but it has 2 lines and this invoice has 1');
+      expect(notes).toContain('could not be matched line by line');
+      expect(notes).toContain('Its company was not used either.');
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({
+          lineReview: expect.arrayContaining([expect.stringContaining('Coding from SUPIN-900124 not copied')]),
+        })
+      );
+    });
+
+    it('falls back and notes it when the invoice is not in Workday', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'not_found' });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+
+      await expect(processor(request())).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('Default_OCR_Company');
+      expect(submitArgs.buildNotes([])).toContain('no invoice with that number was found in Workday');
+    });
+
+    it('keeps a company the AP note names itself over the earlier invoice company', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      const { findDocumentsByReferenceIds } = require('../lib/database.js');
+      findDocumentsByReferenceIds.mockResolvedValue(new Map([
+        ['912', [{
+          workday_id: 'named-company-wid',
+          type: 'company',
+          content: 'Sample Company Beta',
+          metadata: { companyReferenceId: '912', companyName: 'Sample Company Beta' },
+        }]],
+      ]));
+      codingReference.lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(twoLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        emailWorktags: { company: { extracted: '912', name: 'Sample Company Beta', workdayId: 'named-company-wid', referenceId: '912' } },
+      });
+      const named = request();
+      named.data[0].emailContext.adminConversationParts = `${AP_NOTE}\nCompany 912`;
+
+      await expect(processor(named)).resolves.not.toThrow();
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.companyWID).toBe('named-company-wid');
+      expect(submitArgs.finalLines.map((line: any) => line.costCenterId)).toEqual(['CC-ALPHA', 'CC-BETA']);
+    });
+
+    it('does not look anything up for an invoice number that is not about coding', async () => {
+      const { processor, invoiceEnrichment, invoiceLines, codingReference } = freshRequire();
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+      const unrelated = request();
+      Object.assign(unrelated.data[0].emailContext, {
+        plainTextBody: 'Possible duplicate of SUPIN-900124',
+        conversationParts: 'Possible duplicate of SUPIN-900124',
+        adminConversationParts: 'Possible duplicate of SUPIN-900124',
+      });
+
+      await expect(processor(unrelated)).resolves.not.toThrow();
+
+      expect(codingReference.lookupCodingReference).not.toHaveBeenCalled();
+    });
   });
 
   it('should still submit an email-coded company when the PGA cache lookup misses', async () => {

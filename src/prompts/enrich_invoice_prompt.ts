@@ -3,8 +3,8 @@ import { z } from 'zod';
 // Coding fields shared by the invoice-wide email worktags and each email budget split
 const emailCodingFields = {
   event: z.object({
-    extracted: z.string().nullable().describe('The event name or description as mentioned in the email'),
-    workdayId: z.string().nullable().describe('The workdayId from the top result returned by findEvents (a WID used to reference the event in Workday). Populate after calling findEvents.'),
+    extracted: z.string().nullable().describe('The event name or description exactly as the email or AP notes write it, keeping any year ("26", "2026") and section code ("26ZB") they write'),
+    workdayId: z.string().nullable().describe('The workdayId of the `recommended` event returned by findEvents (a WID used to reference the event in Workday). Null when findEvents returns no recommended event. Populate after calling findEvents.'),
   }).nullable().describe('Event worktag resolved from email content. Null if no event was mentioned.'),
   lineOfBusiness: z.object({
     extracted: z.string().nullable().describe('The line of business name or reference as mentioned in the email'),
@@ -130,7 +130,7 @@ export const InvoiceEnrichmentSchema = z.object({
   extractedLineSubtotal: z.object({
     label: z.string().describe('The exact printed label of the line-table total (e.g. "Total Cost of Contracted Services", "Sub Total").'),
     amount: z.string().describe('The amount as printed (e.g. "$38,255.00").'),
-  }).nullable().optional().describe('The total the document prints for all of its line-table rows, before freight, tax, discounts, and any deposit or payment. Null when none is printed.'),
+  }).nullable().optional().describe('The total the document prints for all of its line-table rows, before freight, tax, discounts printed in the totals block, and any deposit or payment. When the rows print their own discounts, it is the printed total of the rows after those discounts. Null when none is printed.'),
 
   extractedPartialPayment: z.object({
     label: z.string().describe('The exact printed label of the deposit or advance-payment row (e.g. "Advance Deposit Due").'),
@@ -186,8 +186,9 @@ export const InvoiceEnrichmentSchema = z.object({
     descriptionCells: z.array(z.string()).nullable().describe('Every meaningful text cell on this row in left-to-right order (Activity, Resource, Consultant, Employee, SKU, Item, Description, Project, and similar). Exclude empty cells, quantity, rate, amount, Notes, Comments, and header PO/account/service-period values. Code concatenates these into description. Null if the row has only the value already in description.'),
     quantity: z.number().nullable().describe('Quantity for the line item. Null if not stated.'),
     unitCost: z.string().nullable().describe('Unit cost for the line item as it appears on the invoice. Null if not stated. Do not compute unit cost from quantity and total.'),
-    totalPrice: z.string().nullable().describe('Total/extended price for the line item as it appears on the invoice. Null if not stated.'),
+    totalPrice: z.string().nullable().describe('Total/extended price for the line item as it appears on the invoice. Null if not stated. When the row prints its amount, its tax, and a row total in separate columns (Amount 100.00, Tax 8.25, Item Total 108.25), this is the amount before tax (100.00), never the row total that already includes the tax; the tax is read once as the invoice tax. A payroll Taxes row that is itself a line item is not this case. When the row prints a discount, this is the amount after that row\'s discount (what the row adds to the invoice subtotal), never the list or struck-through price; a row that bills nothing after its discount is $0.00.'),
     hasDiscount: z.boolean().nullable().describe('True if the invoice document shows an explicit discount applied to this line item — e.g. a discount percentage, a discount amount, or a discount notation is visible on the line. Do NOT infer from math; only set true if there is a visible discount indicator on the invoice. Null if not determinable.'),
+    lineDiscount: z.string().nullable().optional().describe('The discount printed on this row, copied as printed: an amount ("-$41,700.00") or a percentage ("25% off"). When the row shows a discount marker with no figure, the marker text. Null when the row prints no discount or only a zero figure. Never compute it, and never read a totals-block discount here.'),
     tableNumber: z.number().int().nullable().describe('Which table on the document this row came from, numbered 1, 2, 3... in document order. Rows from the same table share a number. Use 1 when the document has one line-item table. Null only if you cannot tell which table the row belongs to.'),
     sectionLabel: z.string().nullable().optional().describe('The heading the row is printed under (for example a date and event name such as "Wednesday, November 4, 2026 - Awards Event Enhancements"). It tells apart rows that are otherwise identical. Null when the row has no heading.')
   })).nullable().describe('Line items extracted from the invoice document. Do NOT include freight, shipping, handling, delivery, or tax lines — those belong in extractedFreightAmount / extractedTaxAmount. A "Taxes" row on an invoice that bills payroll cost (wages, 401K, benefits, medical, workers comp) is employer payroll tax, a billed charge: include it as a line. Null if no line items could be extracted.'),
@@ -251,7 +252,7 @@ You have access to nine search tools:
 - **findCompanies**: Search our company database using semantic similarity to find relevant companies (the buyer/recipient entity on the invoice). Call it with the billed company name or Company_Reference_ID in \`query\` and the bill-to street address in \`address\`. A billed name can be a Finance Agent alias, not only the legal companyName. Never concatenate street, city, state, or ZIP into \`query\`. Name rank is embedding similarity (plus exact companyName / Company_Reference_ID / Finance Agent alias), not substring. Each result is independently tagged addressMatch unique, shared, or none from the full company cache. A unique tag means exactly one cached company sits on that street — it may be appended if name search missed it. Shared means several companies share that street; ZIP and city never pick among them. Do not prefer address over name or name over address. Recommend a company when those signals agree. If they point at different companies, leave workdayId unset.
 - **findPaymentTerms**: Search our payment terms database to match payment terms from the invoice against Workday payment terms.
 - **findCostCenters**: Search our cost center database by name or code to look up available cost centers in Workday. Results include relatedLob (default and allowed Line of Business ids).
-- **findEvents**: Search our events database by name to look up events (tournaments, championships, conferences) in Workday.
+- **findEvents**: Search our events database by name to look up events (tournaments, championships, conferences) in Workday. It ranks by year, section, and wording and returns a \`recommended\` event.
 - **findLobs**: Search the full LOB catalog only when the email mentions a Line of Business and does not also identify a cost center. Do not use this to pick among all LOBs when a cost center is already resolved.
 - **findFunds**: Search our funds database by reference ID or name to look up funds in Workday.
 - **findSpendCategories**: Search our spend categories database by name or reference to look up spend categories in Workday.
@@ -373,6 +374,8 @@ If the extraction has no payment terms, omit \`extractedPaymentTerms\` entirely.
 
 If email context is provided, scan the email body for any contextual mentions of companies, cost centers, events, lines of business (LOBs), funds, or spend categories that could be suggested as invoice coding. These are suggestions — you do not need strict prefixes or labels, just reasonable signals from the email content. Line worktags take priority over any worktags derived from the purchase order — PO values are used only as a fallback when email worktags are absent. A company code in the email selects the invoice header company; it is not a line worktag.
 
+**Earlier invoice numbers are not worktags**: An internal invoice number such as SUPIN-123456 (or the placeholder "[earlier invoice]" where the text names one) is a request to copy coding from that invoice, which is handled outside this extraction. Never put it in any emailWorktags or emailBudgetSplits field, and do not call a lookup tool for it. Still extract any company, cost center, event, LOB, fund, or spend category the text names with its own value.
+
 **CRITICAL**: The "extracted" field is the only field that should contain text from the email. All other fields (codes, referenceIds, names used as IDs) MUST come from the find tool or resolveReferenceCode results. Never write an email string directly into an ID field. If lookup returns no results, set the ID field to null.
 
 0. **Bare codes**: If the email contains a short standalone coding code (not part of an address, signature, phone, account number, or PO) (digits like "912" or "72200", or a prefixed ID), call **resolveReferenceCode** with that code first. Use \`topMatch.type\` (highest-confidence object) to decide whether it is a company, cost center, fund, LOB, or spend category. Exact metadata hits are confidence 1.0. If there is no exact hit, use the ranked similar match as a type hint only — do not copy its workdayId or referenceId into emailWorktags.company. Do not default numeric codes to cost center.
@@ -386,10 +389,10 @@ If email context is provided, scan the email body for any contextual mentions of
    - If no match is found, set emailWorktags.costCenter.name and emailWorktags.costCenter.code to null
 
 2. **Events**: Look for any mention of an event, occasion, tournament, conference, or activity that might correspond to a Workday event (e.g., "2026 PGA Championship", "Q3 Sales Summit"). You do not need an explicit "Event:" label — use context to infer whether something is likely a Workday event. If found:
-   - Call **findEvents** with the event name to resolve it in Workday
-   - Populate emailWorktags.event.extracted with what you found in the email
-   - Populate emailWorktags.event.workdayId with the workdayId from the top result (this WID is used to reference the event in Workday)
-   - If no match is found, set emailWorktags.event.workdayId to null
+   - Call **findEvents** with the event name exactly as the email or AP notes write it. Keep a year ("26", "2026") and a section code ("26ZB") when they write one, and do not add a year or section they do not write. When AP notes and the email name different events, use the AP notes.
+   - Populate emailWorktags.event.extracted with what you found in the email, keeping the wording
+   - Populate emailWorktags.event.workdayId with the workdayId of the \`recommended\` event (this WID is used to reference the event in Workday). Do not choose another event from results by its name, year, or section code: the tool already applies the year and section rules, and an event for a section is matched only when the email names that section.
+   - If recommended is null (no match, or several events fit equally), set emailWorktags.event.workdayId to null
 
 3. **Lines of Business**: Look for any mention of a line of business, business unit, or LOB — whether explicit (e.g., "Golf LOB") or contextual (e.g., the email concerns golf-related services). If found:
    - If you already resolved a cost center, do **not** call findLobs. Keep the mentioned LOB when it is already in that cost center's relatedLob default or allowed ids. Otherwise use relatedLob.defaultReferenceId when present, else the unique allowed id from relatedLob.allowedReferenceIds. Populate emailWorktags.lineOfBusiness.referenceId from that value.

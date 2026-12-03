@@ -41,7 +41,8 @@ export const MAX_INEXACT_REFERENCE_LOOKUPS = 4;
 
 /** `code`: an explicit company code in the email. `name`: a company the email names without a code. */
 /** `form` is a company the coding line of a reimbursement form named when the email and AP notes named none. */
-export type EmailCompanyOrigin = 'code' | 'name' | 'form';
+/** `reference` is the company of an earlier invoice a person named to copy the coding from. */
+export type EmailCompanyOrigin = 'code' | 'name' | 'form' | 'reference';
 
 export interface EmailCompanyMatch {
   workdayId?: string;

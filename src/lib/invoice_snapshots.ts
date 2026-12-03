@@ -112,12 +112,12 @@ function amount(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? Math.round(parsed * 100) / 100 : undefined;
 }
 
-interface ReferenceId {
+export interface ReferenceId {
   type?: string;
   value: string;
 }
 
-function referenceIds(reference: unknown): ReferenceId[] {
+export function referenceIds(reference: unknown): ReferenceId[] {
   return asArray(reference).flatMap((ref) => {
     if (!ref || typeof ref !== 'object') return [];
     return asArray((ref as { ID?: unknown }).ID).flatMap((id): ReferenceId[] => {

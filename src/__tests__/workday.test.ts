@@ -6241,6 +6241,16 @@ describe('Workday utilities', () => {
       });
       const invoiceData = (request: any) => request.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
 
+      // An invoice-date retry falls back to the first day of the current month, so a due date earlier than that
+      // month would be dropped as "earlier than invoice date" once the real clock passes it.
+      beforeEach(() => {
+        jest.useFakeTimers().setSystemTime(new Date('2026-11-15T12:00:00Z'));
+      });
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
       it('sends the IBS 1026465 due date as ISO Due_Date_Override next to the ISO Invoice_Date', async () => {
         const mockClient = mockSoapClient();
         let capturedRequest: any;

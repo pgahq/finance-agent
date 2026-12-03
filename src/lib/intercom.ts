@@ -220,17 +220,39 @@ export function latestIntercomMessageAt(conversation: IntercomConversationRespon
   return latest;
 }
 
-function collectAttachments(conversation: IntercomConversationResponse): IntercomAttachment[] {
+function buildSourceEmailContext(conversation: IntercomConversationResponse): EmailContext {
   const plainTextBody = buildIntercomPlainTextBody(conversation);
   const conversationParts = buildIntercomConversationPartsText(conversation);
   const adminConversationParts = buildIntercomAdminPartsText(conversation);
-  const sourceContext: EmailContext = {
+  return {
     emailFrom: conversation.source?.author?.email || undefined,
     subject: conversation.source?.subject || undefined,
     plainTextBody,
     ...(conversationParts ? { conversationParts } : {}),
     ...(adminConversationParts ? { adminConversationParts } : {}),
   };
+}
+
+/** The email context of a whole conversation: source email, replies, and AP's internal notes. */
+export async function fetchConversationEmailContext(
+  config: IntercomConfig,
+  conversationId: string,
+): Promise<EmailContext> {
+  return buildSourceEmailContext(await fetchConversation(config, conversationId));
+}
+
+const INTERCOM_CONVERSATION_URL = /intercom\.com\/a\/inbox\/[^/\s"'<>]+\/inbox\/conversation\/(\d+)/i;
+
+/** The Intercom conversation id inside a conversation URL, such as the one stored on a finance-agent invoice. */
+export function intercomConversationIdFromText(text: string | undefined): string | undefined {
+  return text?.match(INTERCOM_CONVERSATION_URL)?.[1];
+}
+
+function collectAttachments(conversation: IntercomConversationResponse): IntercomAttachment[] {
+  const plainTextBody = buildIntercomPlainTextBody(conversation);
+  const conversationParts = buildIntercomConversationPartsText(conversation);
+  const adminConversationParts = buildIntercomAdminPartsText(conversation);
+  const sourceContext = buildSourceEmailContext(conversation);
   const mapAttachments = (
     attachments: IntercomPartAttachment[],
     emailContext: EmailContext,

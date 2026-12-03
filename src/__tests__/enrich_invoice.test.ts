@@ -179,6 +179,16 @@ jest.mock('../lib/s3.js', () => ({
   }),
 }));
 
+jest.mock('../lib/intercom.js', () => ({
+  ...jest.requireActual('../lib/intercom.js'),
+  fetchConversationEmailContext: jest.fn(),
+}));
+
+jest.mock('../lib/coding_reference.js', () => ({
+  ...jest.requireActual('../lib/coding_reference.js'),
+  lookupCodingReference: jest.fn(),
+}));
+
 jest.mock('../lib/invoice_lines.js', () => {
   const actual = jest.requireActual('../lib/invoice_lines.js');
   return {
@@ -1128,6 +1138,191 @@ describe('enrich_invoice', () => {
     jest.useRealTimers();
   });
 
+  describe('coding copied from an earlier invoice named in an Intercom note', () => {
+    const AP_NOTE = 'Use exact same coding as SUPIN-900124 for Company, CC, SC, LOB, Memo';
+    const conversationUrl = 'https://app.intercom.com/a/inbox/sample-workspace/inbox/conversation/900001';
+    const referenceCoding = {
+      invoiceNumber: 'SUPIN-900124',
+      workdayId: 'reference-invoice-wid',
+      canceled: false,
+      company: { workdayId: 'company-alpha-wid', referenceId: '801', name: 'Sample Company Alpha', origin: 'reference' },
+      lines: [
+        { costCenterId: 'CC-ALPHA', spendCategoryId: 'SC-ALPHA', lineOfBusiness: { id: 'LOB-ALPHA' }, memo: 'Alpha memo', otherWorktags: [] },
+        { costCenterId: 'CC-BETA', spendCategoryId: 'SC-BETA', lineOfBusiness: { id: 'LOB-BETA' }, memo: 'Beta memo', otherWorktags: [] },
+      ],
+    };
+    const event = () => ({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' },
+      }]
+    });
+    const mockInvoiceWithConversation = () => {
+      const { getSupplierInvoiceWithAttachments } = require('../lib/workday.js');
+      getSupplierInvoiceWithAttachments.mockResolvedValueOnce({
+        invoice: {
+          Invoice_ID: 'test-invoice-id',
+          Invoice_Number: 'SUPIN-900123',
+          Attachment_Data: [],
+          Additional_Fields_Data_Reference: [{ Attribute_Value: conversationUrl }],
+        },
+        presignedAttachments: [{
+          id: 'ocr-pdf',
+          fileName: 'ocr.pdf',
+          contentType: 'application/pdf',
+          presignedUrl: 'https://example.com/ocr.pdf',
+          expiresAt: new Date('2026-05-12T00:00:00Z'),
+          s3Key: 'attachments/test-invoice-id/ocr.pdf',
+          buffer: Buffer.from('ocr-pdf')
+        }]
+      });
+    };
+    const mockConversation = () => require('../lib/intercom.js').fetchConversationEmailContext.mockResolvedValue({
+      emailFrom: 'supplier@example.com',
+      subject: 'Invoice',
+      plainTextBody: `Invoice attached.\n\n${AP_NOTE}`,
+      conversationParts: AP_NOTE,
+      adminConversationParts: AP_NOTE,
+    });
+    const twoLines = {
+      lines: [
+        { lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 60, extendedAmount: 60 },
+        { lineOrder: 2, description: 'Gadgets', quantity: 1, unitCost: 40, extendedAmount: 40 },
+      ],
+      appliedFallbacks: { fund: false, costCenter: true, spendCategory: true, lineOfBusiness: true },
+    };
+
+    const mockEnrichment = () => require('../lib/ai.js').enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Test Supplier', memo: 'Test invoice' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      extractedAmountDue: '$100.00',
+      extractedInvoiceLines: [
+        { description: 'Widgets', quantity: 1, unitCost: '60.00', totalPrice: '60.00', hasDiscount: false },
+        { description: 'Gadgets', quantity: 1, unitCost: '40.00', totalPrice: '40.00', hasDiscount: false },
+      ]
+    });
+
+    beforeEach(() => {
+      require('@pga/lambda-env').default.mockResolvedValue({ INTERCOM_ACCESS_TOKEN: 'test-intercom-token' });
+      require('../lib/intercom.js').fetchConversationEmailContext.mockReset();
+      require('../lib/coding_reference.js').lookupCodingReference.mockReset();
+    });
+
+    afterEach(() => {
+      require('@pga/lambda-env').default.mockResolvedValue({});
+    });
+
+    it('reads the AP note from Intercom and copies company and line coding line by line', async () => {
+      const { enrichmentResponse } = require('../lib/ai.js');
+      const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+      mockEnrichment();
+      mockInvoiceWithConversation();
+      mockConversation();
+      require('../lib/coding_reference.js').lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      require('../lib/invoice_lines.js').buildFinalInvoiceLines.mockResolvedValueOnce(twoLines);
+
+      await expect(processor(event() as any)).resolves.not.toThrow();
+
+      expect(require('../lib/intercom.js').fetchConversationEmailContext).toHaveBeenCalledWith(expect.anything(), '900001');
+      expect(require('../lib/coding_reference.js').lookupCodingReference).toHaveBeenCalledWith(
+        expect.anything(),
+        { invoiceNumber: 'SUPIN-900124', fields: ['company', 'costCenter', 'spendCategory', 'lineOfBusiness', 'memo'] },
+        expect.objectContaining({ excludeWorkdayId: 'test-invoice-id' })
+      );
+      expect(JSON.stringify(enrichmentResponse.mock.calls)).not.toContain('900124');
+
+      const [[, params]] = (submitSupplierInvoiceUpdate as jest.Mock).mock.calls;
+      expect(params.companyWID).toBe('company-alpha-wid');
+      expect(params.finalLines.map((line: any) => [line.costCenterId, line.spendCategoryId, line.lineOfBusinessId, line.memo])).toEqual([
+        ['CC-ALPHA', 'SC-ALPHA', 'LOB-ALPHA', 'Alpha memo'],
+        ['CC-BETA', 'SC-BETA', 'LOB-BETA', 'Beta memo'],
+      ]);
+      expect(params.buildNotes([])).toContain('Coding reference: copied Company, Cost Center, Spend Category, Line of Business, Line Memo from SUPIN-900124, line by line across 2 lines.');
+    });
+
+    it('keeps the usual coding and says why when the line counts differ', async () => {
+      const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+      mockEnrichment();
+      mockInvoiceWithConversation();
+      mockConversation();
+      require('../lib/coding_reference.js').lookupCodingReference.mockResolvedValue({ status: 'found', coding: referenceCoding });
+      require('../lib/invoice_lines.js').buildFinalInvoiceLines.mockResolvedValueOnce({
+        lines: [{ lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 100, extendedAmount: 100 }],
+        appliedFallbacks: { fund: false, costCenter: true, spendCategory: true, lineOfBusiness: true },
+      });
+
+      await expect(processor(event() as any)).resolves.not.toThrow();
+
+      const [[, params]] = (submitSupplierInvoiceUpdate as jest.Mock).mock.calls;
+      expect(params.companyWID).toBeUndefined();
+      expect(params.finalLines[0].costCenterId).not.toBe('CC-ALPHA');
+      const notes = params.buildNotes([]);
+      expect(notes).toContain('it has 2 lines and this invoice has 1');
+      expect(notes).toContain('could not be matched line by line');
+      expect(notes).toContain('Its company was not used either.');
+    });
+
+    it('notes a coding reference that is not in Workday and still enriches the invoice', async () => {
+      const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+      mockEnrichment();
+      mockInvoiceWithConversation();
+      mockConversation();
+      require('../lib/coding_reference.js').lookupCodingReference.mockResolvedValue({ status: 'not_found' });
+      require('../lib/invoice_lines.js').buildFinalInvoiceLines.mockResolvedValueOnce(twoLines);
+
+      await expect(processor(event() as any)).resolves.not.toThrow();
+
+      const [[, params]] = (submitSupplierInvoiceUpdate as jest.Mock).mock.calls;
+      expect(params.buildNotes([])).toContain('no invoice with that number was found in Workday');
+    });
+
+    it('carries on without Intercom when the conversation no longer exists', async () => {
+      const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+      const { IntercomNotFoundError } = jest.requireActual('../lib/intercom.js');
+      mockInvoiceWithConversation();
+      require('../lib/intercom.js').fetchConversationEmailContext.mockRejectedValue(new IntercomNotFoundError('900001'));
+
+      await expect(processor(event() as any)).resolves.not.toThrow();
+
+      expect(require('../lib/coding_reference.js').lookupCodingReference).not.toHaveBeenCalled();
+      expect(submitSupplierInvoiceUpdate).toHaveBeenCalled();
+    });
+
+    it('does not enrich without the Intercom notes when Intercom fails', async () => {
+      const { submitSupplierInvoiceUpdate, annotateSupplierInvoice } = require('../lib/workday.js');
+      const { IntercomUpstreamError } = jest.requireActual('../lib/intercom.js');
+      mockInvoiceWithConversation();
+      require('../lib/intercom.js').fetchConversationEmailContext.mockRejectedValue(new IntercomUpstreamError('Intercom Conversations API returned 503', 503));
+
+      await expect(processor(event() as any)).rejects.toThrow('Intercom Conversations API returned 503');
+
+      expect(submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
+      expect(annotateSupplierInvoice).not.toHaveBeenCalled();
+    });
+
+    it('does not call Intercom for an invoice without a conversation URL', async () => {
+      await expect(processor(event() as any)).resolves.not.toThrow();
+      expect(require('../lib/intercom.js').fetchConversationEmailContext).not.toHaveBeenCalled();
+    });
+  });
+
   it('should pass the email-coded company workdayId as companyWID on update', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
@@ -1501,7 +1696,7 @@ describe('enrich_invoice', () => {
     await expect(processor(mockEvent as any)).resolves.not.toThrow();
 
     expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([
-      { description: 'Widgets', descriptionCells: null, quantity: 2, unitCost: '50.00', totalPrice: '100.00', hasDiscount: false }
+      { description: 'Widgets', descriptionCells: null, quantity: 2, unitCost: '50.00', totalPrice: '100.00', hasDiscount: null }
     ]);
     expect(submitSupplierInvoiceUpdate).toHaveBeenCalledWith(
       expect.anything(),
@@ -1819,6 +2014,56 @@ describe('enrich_invoice', () => {
     expect(notes).toContain('Line price review: "Display" prints $713.37, the amount due, as its price');
     expect(notes).not.toContain('Amount check');
     expect(notes).not.toContain('Line total review');
+  });
+
+  it('books the amount before tax when a row prints amount, tax, and total separately on update (SUPIN-478258)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } = require('./fixtures/tax_inclusive_row_total.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Example Equipment Leasing', memo: 'Copier lease' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...taxInclusiveHeader,
+      extractedInvoiceLines: [taxInclusiveRow]
+    });
+    invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+      lines: [{ lineOrder: 1, description: taxInclusiveCorrectedRow.description, extendedAmount: 1000 }],
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([taxInclusiveCorrectedRow]);
+    const updateArgs = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(updateArgs.extractedTaxAmount).toBe('82.50');
+    const notes = updateArgs.buildNotes([]);
+    expect(notes).toContain('Line price review: "Payment Amount - Model X100 copier" prints $1,082.50 as its total and the invoice also prints $82.50 of tax.');
+    expect(notes).not.toContain('Amount check');
   });
 
   it('adds the SUPIN-470485 totals-block Decoration $5.00 as a line on update', async () => {
@@ -2290,6 +2535,60 @@ describe('enrich_invoice', () => {
     expect(params.extractedTaxAmount).toBe('10.49');
     const notes = params.buildNotes([]);
     expect(notes).toContain('Breakdown rows review: Left off rows that break down a charge printed above them');
+    expect(notes).not.toContain('Line subtotal review');
+    expect(notes).not.toContain('but the amount due is');
+  });
+
+  it('books list-priced rows at their discounted amounts and sums both tax rows on update (fictional)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { acmeHeader, acmeListRows } = require('./fixtures/line_discounts.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Acme Cloud, Inc.', memo: 'subscription' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...acmeHeader,
+      extractedInvoiceLines: acmeListRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementation(async (extracted: Array<{ description: string; totalPrice: string }>) => ({
+      lines: extracted.map((line, index) => ({
+        lineOrder: index + 1, description: line.description, quantity: 0, unitCost: 0, extendedAmount: Number(line.totalPrice.replace(/[$,]/g, ''))
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const built = invoiceLines.buildFinalInvoiceLines.mock.calls.at(-1);
+    expect(built[0].map((line: { totalPrice: string }) => line.totalPrice)).toEqual(['800.00', '$0.00', '225.00', '$200.00']);
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.extractedTaxAmount).toBe('101.06');
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('Line discount review: Booked 2 rows at the discounted amount the invoice prints a discount on, not the list price');
     expect(notes).not.toContain('Line subtotal review');
     expect(notes).not.toContain('but the amount due is');
   });

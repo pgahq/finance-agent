@@ -959,6 +959,7 @@ export function reimbursementOcr(reimbursement: AppliedReimbursement): InvoiceOc
       unitCost: null,
       totalPrice: reimbursement.amountLabel,
       hasDiscount: false,
+      lineDiscount: null,
       tableNumber: 1,
       sectionLabel: null,
     }],

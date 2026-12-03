@@ -20,6 +20,8 @@ export interface ExtractedInvoiceLine {
   unitCost?: string | null;
   totalPrice?: string | null;
   hasDiscount?: boolean | null;
+  /** The discount printed on the row, as printed (an amount or a percentage). */
+  lineDiscount?: string | null;
   tableNumber?: number | null;
   sectionLabel?: string | null;
   /** The PO service line this row was matched to in code; the row stays an invoice line on that PO line. */

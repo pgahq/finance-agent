@@ -226,6 +226,8 @@ function appendCreateInvoiceSuccessBlocks(blocks: SlackBlock[], details: Record<
   if (company?.appliedName) {
     const emailSource = company.emailOrigin === 'name'
       ? 'named in email'
+      : company.emailOrigin === 'reference'
+        ? 'copied from the coding reference invoice'
       : company.emailOrigin === 'form'
         ? `from the reimbursement form's coding${company.appliedReferenceId ? ` \`${company.appliedReferenceId}\`` : ''}`
         : `from email coding${company.appliedReferenceId ? ` \`${company.appliedReferenceId}\`` : ''}`;
@@ -844,7 +846,7 @@ export interface EnrichmentNotification {
     existingName?: string;
     recommendedName?: string;
     appliedFromEmail?: boolean;
-    emailOrigin?: 'code' | 'name' | 'form';
+    emailOrigin?: 'code' | 'name' | 'form' | 'reference';
     review?: string;
     appliedName?: string;
     appliedReferenceId?: string;
@@ -939,7 +941,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
   if (company?.appliedFromEmail) {
     const label = company.appliedName ?? company.appliedReferenceId ?? 'Unknown';
     const code = company.appliedReferenceId ? ` (\`${company.appliedReferenceId}\`)` : '';
-    changeLines.push(`*Company* → ${label}${code} ${company.emailOrigin === 'name' ? 'named in email' : company.emailOrigin === 'form' ? "from the reimbursement form's coding" : 'from email coding'}`);
+    changeLines.push(`*Company* → ${label}${code} ${company.emailOrigin === 'name' ? 'named in email' : company.emailOrigin === 'reference' ? 'copied from the coding reference invoice' : company.emailOrigin === 'form' ? "from the reimbursement form's coding" : 'from email coding'}`);
     if (company.review) fallbackLines.push(escapeSlackMrkdwn(company.review));
   } else {
     switch (company?.status) {

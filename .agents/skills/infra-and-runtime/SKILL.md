@@ -84,3 +84,7 @@ none). Set the parameter to `off` to stop its Jev traffic; see
 - Override per function only for timeout, memory, env, role, or VPC exceptions
 - Keep `MaximumRetryAttempts: 0` unless the user explicitly asks to restore AWS retries
 - Confirm `src/__tests__/template.test.ts` still asserts Globals `MaximumRetryAttempts: 0` after template retry-policy edits
+
+## Intercom token on the enrich processor
+
+`EnrichInvoiceProcessor` reads the Intercom conversation behind an invoice (its URL is in the invoice's Additional Fields) so AP's notes reach enrichment. Its `Environment.Variables` therefore set `INTERCOM_ACCESS_TOKEN` (SSM `/finance-agent/intercom-access-token`, read through the role's `/finance-agent/*` SSM access) and `INTERCOM_API_BASE_URL`, the same as the create-invoice functions. With `MaximumRetryAttempts: 0` a failed Intercom read is not retried by Lambda: the run fails and reports an error, and the next scheduled or manual enrich picks the invoice up again. `template.test.ts` guards both variables.

@@ -101,6 +101,7 @@ const ocrResult: InvoiceOcrResult = {
     unitCost: '$110.00',
     totalPrice: '$1,540.00',
     hasDiscount: null,
+    lineDiscount: null,
     tableNumber: 1,
     sectionLabel: null,
   }],
@@ -156,7 +157,7 @@ const ocrResponse: InvoiceOcrResponse = {
     quantity: 14,
     unitCost: '$110.00',
     totalPrice: '$1,540.00',
-    hasDiscount: null,
+    lineDiscount: '',
     tableNumber: 1,
     sectionLabel: '',
   }],
@@ -232,6 +233,52 @@ describe('invoice OCR pass', () => {
     });
   });
 
+  it('asks for the discounted amount of a row that prints a discount, and a per-row discount field that is a required string', async () => {
+    const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
+    const jsonSchema: any = await zodSchema(InvoiceOcrSchema).jsonSchema;
+    const lineSchema = jsonSchema.properties.extractedInvoiceLines.items;
+
+    expect(lineSchema.required).toContain('lineDiscount');
+    expect(lineSchema.properties.lineDiscount).toMatchObject({ type: 'string' });
+    expect(lineSchema.properties.totalPrice.description).toContain("the amount after that row's discount");
+    expect(invoiceOcrPrompt).toContain('is the amount AFTER that row');
+    expect(invoiceOcrPrompt).toContain('Never return the discount as its own negative row');
+    expect(invoiceOcrPrompt).toContain('A discount printed on a line-table row');
+  });
+
+  it('turns an empty lineDiscount back into null, and a printed one sets hasDiscount', () => {
+    const [plain, discounted] = normalizeInvoiceOcrResult({
+      ...ocrResponse,
+      extractedInvoiceLines: [
+        { ...ocrResponse.extractedInvoiceLines[0], lineDiscount: '' },
+        { ...ocrResponse.extractedInvoiceLines[0], lineDiscount: '20%' },
+      ],
+    }).extractedInvoiceLines ?? [];
+
+    expect(plain.lineDiscount).toBeNull();
+    expect(plain.hasDiscount).toBeNull();
+    expect(discounted.lineDiscount).toBe('20%');
+    expect(discounted.hasDiscount).toBe(true);
+  });
+
+  it.each(['0.00', '$0.00', '0%', '0.0 %', '-', '($0.00)', ' '])('does not treat the zero discount cell %j as a discount', (printed) => {
+    const [row] = normalizeInvoiceOcrResult({
+      ...ocrResponse,
+      extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], lineDiscount: printed }],
+    }).extractedInvoiceLines ?? [];
+
+    expect(row.hasDiscount).toBeNull();
+  });
+
+  it.each(['Promo', 'Discounted', '5% off', '-$20.00'])('treats %j as a printed discount', (printed) => {
+    const [row] = normalizeInvoiceOcrResult({
+      ...ocrResponse,
+      extractedInvoiceLines: [{ ...ocrResponse.extractedInvoiceLines[0], lineDiscount: printed }],
+    }).extractedInvoiceLines ?? [];
+
+    expect(row.hasDiscount).toBe(true);
+  });
+
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
     const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
     const jsonSchema = await zodSchema(InvoiceOcrSchema).jsonSchema;
@@ -250,7 +297,7 @@ describe('invoice OCR pass', () => {
     walk(jsonSchema);
 
     expect(unions).toBeLessThanOrEqual(16);
-    expect(unions).toBe(3);
+    expect(unions).toBe(2);
     expect(optional).toBeLessThanOrEqual(24);
     expect(optional).toBe(0);
     expect((jsonSchema as any).properties.extractedDueDate).toMatchObject({ type: 'string' });
@@ -386,8 +433,8 @@ describe('invoice OCR pass', () => {
 
     describe('missing rows against the printed line total', () => {
       const subtotal = { label: 'Total Cost of Contracted Services', amount: '$38,255.00' };
-      const fullRows = supin470584Rows.map(row => ({ ...row, descriptionCells: [] as string[] }));
-      const productionRows = supin470584ProductionRows.map(row => ({ ...row, descriptionCells: [] as string[] }));
+      const fullRows = supin470584Rows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '' }));
+      const productionRows = supin470584ProductionRows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '' }));
       const responseWith = (rows: Array<Omit<(typeof fullRows)[number], 'hasDiscount'> & { hasDiscount: boolean | null }>): InvoiceOcrResponse => ({
         ...ocrResponse,
         extractedLineSubtotal: subtotal,
@@ -476,7 +523,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('does not read again when a row prints a net-of-discount total', async () => {
-        const discounted = productionRows.map((row, index) => (index === 0 ? { ...row, hasDiscount: true } : row));
+        const discounted = productionRows.map((row, index) => (index === 0 ? { ...row, lineDiscount: '10%' } : row));
         mockGetAiResponse.mockResolvedValueOnce(responseWith(discounted));
 
         await extractInvoiceDocuments([pdf]);
@@ -554,7 +601,7 @@ describe('invoice OCR pass', () => {
     });
 
     describe('missing rows against the amount due (SUPIN-472108)', () => {
-      const withCells = (rows: typeof supin472108Rows) => rows.map(row => ({ ...row, descriptionCells: [] as string[] }));
+      const withCells = (rows: typeof supin472108Rows) => rows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '' }));
       const responseFor = (rows: typeof supin472108Rows, overrides: Partial<InvoiceOcrResponse> = {}): InvoiceOcrResponse => ({
         ...ocrResponse,
         extractedAmountDue: supin472108Header.extractedAmountDue,
@@ -642,7 +689,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('reads again on a rental row that prints a discounted total, since the amount due still decides', async () => {
-        const discounted = supin472108ProductionRows.map((row, index) => (index === 1 ? { ...row, hasDiscount: true } : row));
+        const discounted = supin472108ProductionRows.map((row, index) => (index === 1 ? { ...row, lineDiscount: '10%' } : row));
         mockGetAiResponse
           .mockResolvedValueOnce(responseFor(discounted))
           .mockResolvedValueOnce(responseFor([...discounted, supin472108DeliveryRow, supin472108PickupRow]));
@@ -763,6 +810,7 @@ describe('invoice OCR pass', () => {
         ...row,
         unitCost: row.unitCost ?? '',
         descriptionCells: [] as string[],
+        lineDiscount: '',
         tableNumber: 1,
         sectionLabel: '',
       }));
@@ -794,7 +842,7 @@ describe('invoice OCR pass', () => {
     });
 
     describe('freight inside the printed subtotal and an unlined discount (SUPIN-472322)', () => {
-      const withCells = (rows: typeof supin472322Rows) => rows.map(row => ({ ...row, descriptionCells: [] as string[] }));
+      const withCells = (rows: typeof supin472322Rows) => rows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '' }));
       const responseFor = (rows: typeof supin472322Rows, overrides: Partial<InvoiceOcrResponse> = {}): InvoiceOcrResponse => ({
         ...ocrResponse,
         extractedAmountDue: supin472322Header.extractedAmountDue,
@@ -939,7 +987,7 @@ describe('invoice OCR pass', () => {
       });
 
       it('does not read again when a totals-block fee beside an unsigned discount explains the gap', async () => {
-        const rental = { description: 'Rental', descriptionCells: [] as string[], quantity: 1, unitCost: '1,000.00', totalPrice: '1,000.00', hasDiscount: null, tableNumber: 1, sectionLabel: '' };
+        const rental = { description: 'Rental', descriptionCells: [] as string[], quantity: 1, unitCost: '1,000.00', totalPrice: '1,000.00', hasDiscount: null, lineDiscount: '', tableNumber: 1, sectionLabel: '' };
         mockGetAiResponse.mockResolvedValueOnce(responseFor(
           [rental],
           {
@@ -1113,6 +1161,15 @@ describe('invoice OCR pass', () => {
       expect(merged.extractedLineSubtotal).toEqual(withFields.extractedLineSubtotal);
       expect(merged.extractedPartialPayment).toEqual(withFields.extractedPartialPayment);
       expect(mergeInvoiceEnrichment(matchingResult, undefined)).toMatchObject({ extractedLineSubtotal: null, extractedPartialPayment: null });
+    });
+
+    it('tells the model to read the amount before tax when a row prints amount, tax, and total separately', () => {
+      expect(invoiceOcrPrompt).toContain('return the amount BEFORE tax, never the row total that already includes the tax');
+      expect(invoiceOcrPrompt).toContain('`Amount 100.00`, `Tax 8.25`, and `Item Total 108.25` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25"');
+      expect(invoiceOcrPrompt).toContain('A payroll `Taxes` row that is itself a line item is not this case.');
+      expect(invoiceOcrPrompt).toContain('A "Subtotal" column that adds each row\'s tax to its amount');
+      const lineSchema = InvoiceOcrSchema.shape.extractedInvoiceLines.element.shape;
+      expect(lineSchema.totalPrice.description).toContain('the amount before tax (100.00), never the row total that already includes the tax');
     });
 
     it('tells the model to read a pay application from the completed-to-date line, using the SUPIN-474922 figures', () => {
@@ -1355,7 +1412,7 @@ describe('invoice OCR pass', () => {
       extractedPartialPayment: { label: '', percent: '', amount: '' },
       extractedPriorPayments: [],
       extractedLineSubtotal: { label: 'SUBTOTAL', amount: '$560.00' },
-      extractedInvoiceLines: supin477515Rows.map(row => ({ ...row, descriptionCells: [], unitCost: row.unitCost, sectionLabel: '' })),
+      extractedInvoiceLines: supin477515Rows.map(row => ({ ...row, descriptionCells: [], unitCost: row.unitCost, sectionLabel: '', lineDiscount: '' })),
       ...overrides,
     });
 
