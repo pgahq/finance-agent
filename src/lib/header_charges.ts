@@ -388,11 +388,54 @@ export interface AppliedTaxCharges {
   breakdown?: string;
   /** The amount was computed from the printed rate, not read from a printed tax amount. */
   computedFromRate?: boolean;
+  /** Review sentence naming printed tax rows that were read but not added to header tax. */
+  reviewNote?: string;
 }
 
 interface TaxCandidate {
   label: string;
+  /** Signed: a printed credit (`State Tax Refund -$0.40`) is negative. */
   cents: number;
+  /**
+   * A credit-worded row printed without a sign (`Tax Refund $0.40`). It may be a charge or a credit; `cents` is
+   * the charge reading until candidatesClosingGap decides which one makes the invoice tie.
+   */
+  unsignedCredit?: boolean;
+}
+
+// A printed tax row with one of these words reduces the tax when its sign is not printed.
+const TAX_CREDIT_WORDS = new Set([
+  'refund', 'refunds', 'refunded', 'credit', 'credits', 'rebate', 'rebates', 'adjustment', 'adjustments', 'reversal', 'reversals',
+]);
+const MAX_UNSIGNED_CREDIT_ROWS = 4;
+
+/** Cents of a printed tax row, with a printed minus sign, parentheses, or trailing minus kept as a credit. */
+function parseSignedTaxAmount(raw: string | null | undefined): { cents: number; printedCredit: boolean } | undefined {
+  let text = raw?.trim();
+  if (!text) return undefined;
+  let printedCredit = false;
+  const wrapped = text.match(/^\(\s*(.*?)\s*\)$/);
+  if (wrapped) {
+    printedCredit = true;
+    text = wrapped[1];
+  }
+  const trailing = text.match(/^(.*?)\s*[-\u2212]$/);
+  if (trailing) {
+    printedCredit = true;
+    text = trailing[1];
+  }
+  const leading = text.match(/^[-\u2212]\s*(.*)$/);
+  if (leading) {
+    printedCredit = true;
+    text = leading[1];
+  }
+  const afterCurrency = text.match(/^([$€£¥]|[A-Za-z]{3})\s*[-\u2212]\s*(.*)$/);
+  if (afterCurrency) {
+    printedCredit = true;
+    text = `${afterCurrency[1]}${afterCurrency[2]}`;
+  }
+  const amount = parseCanonicalChargeAmount(text);
+  return amount == null ? undefined : { cents: toCents(amount), printedCredit };
 }
 
 function toCents(value: number): number {
@@ -409,8 +452,8 @@ export interface PrintedLineSubtotal {
   amount?: string | null;
 }
 
-// Printed tax-like rows that could join header tax: label says tax, not payroll or employment tax, a positive
-// amount, not a restatement of the tax already read, and one entry per label and amount.
+// Printed tax-like rows that could join header tax: label says tax, not payroll or employment tax, a nonzero amount
+// (a refund or credit is negative), not a restatement of the tax already read, and one entry per label and amount.
 function printedTaxCandidates(input: {
   charges?: PrintedCharge[] | null;
   lines: ExtractedInvoiceLine[];
@@ -423,24 +466,65 @@ function printedTaxCandidates(input: {
   for (const charge of input.charges ?? []) {
     if (!isTaxLikeChargeLabel(charge.label)) continue;
     if (isPayrollTaxCharge(charge.label, { lines: input.lines, poLines: input.poLines })) continue;
-    const amount = parseCanonicalChargeAmount(charge.amount);
-    if (amount == null || amount <= 0) continue;
-    const cents = toCents(amount);
-    if (restatesHeaderTax(charge.label, cents, input.taxLabel, input.currentTaxCents)) continue;
+    const parsed = parseSignedTaxAmount(charge.amount);
+    if (!parsed || parsed.cents <= 0) continue;
+    if (!parsed.printedCredit && restatesHeaderTax(charge.label, parsed.cents, input.taxLabel, input.currentTaxCents)) continue;
+    const unsignedCredit = !parsed.printedCredit && labelTokens(charge.label).some(token => TAX_CREDIT_WORDS.has(token));
+    const cents = parsed.printedCredit ? -parsed.cents : parsed.cents;
     const key = `${normalizeLabel(charge.label)}|${cents}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    candidates.push({ label: charge.label, cents });
+    candidates.push({ label: charge.label, cents, ...(unsignedCredit && { unsignedCredit: true }) });
   }
   return candidates;
 }
 
-// Every candidate when together they are the gap (state + county + city), else the one candidate that is the gap.
+/**
+ * OCR files a printed tax row under `extractedOtherCharges`, but a tax row printed in the totals block can come back
+ * under `extractedSummaryCharges` (which never books tax-like labels). Tax-like rows with an amount are added to the
+ * other charges so a state tax, city tax, or refund is considered wherever it printed; a row already listed with
+ * the same label and amount is not repeated.
+ */
+export function mergePrintedTaxRows(
+  otherCharges: PrintedCharge[] | null | undefined,
+  summaryCharges: PrintedSummaryCharge[] | null | undefined
+): PrintedCharge[] | null | undefined {
+  const rowKey = (label: string, amount: string) => `${normalizeLabel(label)}|${amount.replace(/[\s$]/g, '')}`;
+  const seen = new Set((otherCharges ?? []).map(charge => rowKey(charge.label, charge.amount)));
+  const added: PrintedCharge[] = [];
+  for (const charge of summaryCharges ?? []) {
+    const amount = charge.amount?.trim();
+    if (!amount || !isTaxLikeChargeLabel(charge.label)) continue;
+    const key = rowKey(charge.label, amount);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    added.push({ label: charge.label, amount });
+  }
+  return added.length ? [...(otherCharges ?? []), ...added] : otherCharges;
+}
+
+// Each way the candidates can be signed: an unsigned credit-worded row is read as a charge and as a credit.
+function signedReadings(candidates: TaxCandidate[]): TaxCandidate[][] {
+  let unsignedLeft = MAX_UNSIGNED_CREDIT_ROWS;
+  return candidates.reduce<TaxCandidate[][]>((readings, candidate) => {
+    const asCredit = candidate.unsignedCredit && unsignedLeft > 0;
+    if (asCredit) unsignedLeft -= 1;
+    const options = asCredit ? [candidate, { ...candidate, cents: -candidate.cents }] : [candidate];
+    return readings.flatMap(reading => options.map(option => [...reading, option]));
+  }, [[]]);
+}
+
+// Every candidate when together they are the gap (state + county + city, less a refund), else the one candidate that
+// is the gap. A credit-worded row without a printed sign counts as a credit only when that reading is what ties; two
+// readings that both tie leave the rows alone.
 function candidatesClosingGap(candidates: TaxCandidate[], gapCents: number): TaxCandidate[] {
-  const allCents = candidates.reduce((total, candidate) => total + candidate.cents, 0);
-  return candidates.length && allCents === gapCents
-    ? candidates
-    : candidates.filter(candidate => candidate.cents === gapCents).slice(0, 1);
+  if (candidates.length === 0 || gapCents === 0) return [];
+  const readings = signedReadings(candidates);
+  const together = readings.filter(reading => reading.reduce((total, candidate) => total + candidate.cents, 0) === gapCents);
+  if (together.length === 1) return together[0];
+  if (together.length > 1) return [];
+  const single = readings.flat().find(candidate => candidate.cents === gapCents);
+  return single ? [single] : [];
 }
 
 // The printed line total counts as evidence only when it is labeled, parses to a positive amount, and no deposit,
@@ -494,13 +578,19 @@ export function applyPrintedTaxCharges(input: {
   const printedTax = currentTaxCents > 0
     ? `${input.taxLabel ? `"${printable(input.taxLabel)}" ` : ''}${formatChargeDollars(currentTax)}`
     : undefined;
-  const result = (applied: TaxCandidate[], message: string): AppliedTaxCharges => {
+  // Header tax is never submitted at or below zero, so rows that would leave it there are not applied.
+  const result = (applied: TaxCandidate[], message: string): AppliedTaxCharges | undefined => {
     const addedCents = applied.reduce((total, candidate) => total + candidate.cents, 0);
+    if (currentTaxCents + addedCents <= 0) return undefined;
     const described = describeCharges(applied);
+    const unsigned = applied.filter(candidate => candidate.unsignedCredit);
+    const unsignedSentence = unsigned.length
+      ? ` ${unsigned.map(candidate => `"${printable(candidate.label)}" is printed without a sign and was counted as a ${candidate.cents < 0 ? 'credit' : 'charge'}, the reading that makes the total tie`).join('; ')}.`
+      : '';
     return {
       taxAmount: ((currentTaxCents + addedCents) / 100).toFixed(2),
       taxCleared: false,
-      message: message.replace('{charges}', () => described),
+      message: message.replace('{charges}', () => described) + unsignedSentence,
       breakdown: [printedTax, described].filter(Boolean).join(' + '),
     };
   };
@@ -512,28 +602,39 @@ export function applyPrintedTaxCharges(input: {
     { removeDuplicates: false, checkWithoutLines: true }
   ).unreconciled;
   if (!totals) return unchanged;
-  const gapCents = toCents(totals.amountDue) - toCents(totals.lineTotal) - toCents(totals.freight) - toCents(totals.tax);
-  if (gapCents > 0) {
+  const submittedCents = toCents(totals.lineTotal) + toCents(totals.freight) + toCents(totals.tax);
+  const gapCents = toCents(totals.amountDue) - submittedCents;
+  // Rows read but not added are named, so AP is told rather than left to find a gap with no explanation.
+  const notAdded = (): AppliedTaxCharges => {
+    const plural = candidates.length > 1;
+    const shown = candidates.map(candidate => `"${printable(candidate.label)}" ${formatChargeDollars((candidate.unsignedCredit ? Math.abs(candidate.cents) : candidate.cents) / 100)}`).join(' and ');
+    return {
+      ...unchanged,
+      reviewNote: `${shown} ${plural ? 'were' : 'was'} printed as tax but not added to header Tax_Amount: ${plural ? 'they do' : 'it does'} not make lines, freight, and tax (${formatChargeDollars(submittedCents / 100)}) equal the amount due (${formatChargeDollars(amountDue)}). Check ${plural ? 'them' : 'it'} against the document before approving.`,
+    };
+  };
+  if (gapCents !== 0) {
     const applied = candidatesClosingGap(candidates, gapCents);
     if (applied.length) {
-      return result(applied, 'Added {charges} to header Tax_Amount so lines, freight, and tax equal the amount due.');
+      const closed = result(applied, 'Added {charges} to header Tax_Amount so lines, freight, and tax equal the amount due.');
+      if (closed) return closed;
     }
   }
 
   // The lines are off (a duplicated or mispriced row), so they cannot say what tax is missing. The printed
   // subtotal can: it is the figure the document's own tax and amount due were computed from.
   const subtotalCents = printedSubtotalCents(input.lineSubtotal, input.settlementPrinted);
-  if (subtotalCents == null) return unchanged;
+  if (subtotalCents == null) return notAdded();
   const freightCents = toCents(chargeAmount(input.freight) ?? 0);
   const subtotalGapCents = toCents(amountDue) - subtotalCents - freightCents - currentTaxCents;
-  if (subtotalGapCents <= 0) return unchanged;
+  if (subtotalGapCents === 0) return notAdded();
   const applied = candidatesClosingGap(candidates, subtotalGapCents);
-  if (applied.length === 0) return unchanged;
+  if (applied.length === 0) return notAdded();
   const label = printable(input.lineSubtotal?.label);
   return result(
     applied,
     `Added {charges} to header Tax_Amount so the printed "${label}" ${formatChargeDollars(subtotalCents / 100)}, freight, and tax equal the amount due. The invoice lines did not match that subtotal and are checked separately.`
-  );
+  ) ?? notAdded();
 }
 
 // Cents of difference allowed between the tax the amount due implies and the printed rate applied to the pre-tax total.

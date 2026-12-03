@@ -31,6 +31,7 @@ import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKang
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
+import { cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundCityTax, cityTaxRefundRows } from './fixtures/city_tax_and_refund.js';
 import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
@@ -1656,6 +1657,67 @@ describe('create_invoice', () => {
 
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([supin472062EsignRow]);
       expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Line price review');
+    });
+  });
+
+  describe('state tax, city tax, and a tax refund printed beside lines (fictional)', () => {
+    const built = {
+      lines: cityTaxRefundRows.map((row, index) => ({ lineOrder: index + 1, description: row.description, quantity: 0, unitCost: 0, extendedAmount: Number(row.totalPrice.replace(/[$,]/g, '')) })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    };
+    const enrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...cityTaxRefundHeader,
+      extractedInvoiceLines: cityTaxRefundRows,
+      ...overrides
+    });
+
+    it('sums the state tax, city tax, and refund into header tax and reports no amount mismatch', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, slack } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('12.40');
+      expect(submitArgs.extractedAmountDue).toBe('$172.88');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Tax Amount (from document): 12.40 ("State Sales Tax" $9.70 + "City Sales Tax" $3.12 and "State Tax Refund" -$0.42)');
+      expect(notes).not.toContain('but the amount due is');
+      expect(notes).not.toContain('Freight/Tax review');
+      expect(notes).not.toContain('Line total review');
+      expect(slack.notifyResult.mock.calls[0][3].amountMismatch).toBeUndefined();
+    });
+
+    it('reads the same tax rows when OCR lists them as totals-block rows', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({
+        extractedOtherCharges: null,
+        extractedSummaryCharges: [cityTaxRefundCityTax, cityTaxRefundRefund],
+      }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund-summary/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('12.40');
+      expect(submitArgs.buildNotes([])).not.toContain('but the amount due is');
+    });
+
+    it('keeps the line total review and names the tax rows when they do not make the invoice tie', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedAmountDue: '$175.00' }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund-gap/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('$9.70');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Freight/Tax review: "City Sales Tax" $3.12 and "State Tax Refund" -$0.42 were printed as tax but not added to header Tax_Amount');
+      expect(notes).toContain('Line total review: Invoice lines total $160.48, but the amount due $175.00 less freight $0.00 and tax $9.70 is $165.30.');
     });
   });
 
