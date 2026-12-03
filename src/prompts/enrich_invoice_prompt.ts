@@ -119,7 +119,7 @@ export const InvoiceEnrichmentSchema = z.object({
 
   extractedOtherCharges: z.array(z.object({
     label: z.string().describe('The exact printed label of the tax row (e.g. "5% EnvChg Tax").'),
-    amount: z.string().describe('The charge amount as printed (e.g. "$17.00").'),
+    amount: z.string().describe('The charge amount as printed (e.g. "$17.00"), keeping a printed minus sign or parentheses on a refund or credit (e.g. "-$0.40").'),
   })).nullable().optional().describe('Every additional row whose printed label says tax, besides the main tax in extractedTaxAmount, except a payroll or employer tax row on an invoice that bills payroll cost (that stays a line). Null when there is none.'),
 
   extractedSummaryCharges: z.array(z.object({
