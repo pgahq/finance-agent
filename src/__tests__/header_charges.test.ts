@@ -1,3 +1,4 @@
+import { applyStatementCurrentCharges } from '../lib/statement_balance.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines } from '../lib/header_charges.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
@@ -1901,5 +1902,80 @@ describe('applyPrintedLineDiscounts', () => {
     expect(tax.taxAmount).toBe('101.06');
     const reconciled = reconcileSubmittedCharges(netted, { amountDue: acmeHeader.extractedAmountDue, tax: tax.taxAmount }, { removeDuplicates: false });
     expect(reconciled.unreconciled).toBeUndefined();
+  });
+});
+
+// A fictional member statement: previous balance $800.00 + payments $0.00 + new charges $1,091.00 = balance due $1,891.00.
+// The new charges are lines $1,000.00 + a membership sales tax of $60.00 + folio taxes of $31.00 that the printed "Subtotal" of $1,031.00 already holds.
+describe('statement new charges with folio taxes', () => {
+  const statementLines = [{ description: 'Dining and pro shop charges', quantity: null, unitCost: null, totalPrice: '1000.00', hasDiscount: false }];
+  const folioTaxes = [
+    { label: 'Membership Sales Tax', amount: '$60.00' },
+    { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+    { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+    { label: 'Folio 200 - Local Tax 2%', amount: '$10.00' },
+    { label: 'Folio 200 - Sales Tax 6%', amount: '$11.00' },
+  ];
+  const statement = {
+    amountDue: '$1,891.00',
+    extractedStatementBalances: { previousBalance: '$800.00', newCharges: '$1,091.00' },
+    extractedPriorPayments: [{ label: 'Payments', amount: '$0.00' }],
+    extractedPartialPayment: null,
+    extractedRetainage: null,
+  };
+
+  it('puts every printed tax row, repeats included, into header tax and closes the new-charges total', () => {
+    const { extractedAmountDue, extractedPriorPayments } = applyStatementCurrentCharges({ ...statement, extractedAmountDue: statement.amountDue });
+    expect(extractedAmountDue).toBe('$1,091.00');
+    expect(extractedPriorPayments).toBeNull();
+
+    const applied = applyPrintedTaxCharges({
+      charges: folioTaxes,
+      amountDue: extractedAmountDue,
+      lines: statementLines,
+      taxCleared: false,
+      lineSubtotal: { label: 'Subtotal', amount: '$1,031.00' },
+      settlementPrinted: false,
+    });
+
+    expect(applied.taxAmount).toBe('91.00');
+    expect(applied.message).toBe(
+      'Added 5 printed tax rows totaling $91.00 to header Tax_Amount so lines, freight, and tax equal the amount due. $31.00 of that is already inside the printed "Subtotal" $1,031.00, which is why the lines come to less than that subtotal.'
+    );
+    expect(reconcileSubmittedCharges(statementLines, { amountDue: extractedAmountDue, tax: applied.taxAmount }).unreconciled).toBeUndefined();
+  });
+
+  it('keeps the one-per-label-and-amount reading when it already closes the gap', () => {
+    const applied = applyPrintedTaxCharges({
+      charges: [{ label: 'City Tax', amount: '$10.00' }, { label: 'City Tax', amount: '$10.00' }],
+      amountDue: '$1,010.00',
+      lines: statementLines,
+      taxCleared: false,
+    });
+
+    expect(applied.taxAmount).toBe('10.00');
+  });
+
+  it('never counts repeats unless every printed row is exactly the gap', () => {
+    const applied = applyPrintedTaxCharges({
+      charges: folioTaxes,
+      amountDue: '$1,090.00',
+      lines: statementLines,
+      taxCleared: false,
+    });
+
+    expect(applied.taxAmount).toBeUndefined();
+    expect(applied.message).toBeUndefined();
+  });
+
+  it('lists a few tax rows by label and amount', () => {
+    const applied = applyPrintedTaxCharges({
+      charges: folioTaxes.slice(0, 1),
+      amountDue: '$1,060.00',
+      lines: statementLines,
+      taxCleared: false,
+    });
+
+    expect(applied.message).toBe('Added "Membership Sales Tax" $60.00 to header Tax_Amount so lines, freight, and tax equal the amount due.');
   });
 });
