@@ -2541,6 +2541,58 @@ describe('enrich_invoice', () => {
     expect(notes).not.toContain('but the amount due is');
   });
 
+  it('sums a state tax, city tax, and tax refund into header tax on update (fictional)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { cityTaxRefundHeader, cityTaxRefundRows } = require('./fixtures/city_tax_and_refund.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Harbor Gas & Electric', memo: 'natural gas service' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...cityTaxRefundHeader,
+      extractedInvoiceLines: cityTaxRefundRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementation(async (extracted: Array<{ description: string; totalPrice: string }>) => ({
+      lines: extracted.map((line, index) => ({
+        lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 0, extendedAmount: Number(line.totalPrice.replace(/[$,]/g, ''))
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.extractedTaxAmount).toBe('12.40');
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('Tax Amount (from document): 12.40 ("State Sales Tax" $9.70 + "City Sales Tax" $3.12 and "State Tax Refund" -$0.42)');
+    expect(notes).not.toContain('but the amount due is');
+    expect(notes).not.toContain('Freight/Tax review');
+  });
+
   it('books list-priced rows at their discounted amounts and sums both tax rows on update (fictional)', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
