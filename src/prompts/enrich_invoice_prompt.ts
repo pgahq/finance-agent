@@ -119,7 +119,7 @@ export const InvoiceEnrichmentSchema = z.object({
 
   extractedOtherCharges: z.array(z.object({
     label: z.string().describe('The exact printed label of the tax row (e.g. "5% EnvChg Tax").'),
-    amount: z.string().describe('The charge amount as printed (e.g. "$17.00").'),
+    amount: z.string().describe('The charge amount as printed (e.g. "$17.00"), keeping a printed minus sign or parentheses on a refund or credit (e.g. "-$0.40").'),
   })).nullable().optional().describe('Every additional row whose printed label says tax, besides the main tax in extractedTaxAmount, except a payroll or employer tax row on an invoice that bills payroll cost (that stays a line). Null when there is none.'),
 
   extractedSummaryCharges: z.array(z.object({
@@ -150,6 +150,21 @@ export const InvoiceEnrichmentSchema = z.object({
   }).nullable().optional().describe('The retainage or retention the document holds back from the contract total to date (a construction pay application). Null when none is printed.'),
 
   invoiceNumbersInDocument: z.array(z.string()).nullable().optional().describe('Every separate invoice number the document reader found in the supplier invoice document, set by code from the document read and never by a model. Null when none was printed.'),
+
+  extractedStatementBalances: z.object({
+    previousBalance: z.string(),
+    newCharges: z.string(),
+  }).nullable().optional().describe('The printed previous balance and new charges of a bill that carries a balance forward. Null when the document is not laid out that way.'),
+
+  extractedStatementCarryForward: z.object({
+    previousBalance: z.string(),
+    previousBalanceCents: z.number(),
+    payments: z.string().nullable(),
+    paymentsCents: z.number(),
+    newCharges: z.string(),
+    newChargesCents: z.number(),
+    printedBalanceDue: z.string(),
+  }).nullable().optional().describe('Set by code and never by a model: the previous balance left off when extractedAmountDue was replaced by the new charges of a bill that carries a balance forward. Null otherwise.'),
 
   extractedRowsAddedOnSecondRead: z.array(z.object({
     description: z.string(),

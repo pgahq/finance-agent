@@ -31,6 +31,7 @@ import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKang
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
+import { cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundCityTax, cityTaxRefundRows } from './fixtures/city_tax_and_refund.js';
 import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
@@ -72,6 +73,7 @@ jest.mock('../lib/workday.js', () => ({
   submitSupplierInvoiceUpdate: jest.fn().mockResolvedValue({ success: true, appliedFallbacks: [] }),
   getSupplierAcceptedCurrencies: jest.fn(),
   getSupplierInvoiceEditability: jest.fn(),
+  findSupplierInvoiceNumbersByTotal: jest.fn().mockResolvedValue([]),
 }));
 
 jest.mock('../lib/employees.js', () => ({
@@ -1656,6 +1658,67 @@ describe('create_invoice', () => {
 
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([supin472062EsignRow]);
       expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Line price review');
+    });
+  });
+
+  describe('state tax, city tax, and a tax refund printed beside lines (fictional)', () => {
+    const built = {
+      lines: cityTaxRefundRows.map((row, index) => ({ lineOrder: index + 1, description: row.description, quantity: 0, unitCost: 0, extendedAmount: Number(row.totalPrice.replace(/[$,]/g, '')) })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    };
+    const enrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...cityTaxRefundHeader,
+      extractedInvoiceLines: cityTaxRefundRows,
+      ...overrides
+    });
+
+    it('sums the state tax, city tax, and refund into header tax and reports no amount mismatch', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, slack } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('12.40');
+      expect(submitArgs.extractedAmountDue).toBe('$172.88');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Tax Amount (from document): 12.40 ("State Sales Tax" $9.70 + "City Sales Tax" $3.12 and "State Tax Refund" -$0.42)');
+      expect(notes).not.toContain('but the amount due is');
+      expect(notes).not.toContain('Freight/Tax review');
+      expect(notes).not.toContain('Line total review');
+      expect(slack.notifyResult.mock.calls[0][3].amountMismatch).toBeUndefined();
+    });
+
+    it('reads the same tax rows when OCR lists them as totals-block rows', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({
+        extractedOtherCharges: null,
+        extractedSummaryCharges: [cityTaxRefundCityTax, cityTaxRefundRefund],
+      }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund-summary/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('12.40');
+      expect(submitArgs.buildNotes([])).not.toContain('but the amount due is');
+    });
+
+    it('keeps the line total review and names the tax rows when they do not make the invoice tie', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = freshRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment({ extractedAmountDue: '$175.00' }));
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(built);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-city-tax-refund-gap/invoice.pdf')] } as any);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('$9.70');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Freight/Tax review: "City Sales Tax" $3.12 and "State Tax Refund" -$0.42 were printed as tax but not added to header Tax_Amount');
+      expect(notes).toContain('Line total review: Invoice lines total $160.48, but the amount due $175.00 less freight $0.00 and tax $9.70 is $165.30.');
     });
   });
 
@@ -4138,6 +4201,111 @@ describe('create_invoice', () => {
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
       expect(notes).toContain('Deposit invoice:');
       expect(notes).not.toContain('Balance invoice');
+    });
+  });
+
+  describe('statement that carries a previous balance forward (fictional fixture)', () => {
+    // previous balance $800.00 + payments $0.00 + new charges $1,091.00 = balance due $1,891.00. The OCR pass already
+    // replaced the amount due with the new charges; the tax rows are the membership tax and the folio taxes.
+    const statementEnrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      extractedInvoiceDate: '2026-11-01',
+      extractedSuppliersInvoiceNumber: 'STMT-112626',
+      extractedAmountDue: '$1,091.00',
+      extractedTaxAmount: null,
+      extractedLineSubtotal: { label: 'Subtotal', amount: '$1,031.00' },
+      extractedPriorPayments: null,
+      extractedOtherCharges: [
+        { label: 'Membership Sales Tax', amount: '$60.00' },
+        { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+        { label: 'Folio 100 - Local Tax 2%', amount: '$5.00' },
+        { label: 'Folio 200 - Local Tax 2%', amount: '$10.00' },
+        { label: 'Folio 200 - Sales Tax 6%', amount: '$11.00' },
+      ],
+      extractedStatementCarryForward: {
+        previousBalance: '$800.00',
+        previousBalanceCents: 80000,
+        payments: '$0.00',
+        paymentsCents: 0,
+        newCharges: '$1,091.00',
+        newChargesCents: 109100,
+        printedBalanceDue: '$1,891.00',
+      },
+      extractedInvoiceLines: [{ description: 'Dining and pro shop', quantity: 1, unitCost: '1000.00', totalPrice: '$1,000.00', hasDiscount: false }],
+      ...overrides,
+    });
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')),
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+    });
+    const run = async (enrichment: Record<string, unknown>, earlierInvoices: string[] = []) => {
+      const mocks = freshRequire();
+      mocks.workday.findSupplierInvoiceNumbersByTotal.mockResolvedValue(earlierInvoices);
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment);
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-statement/invoice.pdf')] } as any);
+      return mocks;
+    };
+
+    it('submits the new charges with every tax row in header tax, as a draft, and names the earlier bill as a lead to confirm', async () => {
+      const { workday, slack } = await run(statementEnrichment(), ['SUPIN-100001']);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedAmountDue).toBe('$1,091.00');
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 1000 })]);
+      expect(submitArgs.extractedTaxAmount).toBe('91.00');
+      expect(submitArgs).not.toHaveProperty('submit');
+      expect(workday.findSupplierInvoiceNumbersByTotal).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ supplierWID: 'supplier-wid-1', totalCents: 80000, onOrBefore: '2026-11-01', excludeSuppliersInvoiceNumber: 'STMT-112626' })
+      );
+
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Previous balance: The document prints a previous balance of $800.00');
+      expect(notes).toContain('SUPIN-100001 from this supplier has the same total ($800.00) and is probably the bill for that period; confirm it covers the previous balance.');
+      expect(notes).not.toContain('Ask the supplier');
+      expect(submitArgs.buildNotes([{ field: 'supplier', label: 'default supplier' }])).toContain('SUPIN-100001 from the supplier first matched (this invoice was saved under the default supplier) has the same total');
+      expect(notes).toContain('Amount check: Added 5 printed tax rows totaling $91.00 to header Tax_Amount so lines, freight, and tax equal the amount due. $31.00 of that is already inside the printed "Subtotal" $1,031.00');
+      expect(notes).not.toContain('Review lines and header charges');
+      expect(notes).not.toContain('Line subtotal review');
+
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.extracted.amountDue).toBe('$1,091.00');
+      expect(slackDetails.extracted.amountDueNote).toBe('new charges only, $800.00 previous balance left off');
+    });
+
+    it('tells AP to ask the supplier for the missing statement when no earlier invoice has that total', async () => {
+      const { workday } = await run(statementEnrichment(), []);
+
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain('No earlier invoice from this supplier with a total of $800.00 was found in Workday');
+      expect(notes).toContain('Ask the supplier for the missing statement or bill for that period.');
+    });
+
+    it('still books the new charges and asks for the statement when the Workday search fails', async () => {
+      const mocks = freshRequire();
+      mocks.workday.findSupplierInvoiceNumbersByTotal.mockRejectedValue(new Error('SOAP fault'));
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(statementEnrichment());
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-statement/invoice.pdf')] } as any);
+
+      const submitArgs = mocks.workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedAmountDue).toBe('$1,091.00');
+      expect(submitArgs.buildNotes([])).toContain('Workday was not searched for an earlier invoice');
+    });
+
+    it('adds nothing for a bill that carried no balance forward', async () => {
+      const { workday, slack } = await run(statementEnrichment({ extractedStatementCarryForward: null }));
+
+      expect(workday.findSupplierInvoiceNumbersByTotal).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Previous balance:');
+      expect(slack.notifyResult.mock.calls[0][3].extracted).not.toHaveProperty('amountDueNote');
     });
   });
 

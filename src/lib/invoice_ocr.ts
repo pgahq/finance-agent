@@ -6,8 +6,9 @@ import type { InvoiceEnrichmentResult, InvoiceMatchingResult } from '../prompts/
 import { officeKind, toModelDocument } from './office_to_pdf.js';
 import type { PresignedAttachment } from './types.js';
 import { amountDueGapCents, amountDueShortfallCents, isRetainageHeldLabel, lineSubtotalShortfallCents, NOT_BILLED_WORDS, subtotalFreightCents, sumExtractedLineCents } from './partial_payment.js';
-import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
+import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
 import { chargeAmount, formatChargeDollars, normalizeLabel } from './invoice_lines.js';
+import { applyStatementCurrentCharges } from './statement_balance.js';
 
 export interface InvoiceAttachmentRole {
   fileName: string;
@@ -113,6 +114,8 @@ export async function extractInvoiceDocuments(
   let result = await read();
   debug('Invoice OCR finished', { durationMs: Date.now() - startedAt, documentCount: parts.length, documentBytes });
   debug('Invoice OCR result:', result);
+  // A bill that carries a previous balance forward books only its new charges, so the missing-row check below judges the right amount.
+  result = applyStatementCurrentCharges(result);
 
   const firstReadMs = Date.now() - startedAt;
   const retryPlan = options.retryMissingRows === false ? undefined : missingRowsPlan(result);
@@ -247,6 +250,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
   const lines = result.extractedInvoiceLines ?? [];
   const summed = sumExtractedLineCents(lines);
   if (summed === undefined) return undefined;
+  const printedTaxRows = mergePrintedTaxRows(result.extractedOtherCharges, result.extractedSummaryCharges);
   // A tax the printed rate and the amount due agree on is not a missing row, so it does not call for a second read.
   const rateTax = deriveTaxFromPrintedRate(
     { taxAmount: result.extractedTaxAmount ?? undefined, taxCleared: chargeAmount(result.extractedTaxAmount) === 0 },
@@ -256,7 +260,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
       lines,
       freight: result.extractedFreightAmount ?? undefined,
       summaryCharges: result.extractedSummaryCharges,
-      taxCharges: result.extractedOtherCharges,
+      taxCharges: printedTaxRows,
       taxLabel: result.extractedTaxLabel,
       settlementPrinted: hasPrintedSettlement({ ...result, emailBalanceDue: null }),
     }
@@ -267,7 +271,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
     freight: result.extractedFreightAmount,
     tax: rateTax.taxAmount ?? result.extractedTaxAmount,
     taxLabel: result.extractedTaxLabel,
-    otherCharges: result.extractedOtherCharges,
+    otherCharges: printedTaxRows,
     summaryCharges: result.extractedSummaryCharges,
     creditCents: summaryCreditCents(result.extractedSummaryCharges, lines),
     partialPayment: result.extractedPartialPayment,
@@ -286,7 +290,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
     freight: result.extractedFreightAmount,
     tax: result.extractedTaxAmount,
     taxLabel: result.extractedTaxLabel,
-    otherCharges: result.extractedOtherCharges,
+    otherCharges: printedTaxRows,
     creditCents: gapInput.creditCents,
   }) ?? 0;
   // A row that prints a net-of-discount total never reaches a subtotal printed before discounts.
@@ -366,6 +370,8 @@ export function mergeInvoiceEnrichment(
       extractedSecondReadOutcome: null,
       extractedPartialPayment: null,
       extractedPriorPayments: null,
+      extractedStatementBalances: null,
+      extractedStatementCarryForward: null,
       extractedRetainage: null,
       extractedPurchaseOrderNumber: null,
       bankingInfoPrinted: null,
@@ -416,6 +422,8 @@ export function mergeInvoiceEnrichment(
     extractedSecondReadOutcome: ocr.extractedSecondReadOutcome ?? null,
     extractedPartialPayment: ocr.extractedPartialPayment,
     extractedPriorPayments: ocr.extractedPriorPayments,
+    extractedStatementBalances: ocr.extractedStatementBalances,
+    extractedStatementCarryForward: ocr.extractedStatementCarryForward ?? null,
     extractedRetainage: ocr.extractedRetainage,
     extractedPurchaseOrderNumber: ocr.extractedPurchaseOrderNumber,
     bankingInfoPrinted: ocr.bankingInfoPrinted,
