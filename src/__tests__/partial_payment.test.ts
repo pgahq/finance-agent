@@ -1601,6 +1601,32 @@ describe('planBalanceInvoice with every printed charge and tax (final event bill
     expect(plan.headerTax?.amount).toBe('750.00');
   });
 
+  it('clears the header tax, instead of leaving it as printed, when a tax refund cancels it', () => {
+    const plan = planBalanceInvoice(simple({
+      amountDue: '$6,500.00',
+      summaryCharges: [{ label: 'Service Charge', amount: '$500.00' }],
+      otherCharges: [{ label: 'Sales Tax Refund', amount: '-$800.00' }],
+    }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.totalPrice).toBe('$6,500.00');
+    expect(plan.headerTax).toEqual({ amount: '0.00', breakdown: '"Sales Tax" $800.00 + "Sales Tax Refund" -$800.00', cleared: true });
+    expect(plan.line?.description).toBe('Final balance due after payments received of $4,000.00 ("Charges" $10,000.00 + "Service Charge" $500.00; taxes $0.00 in header tax)');
+    expect(plan.note).toContain('taxes $0.00 ("Sales Tax" $800.00 + "Sales Tax Refund" -$800.00)');
+    expect(plan.note).toContain('the amount due less tax) with all taxes in header Tax_Amount');
+  });
+
+  it('names only the rows that can be read either way when a bill is ambiguous', () => {
+    const plan = planBalanceInvoice(simple({
+      amountDue: '$7,500.00',
+      summaryCharges: [{ label: 'Service Charge', amount: '$500.00' }, { label: 'Promo Discount', amount: '$100.00' }, { label: 'Coupon Discount', amount: '$100.00' }],
+      otherCharges: [{ label: 'Mixed Beverage Tax', amount: '$200.00' }],
+    }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.note).toContain('"Promo Discount" and "Coupon Discount" can be read as a charge or as a credit');
+    expect(plan.note).not.toContain('"Service Charge" and');
+    expect(plan.note).not.toContain('and "Mixed Beverage Tax"');
+  });
+
   it('counts a signed discount in the totals block', () => {
     const credit = planBalanceInvoice(simple({ amountDue: '$6,300.00', summaryCharges: [{ label: 'Loyalty Allowance', amount: '($500.00)' }] }))!;
     expect(credit.applied).toBe(true);

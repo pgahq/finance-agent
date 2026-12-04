@@ -4593,7 +4593,7 @@ describe('create_invoice', () => {
       expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 27200 })]);
       expect(submitArgs.extractedAmountDue).toBe('$31,300.00');
       expect(submitArgs.extractedTaxAmount).toBe('4100.00');
-      expect(submitArgs.extractedTaxCleared).toBeFalsy();
+      expect(submitArgs.taxCleared).toBeFalsy();
 
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('total $51,300.00, and $20,000.00 was already paid, which leaves the $31,300.00 amount due (5 printed lines).');
@@ -4609,6 +4609,27 @@ describe('create_invoice', () => {
       expect(slackDetails.lineCount).toBe(1);
       expect(slackDetails).not.toHaveProperty('lineReview');
       expect(slackDetails).not.toHaveProperty('chargeCheck');
+    });
+
+    it('clears the header tax when a printed refund cancels it, so the draft is not billed above the amount due', async () => {
+      const { workday, slack } = await run(finalBillEnrichment({
+        extractedAmountDue: '$6,500.00',
+        extractedTaxAmount: '$800.00',
+        extractedLineSubtotal: { label: 'Charges', amount: '$10,000.00' },
+        extractedInvoiceLines: [eventFinalBalanceRows[3]].map(line => ({ ...line, unitCost: '$10,000.00', totalPrice: '$10,000.00' })),
+        extractedPriorPayments: [{ label: 'Payments Received', amount: '($4,000.00)' }],
+        extractedSummaryCharges: [{ label: 'Service Charge', amount: '$500.00' }],
+        extractedOtherCharges: [{ label: 'Sales Tax Refund', amount: '-$800.00' }],
+      }));
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 6500 })]);
+      expect(submitArgs.extractedTaxAmount).toBeUndefined();
+      expect(submitArgs.taxCleared).toBe(true);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('"Sales Tax" $800.00 + "Sales Tax Refund" -$800.00');
+      expect(notes).not.toContain('Amount check');
+      expect(slack.notifyResult.mock.calls[0][3]).not.toHaveProperty('chargeCheck');
     });
 
     it('hands an email budget split the balance line total and the amount due, not the printed tax', async () => {

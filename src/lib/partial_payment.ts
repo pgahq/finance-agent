@@ -293,7 +293,7 @@ export interface PartialPaymentPlan {
    * Header Tax_Amount for a final-balance bill that carries tax. The single balance line is the amount due less this
    * tax, so the caller submits this amount instead of the header tax it read. Present only when applied.
    */
-  headerTax?: { amount: string; breakdown: string };
+  headerTax?: { amount: string; breakdown: string; cleared?: boolean };
 }
 
 function poLineAmountCents(line: PurchaseOrderLine): number | undefined {
@@ -711,24 +711,26 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const printedTax = headerTaxCents > 0 ? `${input.taxLabel ? `"${printable(input.taxLabel)}" ` : ''}${formatChargeDollars(headerTaxCents / 100)}` : undefined;
   const taxBreakdown = [printedTax, ...reading.taxRows.map(row => `"${printable(row.label)}" ${formatChargeDollars(row.cents / 100)}`)].filter(Boolean).join(' + ');
   const chargeRowsText = reading.chargeRows.length ? ` ${describeBalanceRows(reading.chargeRows, money)}` : '';
-  const taxText = taxCents > 0 ? `${money(taxCents)}${taxBreakdown ? ` (${taxBreakdown})` : ''}` : undefined;
+  // Taxes can net to zero (a refund cancels the printed tax); the header tax is then cleared rather than left as printed.
+  const taxPrinted = taxCents > 0 || headerTaxCents > 0 || reading.taxRows.length > 0;
+  const taxText = taxPrinted ? `${money(taxCents)}${taxBreakdown ? ` (${taxBreakdown})` : ''}` : undefined;
   const freightText = freightCents > 0 ? money(freightCents) : undefined;
   const componentText = [`"${label}" ${money(baseCents)}${chargeRowsText}`, ...(freightText ? [`freight ${freightText}`] : []), ...(taxText ? [`taxes ${taxText}`] : [])].join(', ');
-  const headerParts = [...(taxCents > 0 ? [`taxes ${money(taxCents)} in header tax`] : []), ...(freightText ? [`freight ${freightText} in header freight`] : [])];
+  const headerParts = [...(taxPrinted ? [`taxes ${money(taxCents)} in header tax`] : []), ...(freightText ? [`freight ${freightText} in header freight`] : [])];
   const description = `Final balance due after payments received of ${paidText} ("${label}" ${money(baseCents)}${chargeRowsText}${headerParts.length ? `; ${headerParts.join('; ')}` : ''})`;
   const overage = balanceOverage(selection as BalancePoSelection, lineCents, lineText, money);
   const poLineNote = selection.status === 'matched' && selection.consumed
     ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
     : '';
   const amount = formatChargeDollars(lineCents / 100);
-  const headerClause = [taxCents > 0 ? 'with all taxes in header Tax_Amount' : undefined, freightText ? 'and the freight in header Freight_Amount' : undefined].filter(Boolean).join(' ');
+  const headerClause = [taxPrinted ? 'with all taxes in header Tax_Amount' : undefined, freightText ? 'and the freight in header Freight_Amount' : undefined].filter(Boolean).join(' ');
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
     line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
     ...(selection.status === 'matched' ? { poLines: [selection.line] } : {}),
-    ...(taxCents > 0 ? { headerTax: { amount: (taxCents / 100).toFixed(2), breakdown: taxBreakdown } } : {}),
-    note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The invoice bills the final balance, so it was submitted as one ${lineText} line (the amount due less ${[taxCents > 0 ? 'tax' : undefined, freightText ? 'freight' : undefined].filter(Boolean).join(' and ') || 'nothing'})${headerClause ? ` ${headerClause}` : ''} instead of the printed lines. No printed charge was dropped. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
+    ...(taxPrinted ? { headerTax: { amount: (taxCents / 100).toFixed(2), breakdown: taxBreakdown, ...(taxCents === 0 ? { cleared: true } : {}) } } : {}),
+    note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The invoice bills the final balance, so it was submitted as one ${lineText} line (the amount due less ${[taxPrinted ? 'tax' : undefined, freightText ? 'freight' : undefined].filter(Boolean).join(' and ') || 'nothing'})${headerClause ? ` ${headerClause}` : ''} instead of the printed lines. No printed charge was dropped. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
     amountDueNote: `final balance after ${paidText} paid`,
     slackLines: [
       `${componentText}: ${money(totalCents)} less ${paidText} already paid is the ${dueText} due. Submitted as one ${lineText} balance line${headerClause ? ` ${headerClause}` : ''}, not the printed lines.`,

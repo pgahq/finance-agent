@@ -1506,8 +1506,8 @@ async function processInvoiceCluster(
     if (balanceApplied) chargeCheck = [];
     // A final-balance bill books every printed tax in header Tax_Amount, so the header, the notes, and the budget split use that tax.
     const balanceTax = balanceApplied ? balancePlan?.headerTax : undefined;
-    const billedTaxAmount = balanceTax?.amount ?? extractedTaxAmount;
-    const billedTaxCleared = balanceTax ? false : taxCleared;
+    const billedTaxAmount = balanceTax ? (balanceTax.cleared ? undefined : balanceTax.amount) : extractedTaxAmount;
+    const billedTaxCleared = balanceTax ? Boolean(balanceTax.cleared) : taxCleared;
     const summaryCharges: PlacedSummaryCharges = balanceApplied ? { lines: [] } : placedSummaryCharges;
     const billedPlan = depositPlan ?? balancePlan;
     const billedPlanApplied = depositApplied || balanceApplied;

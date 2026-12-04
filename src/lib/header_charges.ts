@@ -1408,7 +1408,11 @@ export function tieBalanceCharges(input: {
   }
   if (matches.length === 0) return { status: 'none' };
   if (matches.length > 1) {
-    const rows = [...candidates.map(candidate => candidate.label), ...input.otherCharges?.map(charge => charge.label) ?? []];
+    // Only the rows the matching readings disagree on can be read either way; naming the rest would be untrue.
+    const [first, ...others] = matches;
+    const disagreeing = (rowsOf: (reading: BalanceChargeReading) => Array<{ label: string; cents: number }>) =>
+      rowsOf(first).filter((row, index) => others.some(other => rowsOf(other)[index]?.cents !== row.cents)).map(row => row.label);
+    const rows = [...disagreeing(reading => reading.chargeRows), ...disagreeing(reading => reading.taxRows)];
     return { status: 'ambiguous', rows: [...new Set(rows)].map(label => `"${printable(label)}"`).join(' and ') };
   }
   return { status: 'tied', reading: matches[0] };
