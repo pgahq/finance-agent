@@ -6,6 +6,7 @@ import ExcelJS from 'exceljs';
 // dependencies) fresh so those constants are re-evaluated against the current env.
 
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
+import { eventFinalBalanceHeader, eventFinalBalancePoLine, eventFinalBalanceRows } from './fixtures/event_final_balance.js';
 import { supin474922Header, supin474922PrintedHeader, supin474922Rows } from './fixtures/supin_474922.js';
 import {
   remainingBalanceAmbiguousPoLines,
@@ -4541,6 +4542,147 @@ describe('create_invoice', () => {
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toHaveLength(3);
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
       expect(notes).toContain("the PO's final-payment line is only $9,000.00, less than the $12,000.00 amount due");
+    });
+  });
+
+  describe('final event bill with a service fee, two taxes, and payments received (fictional fixture)', () => {
+    const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
+    const finalBillEnrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...eventFinalBalanceHeader,
+      extractedInvoiceLines: eventFinalBalanceRows,
+      ...overrides,
+    });
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')),
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+      })),
+      appliedFallbacks,
+    });
+    const po = {
+      documentNumber: 'PO-EXFB01',
+      company: { workdayId: 'pga-company-wid', descriptor: 'The Professional Golfers Association of America' },
+      lines: eventFinalBalancePoLine.map((line: any) => ({ ...line, purchaseOrderDocumentNumber: 'PO-EXFB01' })),
+    };
+    const run = async (enrichment: Record<string, unknown>) => {
+      const mocks = freshRequire();
+      mocks.workday.loadPurchaseOrder.mockResolvedValue(po);
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(enrichment);
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-final-balance/invoice.pdf')] } as any);
+      return mocks;
+    };
+
+    it('books one line for the amount due less tax, puts both taxes in the header, and drops no charge', async () => {
+      const { workday, invoiceLines, slack } = await run(finalBillEnrichment());
+
+      const [candidates, poLines, , , , , quantityDisplayed] = invoiceLines.buildFinalInvoiceLines.mock.calls[0];
+      expect(candidates).toEqual([expect.objectContaining({
+        description: 'Final balance due after payments received of $20,000.00 ("Charges" $41,300.00 + "Administratve Fee" $5,900.00; taxes $4,100.00 in header tax)',
+        quantity: 1,
+        totalPrice: '$27,200.00',
+      })]);
+      expect(poLines).toEqual([expect.objectContaining({ purchaseOrderLineId: 'PL-FB1' })]);
+      expect(quantityDisplayed).toBe(true);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 27200 })]);
+      expect(submitArgs.extractedAmountDue).toBe('$31,300.00');
+      expect(submitArgs.extractedTaxAmount).toBe('4100.00');
+      expect(submitArgs.taxCleared).toBeFalsy();
+
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('total $51,300.00, and $20,000.00 was already paid, which leaves the $31,300.00 amount due (5 printed lines).');
+      expect(notes).toContain('"Sales Tax" $3,400.00 + "Mixed Beverage Tax" $700.00');
+      expect(notes).toContain('No printed charge was dropped.');
+      expect(notes).not.toContain('printed as tax but not added');
+      expect(notes).not.toContain('Line total review');
+      expect(notes).not.toContain('Amount check');
+
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.extracted.taxAmount).toBe('4100.00');
+      expect(slackDetails.extracted.amountDueNote).toBe('final balance after $20,000.00 paid');
+      expect(slackDetails.lineCount).toBe(1);
+      expect(slackDetails).not.toHaveProperty('lineReview');
+      expect(slackDetails).not.toHaveProperty('chargeCheck');
+    });
+
+    it('clears the header tax when a printed refund cancels it, so the draft is not billed above the amount due', async () => {
+      const { workday, slack } = await run(finalBillEnrichment({
+        extractedAmountDue: '$6,500.00',
+        extractedTaxAmount: '$800.00',
+        extractedLineSubtotal: { label: 'Charges', amount: '$10,000.00' },
+        extractedInvoiceLines: [eventFinalBalanceRows[3]].map(line => ({ ...line, unitCost: '$10,000.00', totalPrice: '$10,000.00' })),
+        extractedPriorPayments: [{ label: 'Payments Received', amount: '($4,000.00)' }],
+        extractedSummaryCharges: [{ label: 'Service Charge', amount: '$500.00' }],
+        extractedOtherCharges: [{ label: 'Sales Tax Refund', amount: '-$800.00' }],
+      }));
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 6500 })]);
+      expect(submitArgs.extractedTaxAmount).toBeUndefined();
+      expect(submitArgs.taxCleared).toBe(true);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('"Sales Tax" $800.00 + "Sales Tax Refund" -$800.00');
+      expect(notes).not.toContain('Amount check');
+      expect(slack.notifyResult.mock.calls[0][3]).not.toHaveProperty('chargeCheck');
+    });
+
+    it('hands an email budget split the balance line total and the amount due, not the printed tax', async () => {
+      const { processor, invoiceEnrichment, invoiceLines, workday } = freshRequire();
+      const { findDocumentsByReferenceIds } = require('../lib/database.js');
+      findDocumentsByReferenceIds.mockResolvedValue(new Map([
+        ['310', [{ workday_id: 'email-company-wid', type: 'company', content: 'PGA Company', metadata: { companyReferenceId: '310', companyName: 'PGA Company' } }]],
+      ]));
+      workday.loadPurchaseOrder.mockResolvedValue(po);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(finalBillEnrichment({
+        emailWorktags: {
+          event: null, lineOfBusiness: null, fund: null, costCenter: null, spendCategory: null,
+          company: { extracted: '310', name: 'PGA Company', workdayId: 'email-company-wid', referenceId: '310' },
+        },
+        emailBudgetSplits: [
+          {
+            label: 'Events Budget', amount: '$13,600.00', percent: null, equalShare: null, event: null, fund: null,
+            costCenter: { extracted: 'Events', name: 'CC-Events', code: 'CC-Events' },
+            lineOfBusiness: { extracted: 'Events', referenceId: 'LOB-Events' },
+            spendCategory: { extracted: 'Catering', name: 'Catering', referenceId: 'SC-Catering' },
+          },
+          {
+            label: 'Hospitality Budget', amount: '$13,600.00', percent: null, equalShare: null, event: null, fund: null,
+            costCenter: { extracted: 'Hospitality', name: 'CC-Hospitality', code: 'CC-Hospitality' },
+            lineOfBusiness: { extracted: 'Hospitality', referenceId: 'LOB-Hospitality' },
+            spendCategory: { extracted: 'Catering', name: 'Catering', referenceId: 'SC-Catering' },
+          },
+        ],
+      }));
+      invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+
+      await processor({
+        data: [{ ...attachmentRequest('new-invoices/req-final-balance-budget/invoice.pdf'), emailContext: { plainTextBody: 'Company 310.' } }]
+      } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][4]).toEqual(expect.objectContaining({
+        budgetSplitBaseCents: 2720000,
+        budgetSplitGrossCents: 3130000,
+      }));
+    });
+
+    it('keeps the printed lines and the amount check when the payments do not tie', async () => {
+      const { workday, invoiceLines, slack } = await run(finalBillEnrichment({ extractedPriorPayments: [{ label: 'Payments Received', amount: '$12,000.00' }] }));
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toHaveLength(5);
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.extractedTaxAmount).toBe('$3,400.00');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('counting every printed charge and tax ($10,000.00 beyond the contract total) as well leaves $39,300.00, which is not the amount due either');
+      expect(notes).toContain('Line total review');
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.balanceInvoice[0]).toContain('Remaining-balance invoice not applied');
+      expect(slackDetails.lineReview).toBeDefined();
     });
   });
 
