@@ -2881,6 +2881,84 @@ describe('enrich_invoice', () => {
     expect(notes).not.toContain('Line total review');
   });
 
+  it('books one balance line with every tax in header tax on a final event bill, on an update (fictional fixture)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const {
+      eventFinalBalanceHeader,
+      eventFinalBalancePoLine,
+      eventFinalBalanceRows,
+    } = require('./fixtures/event_final_balance.js');
+
+    getPurchaseOrder.mockResolvedValueOnce({
+      Response_Data: {
+        Purchase_Order: {
+          Purchase_Order_Data: {
+            Document_Number: 'PO-EXFB01',
+            Purchase_Order_Document_Status_Reference: {
+              descriptor: 'Issued',
+              ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'ISSUED' }]
+            },
+            Service_Line_Data: {
+              Line_Number: 1,
+              Service_Order_Line_ID: eventFinalBalancePoLine[0].purchaseOrderLineId,
+              Description: eventFinalBalancePoLine[0].description,
+              Extended_Amount: eventFinalBalancePoLine[0].extendedAmount
+            }
+          }
+        }
+      }
+    });
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'A Fictional Venue', memo: 'event services' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...eventFinalBalanceHeader,
+      extractedInvoiceLines: eventFinalBalanceRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementationOnce(async (extracted: Array<{ description: string }>) => ({
+      lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 27200, extendedAmount: 27200 })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const built = invoiceLines.buildFinalInvoiceLines.mock.calls.at(-1);
+    expect(built[0]).toEqual([expect.objectContaining({ quantity: 1, totalPrice: '$27,200.00' })]);
+    expect(built[1]).toEqual([expect.objectContaining({ purchaseOrderLineId: eventFinalBalancePoLine[0].purchaseOrderLineId })]);
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.finalLines).toHaveLength(1);
+    expect(params.extractedTaxAmount).toBe('4100.00');
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('"Sales Tax" $3,400.00 + "Mixed Beverage Tax" $700.00');
+    expect(notes).toContain('No printed charge was dropped.');
+    expect(notes).not.toContain('printed as tax but not added');
+    expect(notes).not.toContain('Line total review');
+  });
+
   it('updates a statement draft with only the new charges, every tax row in header tax, and the previous-balance note', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate, findSupplierInvoiceNumbersByTotal } = require('../lib/workday.js');

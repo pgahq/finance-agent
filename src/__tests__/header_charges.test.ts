@@ -1,5 +1,5 @@
 import { applyStatementCurrentCharges } from '../lib/statement_balance.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines } from '../lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
@@ -19,7 +19,7 @@ const base = { amountDue: '$387.76', lines, tax: '$28.26', taxLabel: 'Sales Tax'
 const envChg = { label: 'EnvChg Tax', amount: '$17.00' };
 
 describe('isTaxLikeChargeLabel', () => {
-  it.each(['5% EnvChg Tax', 'EnvChg Tax', 'Env Chg Tax', 'Environmental Tax 5%', 'Tax - EnvChg', 'Sales Tax', 'State Tax', 'VAT'])(
+  it.each(['5% EnvChg Tax', 'EnvChg Tax', 'Env Chg Tax', 'Environmental Tax 5%', 'Tax - EnvChg', 'Sales Tax', 'State Tax', 'VAT', 'Mixed Bev Tax', 'Mixed Beverage Tax'])(
     'treats %s as tax-like because it says tax', (label) => expect(isTaxLikeChargeLabel(label)).toBe(true)
   );
 
@@ -2204,5 +2204,44 @@ describe('statement new charges with folio taxes', () => {
     });
 
     expect(applied.message).toBe('Added "Membership Sales Tax" $60.00 to header Tax_Amount so lines, freight, and tax equal the amount due.');
+  });
+});
+
+describe('tieBalanceCharges (fictional final event bill)', () => {
+  const rows = [{ description: 'Banquet', quantity: 1, unitCost: '$10,000.00', totalPrice: '$10,000.00', hasDiscount: null }];
+  const tie = (overrides: Partial<Parameters<typeof tieBalanceCharges>[0]> = {}) => tieBalanceCharges({
+    summaryCharges: [{ label: 'Administratve Fee', amount: '$1,500.00' }],
+    otherCharges: [{ label: 'Mixed Bev Tax', amount: '$200.00' }],
+    lines: rows,
+    taxLabel: 'Sales Tax',
+    headerTaxCents: 80000,
+    freightCents: 0,
+    needCents: 170000,
+    ...overrides,
+  });
+
+  it('ties the fee and the mixed beverage tax together, and never counts the main tax again', () => {
+    const result = tie();
+    expect(result.status).toBe('tied');
+    if (result.status === 'tied') {
+      expect(result.reading.chargeCents).toBe(150000);
+      expect(result.reading.extraTaxCents).toBe(20000);
+      expect(result.reading.taxRows).toEqual([{ label: 'Mixed Bev Tax', cents: 20000 }]);
+    }
+  });
+
+  it('does not tie when a printed charge is left out of the need', () => {
+    expect(tie({ needCents: 150000 }).status).toBe('none');
+  });
+
+  it('skips a row that restates the main tax', () => {
+    const result = tie({ otherCharges: [{ label: 'Sales Tax', amount: '$800.00' }, { label: 'Mixed Bev Tax', amount: '$200.00' }] });
+    expect(result.status).toBe('tied');
+  });
+
+  it('never ties a payroll Taxes row on a payroll invoice or any bare payroll tax row', () => {
+    const payroll = [{ description: 'Wages', quantity: null, unitCost: null, totalPrice: '$4,000.00', hasDiscount: null }, { description: '401K', quantity: null, unitCost: null, totalPrice: '$200.00', hasDiscount: null }];
+    const result = tie({ lines: payroll, summaryCharges: null, otherCharges: [{ label: 'Taxes', amount: '$500.00' }], needCents: 50000 });
+    expect(result.status).toBe('none');
   });
 });

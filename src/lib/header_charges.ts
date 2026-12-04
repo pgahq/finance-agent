@@ -1294,6 +1294,126 @@ export function placeSummaryCharges(input: {
   return { lines: [], reviewNote: notes.join(' ') };
 }
 
+export interface BalanceChargeReading {
+  /** Signed cents of the totals-block rows and non-tax other charges that sit beside the line subtotal. */
+  chargeCents: number;
+  chargeRows: Array<{ label: string; cents: number }>;
+  /** Signed cents of the tax rows besides the main header tax. */
+  extraTaxCents: number;
+  taxRows: Array<{ label: string; cents: number }>;
+}
+
+export type BalanceChargeTie =
+  | { status: 'tied'; reading: BalanceChargeReading }
+  | { status: 'ambiguous'; rows: string }
+  | { status: 'none' };
+
+/**
+ * Best-effort totals of the printed charges beside the line subtotal, for a review sentence when the figures do not
+ * tie: signed totals-block and non-tax other rows (an unsigned discount counts as a credit), and the printed tax
+ * rows besides the main tax.
+ */
+export function printedExtraChargeCents(input: {
+  summaryCharges?: PrintedSummaryCharge[] | null;
+  otherCharges?: PrintedCharge[] | null;
+  lines: ExtractedInvoiceLine[];
+  poLines?: PayrollTaxContext['poLines'];
+  taxLabel?: string | null;
+  headerTaxCents: number;
+  freightCents: number;
+}): { chargeCents: number; extraTaxCents: number } {
+  const lineCents = input.lines.map(line => toCents(signedChargeLineAmount(line) ?? 0));
+  const { candidates } = collectSummaryCandidates(input.summaryCharges ?? [], input.lines, lineCents, input.freightCents, input.headerTaxCents);
+  const plain = (input.otherCharges ?? [])
+    .filter(charge => !isTaxLikeChargeLabel(charge.label))
+    .reduce((total, charge) => total + toCents(chargeAmount(charge.amount) ?? 0), 0);
+  const taxRows = printedTaxCandidates({ charges: input.otherCharges, lines: input.lines, poLines: input.poLines, taxLabel: input.taxLabel, currentTaxCents: input.headerTaxCents });
+  return {
+    chargeCents: candidates.reduce((total, candidate) => total + (candidate.sign === 'charge' ? candidate.cents : -candidate.cents), 0) + plain,
+    extraTaxCents: taxRows.reduce((total, candidate) => total + candidate.cents, 0),
+  };
+}
+
+const MAX_UNSIGNED_DISCOUNT_ROWS = 4;
+
+/**
+ * Whether every printed charge besides the line subtotal and the main tax adds up to `needCents` exactly: the
+ * totals-block rows (an administrative or service charge, a fee, a signed credit), the non-tax rows OCR filed
+ * under other charges, and the printed tax rows beside the main one (a mixed beverage tax, a city tax, a refund).
+ * Subtotals, payments, freight, and the main tax are never counted here. A discount-style row printed without a
+ * sign and a credit-worded tax row printed without a sign are read both ways, and the figures must tie under
+ * exactly one reading. An applied credit memo, retainer, or refund in the totals block means the figures cannot
+ * be judged, so it never ties.
+ */
+export function tieBalanceCharges(input: {
+  summaryCharges?: PrintedSummaryCharge[] | null;
+  otherCharges?: PrintedCharge[] | null;
+  lines: ExtractedInvoiceLine[];
+  poLines?: PayrollTaxContext['poLines'];
+  taxLabel?: string | null;
+  headerTaxCents: number;
+  freightCents: number;
+  needCents: number;
+}): BalanceChargeTie {
+  const lineCents = input.lines.map(line => toCents(signedChargeLineAmount(line) ?? 0));
+  const { candidates, settlements } = collectSummaryCandidates(
+    input.summaryCharges ?? [],
+    input.lines,
+    lineCents,
+    input.freightCents,
+    input.headerTaxCents
+  );
+  if (settlements.length) return { status: 'none' };
+
+  const plainRows = (input.otherCharges ?? [])
+    .filter(charge => !isTaxLikeChargeLabel(charge.label))
+    .map(charge => ({ label: charge.label, cents: toCents(chargeAmount(charge.amount) ?? 0) }))
+    .filter(row => row.cents !== 0);
+
+  let unsignedLeft = MAX_UNSIGNED_DISCOUNT_ROWS;
+  const summaryReadings = candidates.reduce<Array<Array<{ label: string; cents: number }>>>((readings, candidate) => {
+    const asEither = candidate.sign === 'unsignedDiscount' && unsignedLeft > 0;
+    if (asEither) unsignedLeft -= 1;
+    const options = candidate.sign === 'charge'
+      ? [candidate.cents]
+      : asEither ? [-candidate.cents, candidate.cents] : [-candidate.cents];
+    return readings.flatMap(reading => options.map(cents => [...reading, { label: candidate.label, cents }]));
+  }, [[]]);
+
+  const tryTaxCandidates = (taxCandidates: TaxCandidate[]): BalanceChargeReading[] => {
+    const matches: BalanceChargeReading[] = [];
+    for (const taxReading of signedReadings(taxCandidates)) {
+      const extraTaxCents = taxReading.reduce((total, candidate) => total + candidate.cents, 0);
+      for (const summaryReading of summaryReadings) {
+        const chargeRows = [...summaryReading, ...plainRows];
+        const chargeCents = chargeRows.reduce((total, row) => total + row.cents, 0);
+        if (chargeCents + extraTaxCents !== input.needCents) continue;
+        matches.push({
+          chargeCents,
+          chargeRows,
+          extraTaxCents,
+          taxRows: taxReading.map(candidate => ({ label: candidate.label, cents: candidate.cents })),
+        });
+      }
+    }
+    return matches;
+  };
+
+  const taxOptions = { charges: input.otherCharges, lines: input.lines, poLines: input.poLines, taxLabel: input.taxLabel, currentTaxCents: input.headerTaxCents };
+  let matches = tryTaxCandidates(printedTaxCandidates(taxOptions));
+  if (matches.length === 0) {
+    // One folio can print the same tax several times at equal amounts; those are separate money.
+    const withRepeats = printedTaxCandidates({ ...taxOptions, keepRepeats: true });
+    if (withRepeats.length > printedTaxCandidates(taxOptions).length) matches = tryTaxCandidates(withRepeats);
+  }
+  if (matches.length === 0) return { status: 'none' };
+  if (matches.length > 1) {
+    const rows = [...candidates.map(candidate => candidate.label), ...input.otherCharges?.map(charge => charge.label) ?? []];
+    return { status: 'ambiguous', rows: [...new Set(rows)].map(label => `"${printable(label)}"`).join(' and ') };
+  }
+  return { status: 'tied', reading: matches[0] };
+}
+
 export interface SettledSummaryLines {
   lines: FinalInvoiceLine[];
   /** Amount-check sentence for the rows added from the totals. */

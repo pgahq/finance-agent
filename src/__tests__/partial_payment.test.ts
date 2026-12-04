@@ -39,6 +39,7 @@ import {
   remainingBalanceShortPoLine,
   remainingBalanceUnlabeledSinglePoLine,
 } from './fixtures/remaining_balance_po_overage.js';
+import { eventFinalBalanceHeader, eventFinalBalanceLineAmount, eventFinalBalancePoLine, eventFinalBalanceRows } from './fixtures/event_final_balance.js';
 
 const poLines = supin470584PoLines as any[];
 
@@ -1520,5 +1521,149 @@ describe('non-USD documents (fictional euro figures)', () => {
     expect(first.note).toContain('the printed previous payments total €0.00');
     expect(first.slackLines[0]).toContain('previous payments €0.00');
     expect(first.note).not.toContain('$');
+  });
+});
+
+describe('planBalanceInvoice with every printed charge and tax (final event bill, fictional fixture)', () => {
+  const finalBill = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => ({
+    priorPayments: eventFinalBalanceHeader.extractedPriorPayments,
+    emailBalanceDue: null,
+    lineSubtotal: eventFinalBalanceHeader.extractedLineSubtotal,
+    amountDue: eventFinalBalanceHeader.extractedAmountDue,
+    freightAmount: null,
+    taxAmount: eventFinalBalanceHeader.extractedTaxAmount,
+    taxLabel: eventFinalBalanceHeader.extractedTaxLabel,
+    lines: eventFinalBalanceRows,
+    summaryCharges: eventFinalBalanceHeader.extractedSummaryCharges,
+    otherCharges: eventFinalBalanceHeader.extractedOtherCharges,
+    poLines: undefined,
+    ...overrides,
+  });
+  const simple = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => finalBill({
+    lineSubtotal: { label: 'Charges', amount: '$10,000.00' },
+    lines: [eventFinalBalanceRows[3]].map(line => ({ ...line, unitCost: '$10,000.00', totalPrice: '$10,000.00' })),
+    amountDue: '$6,800.00',
+    taxAmount: '$800.00',
+    summaryCharges: null,
+    otherCharges: null,
+    priorPayments: [{ label: 'Payments Received', amount: '$4,000.00' }],
+    ...overrides,
+  });
+
+  it('counts the administrative fee and the mixed beverage tax, and books one line with all taxes in the header', () => {
+    const plan = planBalanceInvoice(finalBill({ poLines: eventFinalBalancePoLine }))!;
+
+    expect(plan.applied).toBe(true);
+    expect(plan.line).toEqual(expect.objectContaining({ quantity: 1, totalPrice: '$27,200.00' }));
+    expect(Number(String(plan.line?.totalPrice).replace(/[$,]/g, ''))).toBe(eventFinalBalanceLineAmount);
+    expect(plan.headerTax).toEqual({ amount: '4100.00', breakdown: '"Sales Tax" $3,400.00 + "Mixed Beverage Tax" $700.00' });
+    expect(plan.poLines).toEqual([eventFinalBalancePoLine[0]]);
+    expect(plan.line?.description).toBe('Final balance due after payments received of $20,000.00 ("Charges" $41,300.00 + "Administratve Fee" $5,900.00; taxes $4,100.00 in header tax)');
+    expect(plan.note).toContain('The printed charges and taxes ("Charges" $41,300.00 + "Administratve Fee" $5,900.00, taxes $4,100.00 ("Sales Tax" $3,400.00 + "Mixed Beverage Tax" $700.00)) total $51,300.00, and $20,000.00 was already paid, which leaves the $31,300.00 amount due (5 printed lines).');
+    expect(plan.note).toContain('submitted as one $27,200.00 line (the amount due less tax) with all taxes in header Tax_Amount instead of the printed lines. No printed charge was dropped.');
+    expect(plan.note).toContain('The invoice was booked for $27,200.00 on the PO\'s "Venue and catering - holiday event" line ($45,000.00), $17,800.00 under that line.');
+    expect(plan.amountDueNote).toBe('final balance after $20,000.00 paid');
+    expect(plan.slackLines.join(' ')).toContain('Submitted as one $27,200.00 balance line with all taxes in header Tax_Amount, not the printed lines.');
+  });
+
+  it('books the balance line without a PO link when no PO line is used', () => {
+    const plan = planBalanceInvoice(finalBill())!;
+    expect(plan.applied).toBe(true);
+    expect(plan.poLines).toBeUndefined();
+  });
+
+  it('does not depend on the words of the administrative charge', () => {
+    const plan = planBalanceInvoice(finalBill({ summaryCharges: [{ label: 'Venue Svc', amount: '$5,900.00' }] }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.totalPrice).toBe('$27,200.00');
+  });
+
+  it('ties a bill with tax only, no other charge', () => {
+    const plan = planBalanceInvoice(simple())!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.totalPrice).toBe('$6,000.00');
+    expect(plan.headerTax).toEqual({ amount: '800.00', breakdown: '"Sales Tax" $800.00' });
+    expect(plan.line?.description).toBe('Final balance due after payments received of $4,000.00 ("Charges" $10,000.00; taxes $800.00 in header tax)');
+  });
+
+  it('keeps header freight in the header and takes it off the balance line', () => {
+    const plan = planBalanceInvoice(simple({ amountDue: '$7,000.00', freightAmount: '$200.00' }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.totalPrice).toBe('$6,000.00');
+    expect(plan.headerTax?.amount).toBe('800.00');
+    expect(plan.note).toContain('and the freight in header Freight_Amount');
+  });
+
+  it('counts a printed tax refund against header tax', () => {
+    const plan = planBalanceInvoice(simple({ amountDue: '$6,750.00', otherCharges: [{ label: 'State Tax Refund', amount: '-$50.00' }] }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.totalPrice).toBe('$6,000.00');
+    expect(plan.headerTax?.amount).toBe('750.00');
+  });
+
+  it('counts a signed discount in the totals block', () => {
+    const credit = planBalanceInvoice(simple({ amountDue: '$6,300.00', summaryCharges: [{ label: 'Loyalty Allowance', amount: '($500.00)' }] }))!;
+    expect(credit.applied).toBe(true);
+    expect(credit.line?.totalPrice).toBe('$5,500.00');
+    expect(credit.headerTax?.amount).toBe('800.00');
+  });
+
+  it('is not applied, and says what counting every charge gives, when the payments do not tie', () => {
+    const plan = planBalanceInvoice(finalBill({ priorPayments: [{ label: 'Payments Received', amount: '$12,000.00' }] }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.line).toBeUndefined();
+    expect(plan.headerTax).toBeUndefined();
+    expect(plan.note).toContain('the printed payments total $12,000.00, which leaves $29,300.00 of the $41,300.00 contract total, not the amount due $31,300.00; counting every printed charge and tax ($10,000.00 beyond the contract total) as well leaves $39,300.00, which is not the amount due either');
+    expect(plan.note).toContain('so the printed lines were submitted unchanged');
+  });
+
+  it('is not applied when both readings of two unsigned discounts tie', () => {
+    const plan = planBalanceInvoice(simple({
+      amountDue: '$6,800.00',
+      summaryCharges: [{ label: 'Promo Discount', amount: '$500.00' }, { label: 'Coupon Discount', amount: '$500.00' }],
+    }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.note).toContain('"Promo Discount" and "Coupon Discount" can be read as a charge or as a credit, and both readings make the printed charges, taxes, and payments equal the amount due $6,800.00');
+  });
+
+  it('does not apply when an applied credit memo is printed in the totals block', () => {
+    const plan = planBalanceInvoice(finalBill({ summaryCharges: [...eventFinalBalanceHeader.extractedSummaryCharges, { label: 'Credit Memo', amount: '$300.00' }] }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.line).toBeUndefined();
+  });
+
+  it('does not use it on a payroll recharge, whose taxes stay on the lines', () => {
+    const plan = planBalanceInvoice(simple({ payrollInvoice: true }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.headerTax).toBeUndefined();
+  });
+
+  it('does not use it on a pay application with tax', () => {
+    const plan = planBalanceInvoice(simple({ retainage: { label: 'Retainage', percent: null, amount: '$0.00' } }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.headerTax).toBeUndefined();
+  });
+
+  it('is silent when lines, freight, and tax already equal the amount due', () => {
+    expect(planBalanceInvoice(simple({ amountDue: '$10,800.00' }))).toBeUndefined();
+  });
+
+  it('keeps the payments-only rule for a bill with no other charge or tax', () => {
+    const plan = planBalanceInvoice(simple({ taxAmount: null, amountDue: '$6,000.00' }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.description).toBe('Charges (balance due of $10,000.00)');
+    expect(plan.headerTax).toBeUndefined();
+  });
+
+  it('still does not book a bill whose payments alone tie while a tax is printed', () => {
+    const plan = planBalanceInvoice(simple({ amountDue: '$6,000.00' }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.note).toContain('tax or freight is also printed');
+  });
+
+  it('leaves the bill unchanged when the only PO line is smaller than the balance line', () => {
+    const plan = planBalanceInvoice(finalBill({ poLines: [{ ...eventFinalBalancePoLine[0], extendedAmount: 20000 }] }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.note).toContain('is only $20,000.00, less than the $27,200.00 amount due');
   });
 });
