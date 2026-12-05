@@ -12,6 +12,7 @@ import {
 import { formatMoney } from './invoice_currency.js';
 import type { PurchaseOrderLine } from './workday.js';
 import { isRetainageHeldLabel } from './retainage_label.js';
+import { printedExtraChargeCents, tieBalanceCharges, type BalanceChargeReading, type PrintedCharge, type PrintedSummaryCharge } from './header_charges.js';
 
 export { isRetainageHeldLabel };
 
@@ -288,6 +289,11 @@ export interface PartialPaymentPlan {
   slackLines: string[];
   /** Prefix of the Workday note; "Deposit invoice" when absent. */
   noteLabel?: string;
+  /**
+   * Header Tax_Amount for a final-balance bill that carries tax. The single balance line is the amount due less this
+   * tax, so the caller submits this amount instead of the header tax it read. Present only when applied.
+   */
+  headerTax?: { amount: string; breakdown: string; cleared?: boolean };
 }
 
 function poLineAmountCents(line: PurchaseOrderLine): number | undefined {
@@ -493,6 +499,15 @@ export interface BalanceInvoiceInput {
   lines: ExtractedInvoiceLine[];
   /** The PO's lines after availability marking, or undefined when no PO line is used. */
   poLines: PurchaseOrderLine[] | undefined;
+  /** Priced totals-block rows (an administrative or service charge, a fee, a credit), which count toward the balance arithmetic. */
+  summaryCharges?: PrintedSummaryCharge[] | null;
+  /** Printed rows beside the main tax (a mixed beverage tax, a city tax), which count toward the balance arithmetic and join header tax. */
+  otherCharges?: PrintedCharge[] | null;
+  taxLabel?: string | null;
+  /** The header tax was printed as zero or cleared, so none is counted. */
+  taxCleared?: boolean;
+  /** The invoice bills payroll cost (or payroll tax was moved onto lines): header tax is not sales tax there, so the full-charge balance is not used. */
+  payrollInvoice?: boolean;
 }
 
 const BALANCE_NOTE_LABEL = 'Balance invoice';
@@ -588,6 +603,143 @@ function lessWord(quotedLabel: string): string {
   return /^"\s*less\b/i.test(quotedLabel) ? 'after' : 'less';
 }
 
+/** When other charges or taxes are printed, how the payments figure comes out with every one of them counted. */
+function allChargesClause(input: BalanceInvoiceInput, contractCents: number, paidCents: number, dueCents: number, money: (cents: number) => string): string {
+  const freightCents = toCents(parseCanonicalChargeAmount(input.freightAmount) ?? 0);
+  const headerTaxCents = input.taxCleared ? 0 : toCents(parseCanonicalChargeAmount(input.taxAmount) ?? 0);
+  const extra = printedExtraChargeCents({
+    summaryCharges: input.summaryCharges,
+    otherCharges: input.otherCharges,
+    lines: input.lines,
+    taxLabel: input.taxLabel,
+    headerTaxCents,
+    freightCents,
+  });
+  const extrasCents = extra.chargeCents + extra.extraTaxCents + freightCents + headerTaxCents;
+  if (extrasCents === 0) return '';
+  const counted = contractCents + extrasCents - paidCents;
+  return `; counting every printed charge and tax (${money(extrasCents)} beyond the contract total) as well leaves ${money(counted)}${counted === dueCents ? '' : ', which is not the amount due either'}`;
+}
+
+interface BalanceOverage {
+  note: string;
+  slack: string[];
+}
+
+/**
+ * The note about a selected PO line that is larger than the amount booked on it. For a line described as a final or
+ * remaining payment, that is expected: it was sized for the full remaining contract before this invoice's own
+ * deposits were netted off, so AP follows up with the PO owner about the PO itself. The sole-line fallback carries
+ * no such description, so the note only states the overage: an undescribed PO line can read larger for other
+ * reasons (for example a deposit already billed against the same line), and telling AP to chase the PO owner for
+ * "the difference" would assume a cause the code has not checked.
+ */
+function balanceOverage(selection: BalancePoSelection, bookedCents: number, bookedText: string, money: (cents: number) => string): BalanceOverage {
+  const line = selection.status === 'matched' && !selection.exact ? selection.line : undefined;
+  const lineCents = line ? poLineAmountCents(line) : undefined;
+  const overageCents = lineCents != null ? lineCents - bookedCents : 0;
+  if (!line || overageCents <= 0) return { note: '', slack: [] };
+  const lineText = `the PO's "${printable(line.description) || 'final payment'}" line (${money(lineCents as number)})`;
+  const described = selection.status === 'matched' && selection.described;
+  return {
+    note: ` The invoice was booked for ${bookedText} on ${lineText}, ${money(overageCents)} under that line${described ? '; AP should follow up with the PO owner about the difference.' : '.'}`,
+    slack: [`Booked ${bookedText} on ${lineText}, ${money(overageCents)} under that line.`],
+  };
+}
+
+function describeBalanceRows(rows: Array<{ label: string; cents: number }>, money: (cents: number) => string): string {
+  return rows.map(row => `${row.cents < 0 ? '-' : '+'} "${printable(row.label)}" ${money(Math.abs(row.cents))}`).join(' ');
+}
+
+/**
+ * A final bill whose printed charges and taxes, less the payments already received, equal the amount due to the cent
+ * (the line subtotal + an administrative or service charge + sales tax + a mixed beverage tax - payments = amount
+ * due). AP's rule (confirmed for SUPIN-479211): book one balance line for the amount due less all taxes and header
+ * freight, put every tax in header Tax_Amount, and say in the line description which payments were already received.
+ * Undefined when the figures do not tie this way, so the older balance rules and the amount check still apply.
+ */
+function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): PartialPaymentPlan | undefined {
+  if (input.payrollInvoice) return undefined;
+  if (retainageCents(input.retainage) != null || isCompletedToDateLabel(input.lineSubtotal?.label)) return undefined;
+  const paidCents = priorPaymentCents(input.priorPayments);
+  if (paidCents == null) return undefined;
+
+  const printedBase = parseCanonicalChargeAmount(input.lineSubtotal?.amount);
+  const linesCents = sumExtractedLineCents(input.lines);
+  const baseCents = printedBase != null ? toCents(printedBase) : linesCents;
+  if (baseCents == null || baseCents <= 0) return undefined;
+  // Payments that alone reconcile the subtotal to the amount due are the original rule's case.
+  if (baseCents - paidCents === dueCents) return undefined;
+
+  const freightCents = toCents(parseCanonicalChargeAmount(input.freightAmount) ?? 0);
+  const headerTaxCents = input.taxCleared ? 0 : toCents(parseCanonicalChargeAmount(input.taxAmount) ?? 0);
+  // Lines, freight, and tax as printed already equal the amount due, so there is nothing to correct.
+  if ((linesCents ?? baseCents) + freightCents + headerTaxCents === dueCents) return undefined;
+
+  const tie = tieBalanceCharges({
+    summaryCharges: input.summaryCharges,
+    otherCharges: input.otherCharges,
+    lines: input.lines,
+    taxLabel: input.taxLabel,
+    headerTaxCents,
+    freightCents,
+    needCents: dueCents + paidCents - baseCents - freightCents - headerTaxCents,
+  });
+  const money = (cents: number) => centsDollars(cents, input.currency);
+  if (tie.status === 'ambiguous') {
+    return balanceNotApplied(`${tie.rows} can be read as a charge or as a credit, and both readings make the printed charges, taxes, and payments equal the amount due ${money(dueCents)}`);
+  }
+  if (tie.status !== 'tied') return undefined;
+
+  const reading: BalanceChargeReading = tie.reading;
+  const taxCents = headerTaxCents + reading.extraTaxCents;
+  if (taxCents < 0) return undefined;
+  const lineCents = dueCents - taxCents - freightCents;
+  if (lineCents <= 0) return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line`);
+
+  const selection = selectBalancePoLine(input.poLines, lineCents, true, input.currency);
+  if (selection.status === 'unmatched') return balanceNotApplied(selection.reason);
+
+  const label = printable(input.lineSubtotal?.label) || printable(input.lines[0]?.description) || 'Charges';
+  const dueText = money(dueCents);
+  const lineText = money(lineCents);
+  const paidText = money(paidCents);
+  const chargesCents = baseCents + reading.chargeCents;
+  const totalCents = chargesCents + freightCents + taxCents;
+  const lineCount = input.lines.length;
+  const printedLines = lineCount > 0 ? ` (${lineCount} printed line${lineCount === 1 ? '' : 's'})` : '';
+  const printedTax = headerTaxCents > 0 ? `${input.taxLabel ? `"${printable(input.taxLabel)}" ` : ''}${formatChargeDollars(headerTaxCents / 100)}` : undefined;
+  const taxBreakdown = [printedTax, ...reading.taxRows.map(row => `"${printable(row.label)}" ${formatChargeDollars(row.cents / 100)}`)].filter(Boolean).join(' + ');
+  const chargeRowsText = reading.chargeRows.length ? ` ${describeBalanceRows(reading.chargeRows, money)}` : '';
+  // Taxes can net to zero (a refund cancels the printed tax); the header tax is then cleared rather than left as printed.
+  const taxPrinted = taxCents > 0 || headerTaxCents > 0 || reading.taxRows.length > 0;
+  const taxText = taxPrinted ? `${money(taxCents)}${taxBreakdown ? ` (${taxBreakdown})` : ''}` : undefined;
+  const freightText = freightCents > 0 ? money(freightCents) : undefined;
+  const componentText = [`"${label}" ${money(baseCents)}${chargeRowsText}`, ...(freightText ? [`freight ${freightText}`] : []), ...(taxText ? [`taxes ${taxText}`] : [])].join(', ');
+  const headerParts = [...(taxPrinted ? [`taxes ${money(taxCents)} in header tax`] : []), ...(freightText ? [`freight ${freightText} in header freight`] : [])];
+  const description = `Final balance due after payments received of ${paidText} ("${label}" ${money(baseCents)}${chargeRowsText}${headerParts.length ? `; ${headerParts.join('; ')}` : ''})`;
+  const overage = balanceOverage(selection as BalancePoSelection, lineCents, lineText, money);
+  const poLineNote = selection.status === 'matched' && selection.consumed
+    ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
+    : '';
+  const amount = formatChargeDollars(lineCents / 100);
+  const headerClause = [taxPrinted ? 'with all taxes in header Tax_Amount' : undefined, freightText ? 'and the freight in header Freight_Amount' : undefined].filter(Boolean).join(' ');
+  return {
+    applied: true,
+    noteLabel: BALANCE_NOTE_LABEL,
+    line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
+    ...(selection.status === 'matched' ? { poLines: [selection.line] } : {}),
+    ...(taxPrinted ? { headerTax: { amount: (taxCents / 100).toFixed(2), breakdown: taxBreakdown, ...(taxCents === 0 ? { cleared: true } : {}) } } : {}),
+    note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The invoice bills the final balance, so it was submitted as one ${lineText} line (the amount due less ${[taxPrinted ? 'tax' : undefined, freightText ? 'freight' : undefined].filter(Boolean).join(' and ') || 'nothing'})${headerClause ? ` ${headerClause}` : ''} instead of the printed lines. No printed charge was dropped. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
+    amountDueNote: `final balance after ${paidText} paid`,
+    slackLines: [
+      `${componentText}: ${money(totalCents)} less ${paidText} already paid is the ${dueText} due. Submitted as one ${lineText} balance line${headerClause ? ` ${headerClause}` : ''}, not the printed lines.`,
+      ...(poLineNote ? [poLineNote.trim()] : []),
+      ...overage.slack,
+    ],
+  };
+}
+
 /**
  * A remaining-balance invoice prints the full contract or project total, but only what is left after earlier
  * payments is due. The submitted invoice must bill the amount due, so the printed lines are replaced by one line
@@ -602,6 +754,9 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   const amountDue = parseCanonicalChargeAmount(input.amountDue);
   if (amountDue == null || amountDue <= 0) return undefined;
   const dueCents = toCents(amountDue);
+
+  const fullChargePlan = planFullChargeBalance(input, dueCents);
+  if (fullChargePlan) return fullChargePlan;
 
   const printedBase = parseCanonicalChargeAmount(input.lineSubtotal?.amount);
   const linesCents = sumExtractedLineCents(input.lines);
@@ -644,7 +799,7 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
       const parts = [...(retainedCents != null ? [`${money(retainedCents)} retainage`] : []), ...(paidCents != null ? [`${money(paidCents)} in previous payments`] : [])];
       return balanceNotApplied(`${isCompletedToDateLabel(input.lineSubtotal?.label) ? `the work completed to date ${money(contractCents)}` : `the ${money(contractCents)} contract total`} less ${parts.join(' and ')} is ${money(contractCents - settledCents)}, not the current payment due ${money(dueCents)}`, true);
     }
-    return balanceNotApplied(`the printed payments total ${money(paidCents as number)}, which leaves ${money(contractCents - (paidCents as number))} of the ${money(contractCents)} contract total, not the amount due ${money(dueCents)}`);
+    return balanceNotApplied(`the printed payments total ${money(paidCents as number)}, which leaves ${money(contractCents - (paidCents as number))} of the ${money(contractCents)} contract total, not the amount due ${money(dueCents)}${allChargesClause(input, contractCents, paidCents as number, dueCents, money)}`);
   }
 
   const freight = parseCanonicalChargeAmount(input.freightAmount) ?? 0;
@@ -712,31 +867,18 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
     : `"${label}" is ${contractText} but the amount due is ${dueText}, and the email calls ${dueText} the remaining balance${lineText}. ${paidCents != null ? `The document prints ${money(paidCents)} in payments, which leaves ${money(contractCents - paidCents)}, not the amount due; check the payments against the PDF.` : 'The document prints no payments that account for the difference.'}`;
   // payApplication is false past this point, so `selection` is what selectBalancePoLine returned, not selectPayApplicationPoLine's shape.
   const balanceSelection = selection as BalancePoSelection;
-  // The selected PO line can be larger than the balance. For a line described as a final or remaining payment,
-  // that is expected, not a problem to flag: it was sized for the full remaining contract before this invoice's
-  // own deposits were netted off, so AP follows up with the PO owner about the PO itself. The sole-line fallback
-  // carries no such description, so the note only states the overage: an undescribed PO line can read larger for
-  // other reasons (for example a deposit already billed against the same line), and telling AP to chase the PO
-  // owner for "the difference" would assume a cause the code has not checked.
-  const overageLine = balanceSelection.status === 'matched' && !balanceSelection.exact ? balanceSelection.line : undefined;
-  const overageLineCents = overageLine ? poLineAmountCents(overageLine) : undefined;
-  const overageCents = overageLineCents != null ? overageLineCents - dueCents : 0;
-  const overageLineText = overageLine ? `the PO's "${printable(overageLine.description) || 'final payment'}" line (${money(overageLineCents as number)})` : '';
-  const overageDescribed = balanceSelection.status === 'matched' && balanceSelection.described;
-  const overageNote = overageCents > 0
-    ? ` The invoice was booked for ${dueText} on ${overageLineText}, ${money(overageCents)} under that line${overageDescribed ? '; AP should follow up with the PO owner about the difference.' : '.'}`
-    : '';
+  const overage = balanceOverage(balanceSelection, dueCents, dueText, money);
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
     line: { description: `${label} (balance due of ${contractText})`, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
     ...poLines,
-    note: `${basis} The invoice bills the balance due, so it was submitted as one ${dueText} line instead of the printed lines. The full line list is below and on the attached PDF.${poLineNote}${overageNote}`,
+    note: `${basis} The invoice bills the balance due, so it was submitted as one ${dueText} line instead of the printed lines. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
     amountDueNote: `remaining balance of ${contractText}`,
     slackLines: [
       `${label}: ${contractText} contract total, ${dueText} due${paymentsExplainGap ? ` after ${money(paidCents as number)} paid` : paidCents != null ? ` (remaining balance per the email; the PDF prints ${money(paidCents)} in payments, which does not match, so check them)` : ' (remaining balance per the email)'}. Submitted as one balance line, not the printed lines.`,
       ...slackPoLines,
-      ...(overageNote ? [`Booked ${dueText} on ${overageLineText}, ${money(overageCents)} under that line.`] : []),
+      ...overage.slack,
     ],
   };
 }
