@@ -6,8 +6,8 @@ import type { InvoiceEnrichmentResult, InvoiceMatchingResult } from '../prompts/
 import { officeKind, toModelDocument } from './office_to_pdf.js';
 import type { PresignedAttachment } from './types.js';
 import { amountDueGapCents, amountDueShortfallCents, isRetainageHeldLabel, lineSubtotalShortfallCents, NOT_BILLED_WORDS, subtotalFreightCents, sumExtractedLineCents } from './partial_payment.js';
-import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
-import { chargeAmount, formatChargeDollars, normalizeLabel } from './invoice_lines.js';
+import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, planSummaryTieOut, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
+import { chargeAmount, formatChargeDollars, normalizeLabel, removeFreeRows, removeRateOnlyRows } from './invoice_lines.js';
 import { applyStatementCurrentCharges } from './statement_balance.js';
 
 export interface InvoiceAttachmentRole {
@@ -250,6 +250,20 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
   const lines = result.extractedInvoiceLines ?? [];
   const summed = sumExtractedLineCents(lines);
   if (summed === undefined) return undefined;
+  // A summary that bills more than the rows itemize, and ties out to the amount due, is not a missing row: a second
+  // read must not be able to turn that unitemized amount into a billed line.
+  const itemized = removeRateOnlyRows(removeFreeRows(lines).rows).rows;
+  const summaryTieOut = planSummaryTieOut({
+    categories: result.extractedSummaryCategories,
+    charges: result.extractedSummaryCharges,
+    amountDue: result.extractedAmountDue,
+    lines: itemized,
+    freight: result.extractedFreightAmount ?? undefined,
+    tax: result.extractedTaxAmount ?? undefined,
+    freightCleared: false,
+    taxCleared: false,
+  });
+  if (summaryTieOut?.unitemized) return undefined;
   const printedTaxRows = mergePrintedTaxRows(result.extractedOtherCharges, result.extractedSummaryCharges);
   // A tax the printed rate and the amount due agree on is not a missing row, so it does not call for a second read.
   const rateTax = deriveTaxFromPrintedRate(

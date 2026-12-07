@@ -14,6 +14,7 @@ import { supin472108DeliveryRow, supin472108Header, supin472108PickupRow, supin4
 import { supin474922Header, supin474922Rows } from './fixtures/supin_474922.js';
 import { payrollRechargeHeader, payrollRechargeRows, payrollRechargeSiblingRows } from './fixtures/payroll_recharge.js';
 import { supin477515Rows } from './fixtures/supin_477515.js';
+import { acmeStagingCategories, acmeStagingEquipmentRows, acmeStagingHeader, acmeStagingLaborRows } from './fixtures/supplier_summary_unitemized.js';
 
 jest.mock('@pga/logger', () => ({ debug: jest.fn(), warn: jest.fn() }));
 
@@ -459,6 +460,21 @@ describe('invoice OCR pass', () => {
         extractedLineSubtotal: subtotal,
         extractedPartialPayment: { label: 'Advance Deposit Due', percent: '90%', amount: '$34,429.50' },
         extractedInvoiceLines: rows,
+      });
+
+      it('does not read again when the printed summary bills more than the rows and ties out to the amount due', async () => {
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        mockGetAiResponse.mockResolvedValueOnce({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedInvoiceLines: rows,
+        });
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
+        expect(result?.extractedSecondReadOutcome).toBeUndefined();
       });
 
       it('reads the document once more and uses the second read when it matches the printed total', async () => {
