@@ -2179,7 +2179,7 @@ describe('enrich_invoice', () => {
     ]);
     expect(params.unitemizedSummaryCents).toBe(140000);
     const notes = params.buildNotes([]);
-    expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no quantity or amount');
+    expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no amount');
     expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00)');
     expect(notes).not.toContain('Line subtotal review');
     expect(notes).not.toContain('Line total review');

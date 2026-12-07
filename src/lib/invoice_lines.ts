@@ -349,7 +349,7 @@ export function rateOnlyRowsNote(rows: Array<{ description: string; unitCost?: s
   const many = rows.length > 1;
   const described = rows.slice(0, FREE_ROWS_LISTED).map(row => `"${row.description.replace(/\s+/g, ' ').trim()}"${row.unitCost ? ` (${row.unitCost.trim()})` : ''}`);
   if (rows.length > described.length) described.push(`${rows.length - described.length} more`);
-  return `${many ? 'Rows' : 'Row'} ${described.join(', ')} ${many ? 'print' : 'prints'} a rate but no quantity or amount while the other rows in the table print an amount, so ${many ? 'they were' : 'it was'} left off the invoice lines and ${many ? 'add' : 'adds'} nothing to the total. Confirm with the supplier whether ${many ? 'they are' : 'it is'} billed before approving.`;
+  return `${many ? 'Rows' : 'Row'} ${described.join(', ')} ${many ? 'print' : 'prints'} a rate but no amount while the other rows in the table print an amount, so ${many ? 'they were' : 'it was'} left off the invoice lines and ${many ? 'add' : 'adds'} nothing to the total. Confirm with the supplier whether ${many ? 'they are' : 'it is'} billed before approving.`;
 }
 
 const FREIGHT_CORE_WORDS = new Set(['freight', 'shipping', 'handling', 'delivery', 'deliveries', 'postage']);

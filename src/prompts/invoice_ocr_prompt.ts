@@ -250,8 +250,9 @@ function parseSummaryCategories(raw: unknown): InvoiceOcrSummaryCategory[] {
 // Whitespace, case, currency symbols, commas, and a leading minus or parentheses do not make two printed rows differ.
 function summaryRowKey(label: string, amount: string): string {
   const credit = /^\s*(?:\$\s*)?[-\u2212(]/.test(amount) || /[-\u2212]\s*$/.test(amount);
-  const digits = amount.replace(/[^0-9.]/g, '');
-  return `${label.toLowerCase().replace(/\s+/g, ' ').trim()}|${credit ? '-' : ''}${digits}`;
+  const value = Number.parseFloat(amount.replace(/[^0-9.]/g, ''));
+  const cents = Number.isFinite(value) ? Math.round(value * 100) : amount.trim();
+  return `${label.toLowerCase().replace(/\s+/g, ' ').trim()}|${credit ? '-' : ''}${cents}`;
 }
 
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {

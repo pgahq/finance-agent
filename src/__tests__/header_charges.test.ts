@@ -2329,6 +2329,24 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
     expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Sales Tax', quantity: null, unitCost: null, totalPrice: '$900.00', hasDiscount: false, tableNumber: 2 }] })).toBeUndefined();
   });
 
+  it('does nothing when a row prints no extended amount or a credit row is already among the lines', () => {
+    const blank = { description: 'Project Coordinator', quantity: 2, unitCost: '$500.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
+    const credit = { description: 'Discount', quantity: null, unitCost: null, totalPrice: '-$1,500.00', hasDiscount: true, tableNumber: 1 };
+    expect(planSummaryTieOut({ ...input, lines: [...lines, blank] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, charges: [], lines: [...lines, credit] })).toBeUndefined();
+  });
+
+  it('skips a zero-valued category instead of rejecting the set, and does not name a category from rows with no table', () => {
+    const plan = planSummaryTieOut({
+      ...input,
+      categories: [...acmeStagingCategories, { label: 'Rentals', amount: '$0.00' }],
+      lines: lines.map(line => ({ ...line, tableNumber: null })),
+    });
+
+    expect(plan?.unitemized?.cents).toBe(140000);
+    expect(plan?.unitemized?.note).not.toContain('exactly');
+  });
+
   it('ignores summary rows that are not categories and does not name a category when no table ties to one', () => {
     const plan = planSummaryTieOut({
       ...input,

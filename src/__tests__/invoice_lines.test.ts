@@ -4224,7 +4224,7 @@ describe('removeRateOnlyRows', () => {
     expect(result.rows).toEqual(labor);
     expect(result.removed).toEqual([rateOnly]);
     expect(rateOnlyRowsNote(result.removed)).toBe(
-      'Row "Project Coordinator" ($500.00) prints a rate but no quantity or amount while the other rows in the table print an amount, so it was left off the invoice lines and adds nothing to the total. '
+      'Row "Project Coordinator" ($500.00) prints a rate but no amount while the other rows in the table print an amount, so it was left off the invoice lines and adds nothing to the total. '
       + 'Confirm with the supplier whether it is billed before approving.'
     );
   });

@@ -1627,6 +1627,16 @@ describe('invoice OCR pass', () => {
       expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
     });
 
+    it('compares a category and a totals row by value, so $7,000 and $7,000.00 are the same row', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $7,000.00\nLabor | $9,800.00',
+        extractedSummaryCharges: [{ label: 'Equipment', amount: '$7,000' }, { label: 'Labor', amount: '$9,800.50' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Labor', amount: '$9,800.50' }]);
+    });
+
     it('carries the categories through the merge and leaves them null when no document was read', () => {
       expect(mergeInvoiceEnrichment(matchingResult, ocrResult).extractedSummaryCategories).toEqual(ocrResult.extractedSummaryCategories);
       expect(mergeInvoiceEnrichment(matchingResult, undefined).extractedSummaryCategories).toBeNull();
