@@ -1131,7 +1131,8 @@ function lineWords(text: string | null | undefined): Set<string> {
 /**
  * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so in printed text
  * it counts only when it is capitalized and sits within two words of a number or another month ("May 2026", "April and
- * May"). A PO label is a short name, so a capitalized "MAY" there is the month.
+ * May"). A PO label is a short name, so a capitalized "MAY" there is the month. A month printed next to a year is
+ * kept as "month year".
  */
 function namedMonths(text: string | null | undefined, poLabel = false): Set<string> {
   const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
@@ -1144,7 +1145,8 @@ function namedMonths(text: string | null | undefined, poLabel = false): Set<stri
       const capitalized = token[0] === token[0].toUpperCase();
       if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
     }
-    months.add(month);
+    const year = [tokens[index + 1], tokens[index - 1]].find(other => other !== undefined && /^20\d\d$/.test(other));
+    months.add(year ? `${month} ${year}` : month);
   });
   return months;
 }
@@ -1166,9 +1168,18 @@ function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine
   // A tied line whose period cannot be read could be the line the invoice bills, so the tie stays open.
   if (monthly && labelMonths.some(months => months.size === 0)) return false;
   const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
-  const printedEvidence = new Set(printedLines.flatMap(line => [...evidence(line.description)]));
+  const printedEvidence = [...new Set(printedLines.flatMap(line => [...evidence(line.description)]))];
   const lineEvidence = monthly ? labelMonths : tied.map(line => lineWords(line.description));
-  const supported = tied.filter((_line, index) => [...lineEvidence[index]].some(word => printedEvidence.has(word) && lineEvidence.some(other => !other.has(word))));
+  // A month with a year on both sides must agree on the year; a month without one matches that month in any year.
+  const same = (a: string, b: string): boolean => {
+    if (!monthly) return a === b;
+    const [monthA, yearA] = a.split(' ');
+    const [monthB, yearB] = b.split(' ');
+    return monthA === monthB && (!yearA || !yearB || yearA === yearB);
+  };
+  const supported = tied.filter((_line, index) => [...lineEvidence[index]].some(word => (
+    printedEvidence.some(printed => same(printed, word)) && lineEvidence.some(other => ![...other].some(candidate => same(candidate, word)))
+  )));
   return supported.length === 1 && supported[0] === linked;
 }
 
