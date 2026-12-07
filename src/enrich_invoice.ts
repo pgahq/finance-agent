@@ -681,7 +681,8 @@ async function processInvoice(
         resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, printedLines),
         poClosedForInvoicing ? undefined : { invoiceDate: extractedInvoiceDate, servicePeriod: result.extractedServicePeriod },
         abortSignal
-      )
+      ),
+      abortSignal
     );
     const balanceApplied = Boolean(balancePlan?.applied);
     if (balancePlan) debug(`Balance invoice: ${balancePlan.note}`);

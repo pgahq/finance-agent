@@ -29,6 +29,7 @@ import {
 
 import { supin472322Header, supin472322PoLines, supin472322ProductionRows, supin472322Rows } from './fixtures/supin_472322.js';
 import { summaryCreditCents } from '../lib/header_charges.js';
+import { eventFinalBalanceHeader as tiedFinalBillHeader, eventFinalBalanceLineAmount as tiedFinalBillLineAmount, eventFinalBalanceRows as tiedFinalBillRows } from './fixtures/event_final_balance.js';
 import { TIED_APRIL_PO_LINE_ID, TIED_JANUARY_PO_LINE_ID, tiedBalanceHeader, tiedBalancePoLines, tiedBalanceRows } from './fixtures/remaining_balance_tied_po_lines.js';
 import { supin472108Header, supin472108ProductionRows, supin472108Rows } from './fixtures/supin_472108.js';
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
@@ -1953,7 +1954,7 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       expect(selectBalancePoLine(tiedBalancePoLines, 500000, true, undefined, TIED_APRIL_PO_LINE_ID)).toEqual({
         status: 'matched', line: april, consumed: false, exact: true, described: false, linked: true,
       });
-      expect(selectBalancePoLine(tiedBalancePoLines, 500000, false, undefined, TIED_APRIL_PO_LINE_ID)).toMatchObject({ status: 'matched', line: april, linked: true });
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000, false, undefined, TIED_APRIL_PO_LINE_ID)).toEqual({ status: 'unmatched', reason: 'several PO lines are for $5,000.00', ambiguous: true });
     });
 
     it('keeps the tie when there is no linked line, it is consumed, or it is not for that amount', () => {
@@ -1997,6 +1998,7 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       expect(plan.note).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
       expect(plan.note).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
       expect(plan.note).not.toContain('check before approving');
+      expect(plan.note.split('so the invoice was booked on the PO line').length).toBe(2);
       expect(plan.slackLines).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
     });
 
@@ -2004,23 +2006,53 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       const lines = [tiedBalanceRows[0], { ...tiedBalanceRows[0], description: 'Second row', totalPrice: '0.00', unitCost: '0.00' }];
       const plan = planBalanceInvoice(tiedInput({ lines, linkedPoLineId: TIED_APRIL_PO_LINE_ID }))!;
       expect(plan.line?.description).toBe('Subtotal: $6,200.00 less $1,200.00 Payments/Credits');
+      expect(plan.note).toContain('so the invoice was booked on the PO line the printed lines were matched to ("APRIL 2026 - Retainer").');
     });
 
-    it('applies the linked line for an email-only balance signal too, but not a tie-break for a pay application', () => {
+    it('keeps the tie for an email-only balance signal (AP has not confirmed that trigger) and for a pay application', () => {
       const emailOnly = planBalanceInvoice(tiedInput({
         priorPayments: null,
         emailBalanceDue: { amount: '$5,000.00', phrase: 'remaining balance' },
         linkedPoLineId: TIED_APRIL_PO_LINE_ID,
       }))!;
-      expect(emailOnly.applied).toBe(true);
-      expect(emailOnly.line?.description).toBe('Subtotal (balance due of $6,200.00)');
-      expect(emailOnly.poLines).toEqual([april]);
+      expect(emailOnly.applied).toBe(false);
+      expect(emailOnly.poLineTie).toBeUndefined();
+      expect(emailOnly.note).toContain('several PO lines are for $5,000.00');
 
       const payApp = planBalanceInvoice(tiedInput({
         retainage: { label: 'Retainage Held', percent: null, amount: '$0.00' },
         linkedPoLineId: TIED_APRIL_PO_LINE_ID,
       }))!;
       expect(payApp.poLineTie).toBeUndefined();
+    });
+
+    it('also breaks the tie on the full-charge path, with the explanation once in the note', () => {
+      const lineCents = tiedFinalBillLineAmount;
+      const tiedLines = ['A', 'B', 'C'].map((id, index) => ({ lineOrder: index + 1, purchaseOrderLineId: `PL-FC-${id}`, description: `Event block ${id}`, extendedAmount: lineCents })) as any[];
+      const finalBill = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => ({
+        priorPayments: tiedFinalBillHeader.extractedPriorPayments,
+        emailBalanceDue: null,
+        lineSubtotal: tiedFinalBillHeader.extractedLineSubtotal,
+        amountDue: tiedFinalBillHeader.extractedAmountDue,
+        freightAmount: null,
+        taxAmount: tiedFinalBillHeader.extractedTaxAmount,
+        taxLabel: tiedFinalBillHeader.extractedTaxLabel,
+        lines: tiedFinalBillRows,
+        summaryCharges: tiedFinalBillHeader.extractedSummaryCharges,
+        otherCharges: tiedFinalBillHeader.extractedOtherCharges,
+        poLines: tiedLines,
+        ...overrides,
+      });
+      const tie = planBalanceInvoice(finalBill())!;
+      expect(tie.applied).toBe(false);
+      expect(tie.poLineTie?.candidateIds).toEqual(['PL-FC-A', 'PL-FC-B', 'PL-FC-C']);
+
+      const linked = planBalanceInvoice(finalBill({ linkedPoLineId: 'PL-FC-B' }))!;
+      expect(linked.applied).toBe(true);
+      expect(linked.poLines).toEqual([tiedLines[1]]);
+      const clause = 'booked on the PO line the printed lines were matched to ("Event block B")';
+      expect(linked.note.split(clause)).toHaveLength(2);
+      expect(linked.slackLines.filter(line => line.includes(clause))).toHaveLength(1);
     });
 
     it('is unchanged for a single matching PO line, with or without a linked line', () => {
@@ -2073,6 +2105,46 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(...(ids as Array<string | null>)));
       expect(resolved?.applied).toBe(false);
       expect(resolved?.note).toContain(`several PO lines are for $5,000.00, and ${ids.length > 1 ? why.replace('the printed line', 'the printed lines') : why}`);
+    });
+
+    it('does not guess when the coding drops or merges a printed line', async () => {
+      const input = tiedInput({ lines: [tiedBalanceRows[0], tiedBalanceRows[0]] });
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(TIED_APRIL_PO_LINE_ID));
+      expect(resolved?.applied).toBe(false);
+      expect(resolved?.note).toContain('several PO lines are for $5,000.00, and the printed lines did not come back as the same number of coded lines, so no PO line was picked');
+    });
+
+    it('leaves the tie unresolved, saying so, when the coding pass fails', async () => {
+      const input = tiedInput();
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, jest.fn().mockRejectedValue(new Error('lookup failed')));
+      expect(resolved?.applied).toBe(false);
+      expect(resolved?.poLineTie).toBeUndefined();
+      expect(resolved?.note).toContain('several PO lines are for $5,000.00, and the printed line could not be coded against the PO lines to break the tie');
+    });
+
+    it('leaves the tie unresolved when the coding pass returns no lines', async () => {
+      const input = tiedInput();
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, jest.fn().mockResolvedValue({ lines: undefined }));
+      expect(resolved?.applied).toBe(false);
+      expect(resolved?.note).toContain('the printed line could not be coded against the PO lines to break the tie');
+    });
+
+    it('lets a deadline abort stop the invoice instead of swallowing it', async () => {
+      const input = tiedInput();
+      const controller = new AbortController();
+      controller.abort();
+      const aborted = new Error('aborted');
+      await expect(resolveBalancePoLineTie(planBalanceInvoice(input), input, jest.fn().mockRejectedValue(aborted), controller.signal)).rejects.toBe(aborted);
+    });
+
+    it('stops when the deadline fires while the coding pass was finishing', async () => {
+      const input = tiedInput();
+      const controller = new AbortController();
+      const code = jest.fn().mockImplementation(async () => {
+        controller.abort();
+        return { lines: [{ purchaseOrderLineId: TIED_APRIL_PO_LINE_ID }] };
+      });
+      await expect(resolveBalancePoLineTie(planBalanceInvoice(input), input, code, controller.signal)).rejects.toThrow();
     });
 
     it('does not code anything for a plan that is not a tie', async () => {
