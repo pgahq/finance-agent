@@ -77,7 +77,7 @@ import {
 } from './lib/invoice_lines.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
-import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, planPartialPayment, poTotalReviewNote, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
+import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, type BalanceInvoiceInput, planPartialPayment, poTotalReviewNote, resolveBalancePoLineTie, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
 import type { RelatedLob } from './lib/related_worktags.js';
 import { isInvoiceMarkedForSkip, isWorkdayTaskNotAuthorizedError, isWorkdayValidationError, recordInvoiceValidationFailure } from './lib/invoice_validation_failures.js';
 import { notifyEnrichmentResult, notifyResult } from './lib/slack.js';
@@ -642,25 +642,48 @@ async function processInvoice(
         taxCleared,
       });
     // A remaining-balance invoice prints the full contract but bills only what is still unpaid, so one balance line replaces the lines.
-    let balancePlan = !submitsLines || depositPlan || chargeWithheld || freightAsLines
-      ? undefined
-      : planBalanceInvoice({
-        currency: documentCurrency,
-        priorPayments: result.extractedPriorPayments,
-        retainage: result.extractedRetainage,
-        emailBalanceDue: result.emailBalanceDue,
-        lineSubtotal: result.extractedLineSubtotal,
-        amountDue: extractedAmountDue,
-        freightAmount: extractedFreightAmount,
-        taxAmount: extractedTaxAmount,
-        lines: [...composedLines, ...placedSummaryCharges.lines],
-        poLines,
-        summaryCharges: result.extractedSummaryCharges,
-        otherCharges: printedTaxRows,
-        taxLabel: result.extractedTaxLabel,
-        taxCleared,
-        payrollInvoice: payrollTaxCharges.addedLines > 0 || isPayrollRechargeInvoice({ lines: result.extractedInvoiceLines ?? [], poLines }),
-      });
+    const fallbackIds = {
+      fundId: process.env.FALLBACK_FUND_ID,
+      costCenterId: process.env.FALLBACK_COST_CENTER_ID,
+      spendCategoryId: process.env.FALLBACK_SPEND_CATEGORY_ID,
+      lineOfBusinessId: process.env.FALLBACK_LOB_ID,
+    };
+    const relatedLobLookup = (costCenterIds: string[]) => getCostCenterRelatedLobsByCodes(context.dbConnection, costCenterIds);
+    const balanceInput: BalanceInvoiceInput = {
+      currency: documentCurrency,
+      priorPayments: result.extractedPriorPayments,
+      retainage: result.extractedRetainage,
+      emailBalanceDue: result.emailBalanceDue,
+      lineSubtotal: result.extractedLineSubtotal,
+      amountDue: extractedAmountDue,
+      freightAmount: extractedFreightAmount,
+      taxAmount: extractedTaxAmount,
+      lines: [...composedLines, ...placedSummaryCharges.lines],
+      poLines,
+      summaryCharges: result.extractedSummaryCharges,
+      otherCharges: printedTaxRows,
+      taxLabel: result.extractedTaxLabel,
+      taxCleared,
+      payrollInvoice: payrollTaxCharges.addedLines > 0 || isPayrollRechargeInvoice({ lines: result.extractedInvoiceLines ?? [], poLines }),
+    };
+    let balancePlan = !submitsLines || depositPlan || chargeWithheld || freightAsLines ? undefined : planBalanceInvoice(balanceInput);
+    // Several PO lines for the balance amount are a tie the amount cannot break; the PO line the printed lines match decides it.
+    balancePlan = await resolveBalancePoLineTie(
+      balancePlan,
+      balanceInput,
+      (printedLines, printedPoLines) => buildFinalInvoiceLines(
+        printedLines,
+        printedPoLines,
+        invoiceData.emailContext?.plainTextBody,
+        fallbackIds,
+        undefined,
+        relatedLobLookup,
+        resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, printedLines),
+        poClosedForInvoicing ? undefined : { invoiceDate: extractedInvoiceDate, servicePeriod: result.extractedServicePeriod },
+        abortSignal
+      ),
+      abortSignal
+    );
     const balanceApplied = Boolean(balancePlan?.applied);
     if (balancePlan) debug(`Balance invoice: ${balancePlan.note}`);
     if (balanceApplied) chargeCheck = [];
@@ -694,13 +717,6 @@ async function processInvoice(
     let builtEmailWorktags: EmailWorktags | undefined;
     if (candidateLines.length > 0) {
       debug(`Building final invoice lines from ${candidateLines.length} extracted line(s)`);
-      const fallbackIds = {
-        fundId: process.env.FALLBACK_FUND_ID,
-        costCenterId: process.env.FALLBACK_COST_CENTER_ID,
-        spendCategoryId: process.env.FALLBACK_SPEND_CATEGORY_ID,
-        lineOfBusinessId: process.env.FALLBACK_LOB_ID,
-      };
-      const relatedLobLookup = (costCenterIds: string[]) => getCostCenterRelatedLobsByCodes(context.dbConnection, costCenterIds);
       const budgetCompanies = await budgetCompanyOptions({
         db: context.dbConnection,
         result,

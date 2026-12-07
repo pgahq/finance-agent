@@ -696,6 +696,24 @@ describe('buildFinalInvoiceLines', () => {
     expect(lineTotalMismatchNote(lines, { amountDue: '$1,000.00' })).toBeUndefined();
   });
 
+  it('keeps a pinned balance line on its PO line when the merge fails or returns no PO line', async () => {
+    const pinned = [{ ...extracted[0], pinnedPurchaseOrderLineId: 'POL-001' }];
+
+    mockGetAiResponse.mockRejectedValue(new Error('merge unavailable'));
+    const failed = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {});
+    expect(failed.lines[0].purchaseOrderLineId).toBe('POL-001');
+
+    mockGetAiResponse.mockResolvedValue({
+      lines: [{
+        lineOrder: 1, description: 'Janitorial', memo: null, quantity: 1, unitCost: 100, extendedAmount: 100,
+        costCenterId: null, fundId: null, spendCategoryId: null, lineOfBusinessId: null, eventId: null,
+        shipToAddressId: null, purchaseOrderLineId: null, hasDiscount: null,
+      }]
+    } as any);
+    const unlinked = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {});
+    expect(unlinked.lines[0].purchaseOrderLineId).toBe('POL-001');
+  });
+
   it('rethrows AI errors when the deadline signal has aborted', async () => {
     const abortController = new AbortController();
     abortController.abort(new Error('Processor deadline reached'));
