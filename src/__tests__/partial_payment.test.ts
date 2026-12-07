@@ -2178,6 +2178,26 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         }
       });
 
+      it('counts a month that several tied lines share, and a month whose line is already invoiced, as evidence', async () => {
+        const line = (id: string, description: string, consumed = false) => ({
+          lineOrder: 1, purchaseOrderLineId: id, description, extendedAmount: 5000,
+          ...(consumed ? { availableForInvoicing: false, invoiceStatus: { id: 'FULLY_INVOICED', descriptor: 'Fully Invoiced' } } : {}),
+        }) as any;
+        const twoMonthRow = [{ ...tiedBalanceRows[0], description: 'Example Network Service - April and May 2026 Installment' }];
+        const sharedApril = [line('PL-S-1', 'APRIL 2026 - Retainer'), line('PL-S-2', 'APRIL 2026 - Retainer, phase 2'), line('PL-S-3', 'MAY 2026 - Retainer')];
+        const invoicedApril = [line('PL-I-1', 'APRIL 2026 - Retainer', true), line('PL-I-2', 'MAY 2026 - Retainer'), line('PL-I-3', 'JUNE 2026 - Retainer')];
+
+        for (const [poLines, picked] of [[sharedApril, 'PL-S-3'], [invoicedApril, 'PL-I-2']] as const) {
+          const input = tiedInput({ poLines: [...poLines], lines: twoMonthRow });
+          const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(picked));
+          expect(resolved?.applied).toBe(false);
+        }
+
+        const aprilOnly = tiedInput({ poLines: sharedApril });
+        const unresolved = await resolveBalancePoLineTie(planBalanceInvoice(aprilOnly), aprilOnly, codedTo('PL-S-1'));
+        expect(unresolved?.applied).toBe(false);
+      });
+
       it('ignores service windows and dates, which only the description can settle', async () => {
         const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
         const input = tiedInput({ poLines: windowed });

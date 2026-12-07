@@ -1122,19 +1122,18 @@ function lineWords(text: string | null | undefined): Set<string> {
 }
 
 /**
- * Whether the invoice's own text singles the coded PO line out from the other open tied lines. Each tied line's
- * distinguishing words are the ones no other open tied line has (the month, a site name); the invoice supports a line
- * when one of its distinguishing words is printed on an invoice line. The coded line must be the only one supported:
- * a row that names two months supports both and the tie stays open, and a row that names none supports none. A merge
- * asked for the best match returns one line even when nothing tells the candidates apart, so a returned ID alone is
- * not enough. Dates are not used here: the extracted service date is only the last or end date of what is printed.
+ * Whether the invoice's own text singles the coded PO line out from the other tied lines, consumed ones included. A
+ * tied line is supported when a word of its description is printed on an invoice line and is not on every tied line
+ * (a word all of them share, like the contract name or the year, says nothing). A month two lines share still counts
+ * for both of them. The coded line must be the only supported one: a row that names two months, or a month that two
+ * lines share, supports more than one line and the tie stays open, even when the other line is already invoiced. A
+ * merge asked for the best match returns one line even when nothing tells the candidates apart, so a returned ID alone
+ * is not enough. Dates are not used here: the extracted service date is only the last or end date of what is printed.
  */
-function singlesOutTiedPoLine(linked: PurchaseOrderLine, tiedOpen: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[]): boolean {
+function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[]): boolean {
   const printedWords = new Set(printedLines.flatMap(line => [...lineWords(line.description)]));
-  const supported = tiedOpen.filter(candidate => {
-    const others = tiedOpen.filter(other => other !== candidate);
-    return [...lineWords(candidate.description)].some(word => printedWords.has(word) && others.every(other => !lineWords(other.description).has(word)));
-  });
+  const wordSets = tied.map(line => lineWords(line.description));
+  const supported = tied.filter((_line, index) => [...wordSets[index]].some(word => printedWords.has(word) && wordSets.some(other => !other.has(word))));
   return supported.length === 1 && supported[0] === linked;
 }
 
@@ -1178,8 +1177,8 @@ export async function resolveBalancePoLineTie(
   const linked = only ? input.poLines.find(line => line.purchaseOrderLineId === only) : undefined;
   const tied = only != null && poLineTie.candidateIds.includes(only);
   if (linked && tied && linked.availableForInvoicing !== false && input.linkedPoLineId == null) {
-    const tiedOpen = input.poLines.filter(line => line.purchaseOrderLineId && poLineTie.candidateIds.includes(line.purchaseOrderLineId) && line.availableForInvoicing !== false);
-    if (!singlesOutTiedPoLine(linked, tiedOpen, input.lines)) {
+    const tiedLines = input.poLines.filter(line => line.purchaseOrderLineId && poLineTie.candidateIds.includes(line.purchaseOrderLineId));
+    if (!singlesOutTiedPoLine(linked, tiedLines, input.lines)) {
       return unresolved(`${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", but nothing on the invoice (a distinguishing word in the description) singles it out from the other PO lines for that amount`);
     }
     return planBalanceInvoice({ ...input, linkedPoLineId: only }) ?? plan;
