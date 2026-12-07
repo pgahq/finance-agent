@@ -2959,6 +2959,98 @@ describe('enrich_invoice', () => {
     expect(notes).not.toContain('Line total review');
   });
 
+  it('books one balance line on the PO line the printed line matches when several PO lines share the amount due, on an update (fictional fixture)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const {
+      TIED_APRIL_PO_LINE_ID,
+      tiedBalancePoLines,
+      tiedBalanceRows,
+      tiedBalancePriorPayments,
+    } = require('./fixtures/remaining_balance_tied_po_lines.js');
+
+    getPurchaseOrder.mockResolvedValueOnce({
+      Response_Data: {
+        Purchase_Order: {
+          Purchase_Order_Data: {
+            Document_Number: 'PO-EXTIE1',
+            Purchase_Order_Document_Status_Reference: {
+              descriptor: 'Issued',
+              ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'ISSUED' }]
+            },
+            Service_Line_Data: tiedBalancePoLines.map((line: any) => ({
+              Line_Number: line.lineOrder,
+              Service_Order_Line_ID: line.purchaseOrderLineId,
+              Description: line.description,
+              Extended_Amount: line.extendedAmount
+            }))
+          }
+        }
+      }
+    });
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'A Fictional Network Provider', memo: 'network service' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      extractedPurchaseOrderNumber: 'PO-EXTIE1',
+      extractedAmountDue: '$5,000.00',
+      extractedLineSubtotal: { label: 'Subtotal', amount: '$6,200.00' },
+      extractedPriorPayments: tiedBalancePriorPayments,
+      extractedInvoiceLines: tiedBalanceRows,
+    });
+    const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
+    invoiceLines.buildFinalInvoiceLines
+      .mockImplementationOnce(async (extracted: Array<{ description: string }>) => ({
+        lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 6200, extendedAmount: 6200, purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })),
+        appliedFallbacks,
+        relatedLobByCostCenter: new Map()
+      }))
+      .mockImplementationOnce(async (extracted: Array<{ description: string }>) => ({
+        lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 5000, extendedAmount: 5000, purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })),
+        appliedFallbacks,
+        relatedLobByCostCenter: new Map()
+      }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const calls = invoiceLines.buildFinalInvoiceLines.mock.calls.slice(-2);
+    expect(calls[0][0]).toEqual(tiedBalanceRows);
+    expect(calls[0][1]).toHaveLength(12);
+    expect(calls[1][0]).toEqual([expect.objectContaining({
+      description: 'Example Network Service - April 2026 Installment: $6,200.00 less $1,200.00 Payments/Credits',
+      totalPrice: '$5,000.00',
+    })]);
+    expect(calls[1][1]).toEqual([expect.objectContaining({ purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })]);
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.finalLines).toEqual([expect.objectContaining({ extendedAmount: 5000 })]);
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
+    expect(notes).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+    expect(notes).not.toContain('Line total review');
+  });
+
   it('books one balance line with every tax in header tax on a final event bill, on an update (fictional fixture)', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');

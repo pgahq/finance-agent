@@ -300,6 +300,12 @@ export interface PartialPaymentPlan {
    * the caller runs `resolveLumpSumPoLine` before building the final lines.
    */
   lumpSum?: { itemizedLines: ExtractedInvoiceLine[] };
+  /**
+   * Set on a balance plan that was not applied only because several PO lines are for the balance amount. The caller
+   * runs `resolveBalancePoLineTie`, which codes the printed lines and, when they all land on one of these (open) PO
+   * lines, plans again with that line as `linkedPoLineId`.
+   */
+  poLineTie?: { candidateIds: string[]; reason: string };
 }
 
 function poLineAmountCents(line: PurchaseOrderLine): number | undefined {
@@ -338,8 +344,13 @@ function isFinalPaymentLineLabel(label: string | undefined): boolean {
 
 type BalancePoSelection =
   | { status: 'no_po' }
-  | { status: 'matched'; line: PurchaseOrderLine; consumed: boolean; exact: boolean; described: boolean }
-  | { status: 'unmatched'; reason: string };
+  | { status: 'matched'; line: PurchaseOrderLine; consumed: boolean; exact: boolean; described: boolean; linked?: boolean }
+  | { status: 'unmatched'; reason: string; ambiguous?: boolean };
+
+/** The PO lines (with an ID to pin to) whose amount is exactly the given cents. */
+function tiedPoLines(poLines: PurchaseOrderLine[] | undefined, cents: number): PurchaseOrderLine[] {
+  return (poLines ?? []).filter(line => line.purchaseOrderLineId && poLineAmountCents(line) === cents);
+}
 
 /**
  * The PO line that covers a remaining balance that is smaller than the PO line (the PO's one line for the full
@@ -347,6 +358,10 @@ type BalancePoSelection =
  * (`selectDepositPoLine`'s rule) wins first and keeps its messages. When `allowNonExactMatch` is false (AP has
  * not confirmed this trigger for a non-exact match — currently every trigger but printed deposits reconciling
  * the gap), that exact-match result is the only thing this returns.
+ *
+ * Several PO lines for exactly the balance (monthly retainer lines, say) are a tie that the amount cannot break.
+ * Given `linkedPoLineId`, the PO line the printed line was already matched to, the tie goes to that line when it is
+ * one of the tied lines and still open; otherwise the tie is returned unmatched as before.
  *
  * Short of an exact match, there is at most one other candidate to consider: the one PO line described as a
  * final or remaining payment, or the PO's only line when none is described that way. Two or more lines described
@@ -359,13 +374,16 @@ type BalancePoSelection =
  * overage note's "booked on this line" would be false). A candidate smaller than the balance, one whose amount
  * cannot be read, or one that is consumed is left unmatched rather than guessed at.
  */
-export function selectBalancePoLine(poLines: PurchaseOrderLine[] | undefined, balanceCents: number, allowNonExactMatch = true, currency?: string): BalancePoSelection {
+export function selectBalancePoLine(poLines: PurchaseOrderLine[] | undefined, balanceCents: number, allowNonExactMatch = true, currency?: string, linkedPoLineId?: string): BalancePoSelection {
   if (!poLines?.length) return { status: 'no_po' };
 
   const exact = selectDepositPoLine(poLines, balanceCents, currency);
   if (exact.status === 'matched') return { ...exact, exact: true, described: false };
+  if (exact.status === 'unmatched' && exact.ambiguous) {
+    const linked = linkedPoLineId ? tiedPoLines(poLines, balanceCents).find(line => line.purchaseOrderLineId === linkedPoLineId) : undefined;
+    return linked && linked.availableForInvoicing !== false ? { status: 'matched', line: linked, consumed: false, exact: true, described: false, linked: true } : exact;
+  }
   if (!allowNonExactMatch) return exact;
-  if (exact.status === 'unmatched' && exact.ambiguous) return exact;
 
   const described = poLines.filter(line => isFinalPaymentLineLabel(line.description));
   if (described.length > 1) {
@@ -514,6 +532,8 @@ export interface BalanceInvoiceInput {
   taxCleared?: boolean;
   /** The invoice bills payroll cost (or payroll tax was moved onto lines): header tax is not sales tax there, so the full-charge balance is not used. */
   payrollInvoice?: boolean;
+  /** The PO line the printed lines were matched to, which breaks a tie between several PO lines for the balance (`resolveBalancePoLineTie`). */
+  linkedPoLineId?: string;
 }
 
 const BALANCE_NOTE_LABEL = 'Balance invoice';
@@ -534,6 +554,20 @@ function balanceNotApplied(reason: string, payApplication = false): PartialPayme
     note: `This looks like a remaining-balance invoice, but ${reason}, so the printed lines were submitted unchanged. The submitted lines may not match the amount due; check before approving.`,
     slackLines: [`Remaining-balance invoice not applied: ${reason}.`],
   };
+}
+
+/** Not applied because of the PO line: a tie between several PO lines for the amount is left for `resolveBalancePoLineTie`. */
+function balancePoLineNotApplied(selection: { reason: string; ambiguous?: boolean }, poLines: PurchaseOrderLine[] | undefined, cents: number): PartialPaymentPlan {
+  const plan = balanceNotApplied(selection.reason);
+  if (!selection.ambiguous) return plan;
+  const candidateIds = tiedPoLines(poLines, cents).flatMap(line => (line.purchaseOrderLineId ? [line.purchaseOrderLineId] : []));
+  return candidateIds.length > 1 ? { ...plan, poLineTie: { candidateIds, reason: selection.reason } } : plan;
+}
+
+/** What the note and Slack say when the PO line came from the line the printed lines matched, not from the amount alone. */
+function linkedPoLineClause(selection: BalancePoSelection, tiedReason: string): string {
+  if (selection.status !== 'matched' || !selection.linked) return '';
+  return ` ${sentenceCase(tiedReason)}, so the invoice was booked on the PO line the printed line was matched to ("${printable(selection.line.description) || selection.line.purchaseOrderLineId}").`;
 }
 
 /**
@@ -739,8 +773,8 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const lineCents = dueCents - taxCents - freightCents;
   if (lineCents <= 0) return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line`);
 
-  const selection = selectBalancePoLine(input.poLines, lineCents, true, input.currency);
-  if (selection.status === 'unmatched') return balanceNotApplied(selection.reason);
+  const selection = selectBalancePoLine(input.poLines, lineCents, true, input.currency, input.linkedPoLineId);
+  if (selection.status === 'unmatched') return balancePoLineNotApplied(selection, input.poLines, lineCents);
 
   const label = printable(input.lineSubtotal?.label) || printable(input.lines[0]?.description) || 'Charges';
   const dueText = money(dueCents);
@@ -761,9 +795,10 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const headerParts = [...(taxPrinted ? [`taxes ${money(taxCents)} in header tax`] : []), ...(freightText ? [`freight ${freightText} in header freight`] : [])];
   const description = `Final balance due after payments received of ${paidText} ("${label}" ${money(baseCents)}${chargeRowsText}${headerParts.length ? `; ${headerParts.join('; ')}` : ''})`;
   const overage = balanceOverage(selection as BalancePoSelection, lineCents, lineText, money);
-  const poLineNote = selection.status === 'matched' && selection.consumed
+  const linkedClause = linkedPoLineClause(selection as BalancePoSelection, `several PO lines are for ${lineText}`);
+  const poLineNote = `${selection.status === 'matched' && selection.consumed
     ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
-    : '';
+    : ''}${linkedClause}`;
   const amount = formatChargeDollars(lineCents / 100);
   const headerClause = [taxPrinted ? 'with all taxes in header Tax_Amount' : undefined, freightText ? 'and the freight in header Freight_Amount' : undefined].filter(Boolean).join(' ');
   return {
@@ -1005,8 +1040,8 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   // pay application is normally billed against), not the non-exact final-payment match.
   const selection = payApplication
     ? selectPayApplicationPoLine(input.poLines, dueCents, contractCents, input.currency)
-    : selectBalancePoLine(input.poLines, dueCents, paymentsExplainGap, input.currency);
-  if (selection.status === 'unmatched') return balanceNotApplied(selection.reason, payApplication);
+    : selectBalancePoLine(input.poLines, dueCents, paymentsExplainGap, input.currency, input.linkedPoLineId);
+  if (selection.status === 'unmatched') return payApplication ? balanceNotApplied(selection.reason, true) : balancePoLineNotApplied(selection as { reason: string; ambiguous?: boolean }, input.poLines, dueCents);
 
   const label = printable(input.lineSubtotal?.label) || printable(input.lines[0]?.description) || 'Contract total';
   const dueText = money(dueCents);
@@ -1054,19 +1089,64 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   // payApplication is false past this point, so `selection` is what selectBalancePoLine returned, not selectPayApplicationPoLine's shape.
   const balanceSelection = selection as BalancePoSelection;
   const overage = balanceOverage(balanceSelection, dueCents, dueText, money);
+  const linkedClause = linkedPoLineClause(balanceSelection, `several PO lines are for ${dueText}`);
+  // The line says what it nets: the printed line (or the subtotal) less the payments and credits already received.
+  const linkedDescription = balanceSelection.status === 'matched' && balanceSelection.linked && paymentsExplainGap
+    ? `${printable(input.lines.length === 1 ? input.lines[0].description : undefined) || label}: ${contractText} less ${money(paidCents as number)} ${input.priorPayments?.length === 1 ? printable(input.priorPayments[0].label) || 'payments' : 'payments'}`
+    : undefined;
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
-    line: { description: `${label} (balance due of ${contractText})`, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
+    line: { description: linkedDescription ?? `${label} (balance due of ${contractText})`, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
     ...poLines,
-    note: `${basis} The invoice bills the balance due, so it was submitted as one ${dueText} line instead of the printed lines. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
+    note: `${basis} The invoice bills the balance due, so it was submitted as one ${dueText} line instead of the printed lines. The full line list is below and on the attached PDF.${poLineNote}${linkedClause}${overage.note}`,
     amountDueNote: `remaining balance of ${contractText}`,
     slackLines: [
       `${label}: ${contractText} contract total, ${dueText} due${paymentsExplainGap ? ` after ${money(paidCents as number)} paid` : paidCents != null ? ` (remaining balance per the email; the PDF prints ${money(paidCents)} in payments, which does not match, so check them)` : ' (remaining balance per the email)'}. Submitted as one balance line, not the printed lines.`,
       ...slackPoLines,
+      ...(linkedClause ? [linkedClause.trim()] : []),
       ...overage.slack,
     ],
   };
+}
+
+/**
+ * Settles a remaining-balance plan that was not applied only because several PO lines are for the balance (monthly
+ * retainer lines, say). The printed lines are coded exactly as they would have been, and when every one of them
+ * lands on the same one of the tied PO lines, and that line is still open, the plan is made again with that line as
+ * the tie-break, so the one balance line is booked on the PO line the invoice line belongs to. Anything else (the
+ * lines split across PO lines, link to none, land on a line that is not tied, or land on a consumed line) leaves the
+ * plan not applied, with what the coding did added to the reason: the line is never guessed.
+ */
+export async function resolveBalancePoLineTie(
+  plan: PartialPaymentPlan | undefined,
+  input: BalanceInvoiceInput,
+  codePrintedLines: (lines: ExtractedInvoiceLine[], poLines: PurchaseOrderLine[]) => Promise<{ lines: CodedLine[] }>
+): Promise<PartialPaymentPlan | undefined> {
+  if (!plan || plan.applied || !plan.poLineTie || !input.poLines?.length || input.lines.length === 0) return plan;
+  const { lines } = await codePrintedLines(input.lines, input.poLines);
+  const ids = new Set(lines.flatMap(line => (line.purchaseOrderLineId ? [line.purchaseOrderLineId] : [])));
+  const someUnlinked = lines.length === 0 || lines.some(line => !line.purchaseOrderLineId);
+  const only = ids.size === 1 && !someUnlinked ? [...ids][0] : undefined;
+  const linked = only ? input.poLines.find(line => line.purchaseOrderLineId === only) : undefined;
+  const tied = only != null && plan.poLineTie.candidateIds.includes(only);
+  if (linked && tied && linked.availableForInvoicing !== false && input.linkedPoLineId == null) {
+    return planBalanceInvoice({ ...input, linkedPoLineId: only }) ?? plan;
+  }
+  const printed = input.lines.length === 1 ? 'the printed line' : 'the printed lines';
+  const why = !linked
+    ? ids.size > 1
+      ? `${printed} matched several PO lines, so none was picked`
+      : ids.size === 1 && !someUnlinked
+        ? `${printed} matched a PO line that is not on this PO`
+        : ids.size === 1
+          ? `${printed} matched a PO line only in part, so none was picked`
+          : `${printed} matched no PO line`
+    : !tied
+      ? `${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", which is not one of them`
+      : `${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", which is already fully invoiced or closed`;
+  const { poLineTie, ...rest } = plan;
+  return { ...rest, ...balanceNotApplied(`${poLineTie.reason}, and ${why}`) };
 }
 
 export interface SecondReadRow {

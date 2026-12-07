@@ -9,6 +9,7 @@ import {
   lineSubtotalShortfallCents,
   planBalanceInvoice,
   planPartialPayment,
+  resolveBalancePoLineTie,
   resolveLumpSumPoLine,
   reviewAmountDueGapCents,
   secondReadRowsNote,
@@ -28,6 +29,7 @@ import {
 
 import { supin472322Header, supin472322PoLines, supin472322ProductionRows, supin472322Rows } from './fixtures/supin_472322.js';
 import { summaryCreditCents } from '../lib/header_charges.js';
+import { TIED_APRIL_PO_LINE_ID, TIED_JANUARY_PO_LINE_ID, tiedBalanceHeader, tiedBalancePoLines, tiedBalanceRows } from './fixtures/remaining_balance_tied_po_lines.js';
 import { supin472108Header, supin472108ProductionRows, supin472108Rows } from './fixtures/supin_472108.js';
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
 import {
@@ -1929,5 +1931,158 @@ describe('resolveLumpSumPoLine', () => {
     const noLumpSum = { ...plan(), lumpSum: undefined };
     expect(await resolveLumpSumPoLine(noLumpSum, payAppNoContractSumPoLines, code)).toBe(noLumpSum);
     expect(code).not.toHaveBeenCalled();
+  });
+});
+
+describe('several PO lines for the balance amount (fictional fixture)', () => {
+  const tiedInput = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => ({
+    priorPayments: tiedBalanceHeader.extractedPriorPayments,
+    emailBalanceDue: null,
+    lineSubtotal: tiedBalanceHeader.extractedLineSubtotal,
+    amountDue: tiedBalanceHeader.extractedAmountDue,
+    taxAmount: tiedBalanceHeader.extractedTaxAmount,
+    lines: tiedBalanceRows,
+    poLines: tiedBalancePoLines,
+    ...overrides,
+  });
+  const april = tiedBalancePoLines.find(line => line.purchaseOrderLineId === TIED_APRIL_PO_LINE_ID);
+  const codedTo = (...ids: Array<string | null>) => jest.fn().mockResolvedValue({ lines: ids.map(id => ({ purchaseOrderLineId: id })) });
+
+  describe('selectBalancePoLine', () => {
+    it('breaks the tie with the linked line when it is one of the tied lines and open', () => {
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000, true, undefined, TIED_APRIL_PO_LINE_ID)).toEqual({
+        status: 'matched', line: april, consumed: false, exact: true, described: false, linked: true,
+      });
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000, false, undefined, TIED_APRIL_PO_LINE_ID)).toMatchObject({ status: 'matched', line: april, linked: true });
+    });
+
+    it('keeps the tie when there is no linked line, it is consumed, or it is not for that amount', () => {
+      const tie = { status: 'unmatched', reason: 'several PO lines are for $5,000.00', ambiguous: true };
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000)).toEqual(tie);
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000, true, undefined, TIED_JANUARY_PO_LINE_ID)).toEqual(tie);
+      expect(selectBalancePoLine(tiedBalancePoLines, 500000, true, undefined, 'NOT-A-LINE')).toEqual(tie);
+      const other = [...tiedBalancePoLines, { lineOrder: 13, purchaseOrderLineId: 'PL-TIE-13', description: 'Setup', extendedAmount: 700 }] as any[];
+      expect(selectBalancePoLine(other, 500000, true, undefined, 'PL-TIE-13')).toEqual(tie);
+    });
+
+    it('does not use the linked line when the amount is not tied', () => {
+      const single = [{ lineOrder: 1, purchaseOrderLineId: 'L1', description: 'Rooms', extendedAmount: 1200 }, { lineOrder: 2, purchaseOrderLineId: 'L2', description: 'Food', extendedAmount: 900 }] as any[];
+      expect(selectBalancePoLine(single, 120000, true, undefined, 'L2')).toEqual({ status: 'matched', line: single[0], consumed: false, exact: true, described: false });
+    });
+  });
+
+  describe('planBalanceInvoice', () => {
+    it('is not applied, and flags the tie for the resolver, when several PO lines are for the amount due', () => {
+      const plan = planBalanceInvoice(tiedInput())!;
+      expect(plan.applied).toBe(false);
+      expect(plan.note).toContain('several PO lines are for $5,000.00');
+      expect(plan.slackLines).toEqual(['Remaining-balance invoice not applied: several PO lines are for $5,000.00.']);
+      expect(plan.poLineTie).toEqual({
+        candidateIds: tiedBalancePoLines.map(line => line.purchaseOrderLineId),
+        reason: 'several PO lines are for $5,000.00',
+      });
+    });
+
+    it('books one amount-due line on the linked PO line, with the subtotal less payments in its description and note', () => {
+      const plan = planBalanceInvoice(tiedInput({ linkedPoLineId: TIED_APRIL_PO_LINE_ID }))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.poLineTie).toBeUndefined();
+      expect(plan.poLines).toEqual([april]);
+      expect(plan.line).toEqual(expect.objectContaining({
+        description: 'Example Network Service - April 2026 Installment: $6,200.00 less $1,200.00 Payments/Credits',
+        quantity: 1,
+        unitCost: '$5,000.00',
+        totalPrice: '$5,000.00',
+      }));
+      expect(plan.note).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
+      expect(plan.note).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+      expect(plan.note).not.toContain('check before approving');
+      expect(plan.slackLines).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+    });
+
+    it('names the printed subtotal when there are several printed lines', () => {
+      const lines = [tiedBalanceRows[0], { ...tiedBalanceRows[0], description: 'Second row', totalPrice: '0.00', unitCost: '0.00' }];
+      const plan = planBalanceInvoice(tiedInput({ lines, linkedPoLineId: TIED_APRIL_PO_LINE_ID }))!;
+      expect(plan.line?.description).toBe('Subtotal: $6,200.00 less $1,200.00 Payments/Credits');
+    });
+
+    it('applies the linked line for an email-only balance signal too, but not a tie-break for a pay application', () => {
+      const emailOnly = planBalanceInvoice(tiedInput({
+        priorPayments: null,
+        emailBalanceDue: { amount: '$5,000.00', phrase: 'remaining balance' },
+        linkedPoLineId: TIED_APRIL_PO_LINE_ID,
+      }))!;
+      expect(emailOnly.applied).toBe(true);
+      expect(emailOnly.line?.description).toBe('Subtotal (balance due of $6,200.00)');
+      expect(emailOnly.poLines).toEqual([april]);
+
+      const payApp = planBalanceInvoice(tiedInput({
+        retainage: { label: 'Retainage Held', percent: null, amount: '$0.00' },
+        linkedPoLineId: TIED_APRIL_PO_LINE_ID,
+      }))!;
+      expect(payApp.poLineTie).toBeUndefined();
+    });
+
+    it('is unchanged for a single matching PO line, with or without a linked line', () => {
+      const one = [{ lineOrder: 1, purchaseOrderLineId: 'ONLY', description: 'Retainer', extendedAmount: 5000 }, { lineOrder: 2, purchaseOrderLineId: 'OTHER', description: 'Setup', extendedAmount: 900 }] as any[];
+      const plain = planBalanceInvoice(tiedInput({ poLines: one }))!;
+      const withLink = planBalanceInvoice(tiedInput({ poLines: one, linkedPoLineId: 'OTHER' }))!;
+      expect(plain.applied).toBe(true);
+      expect(plain.poLines).toEqual([one[0]]);
+      expect(plain.line?.description).toBe('Subtotal (balance due of $6,200.00)');
+      expect(plain.poLineTie).toBeUndefined();
+      expect(withLink).toEqual(plain);
+    });
+
+    it('treats one open line among consumed lines of the same amount as before', () => {
+      const lines = tiedBalancePoLines.map(line => (line.purchaseOrderLineId === TIED_APRIL_PO_LINE_ID ? line : { ...line, availableForInvoicing: false }));
+      const plan = planBalanceInvoice(tiedInput({ poLines: lines }))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.poLines).toEqual([april]);
+      expect(plan.poLineTie).toBeUndefined();
+    });
+  });
+
+  describe('resolveBalancePoLineTie', () => {
+    it('plans again on the PO line the printed line was coded to', async () => {
+      const input = tiedInput();
+      const code = codedTo(TIED_APRIL_PO_LINE_ID);
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, code);
+      expect(code).toHaveBeenCalledWith(tiedBalanceRows, tiedBalancePoLines);
+      expect(resolved?.applied).toBe(true);
+      expect(resolved?.poLines).toEqual([april]);
+      expect(resolved?.line?.totalPrice).toBe('$5,000.00');
+    });
+
+    it('stays not applied, saying why, when the printed line is coded to a consumed tied line', async () => {
+      const input = tiedInput();
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(TIED_JANUARY_PO_LINE_ID));
+      expect(resolved?.applied).toBe(false);
+      expect(resolved?.poLineTie).toBeUndefined();
+      expect(resolved?.note).toContain('several PO lines are for $5,000.00, and the printed line matched the PO line "JANUARY 2026 - Retainer", which is already fully invoiced or closed, so the printed lines were submitted unchanged.');
+      expect(resolved?.slackLines).toEqual(['Remaining-balance invoice not applied: several PO lines are for $5,000.00, and the printed line matched the PO line "JANUARY 2026 - Retainer", which is already fully invoiced or closed.']);
+    });
+
+    it.each([
+      ['no PO line', [null], 'the printed line matched no PO line'],
+      ['several PO lines', ['PL-TIE-4', 'PL-TIE-5'], 'the printed line matched several PO lines, so none was picked'],
+      ['one PO line and no PO line', ['PL-TIE-4', null], 'the printed line matched a PO line only in part, so none was picked'],
+      ['a PO line that is not tied', ['PL-NOT-HERE'], 'the printed line matched a PO line that is not on this PO'],
+    ])('does not guess when the printed lines are coded to %s', async (_name, ids, why) => {
+      const input = tiedInput({ lines: ids.length > 1 ? [tiedBalanceRows[0], tiedBalanceRows[0]] : tiedBalanceRows });
+      const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(...(ids as Array<string | null>)));
+      expect(resolved?.applied).toBe(false);
+      expect(resolved?.note).toContain(`several PO lines are for $5,000.00, and ${ids.length > 1 ? why.replace('the printed line', 'the printed lines') : why}`);
+    });
+
+    it('does not code anything for a plan that is not a tie', async () => {
+      const code = codedTo(TIED_APRIL_PO_LINE_ID);
+      const applied = planBalanceInvoice(tiedInput({ linkedPoLineId: TIED_APRIL_PO_LINE_ID }));
+      expect(await resolveBalancePoLineTie(applied, tiedInput(), code)).toBe(applied);
+      const notTie = planBalanceInvoice(tiedInput({ poLines: [{ lineOrder: 1, purchaseOrderLineId: 'X', extendedAmount: 900 }] as any[] }));
+      expect(await resolveBalancePoLineTie(notTie, tiedInput(), code)).toBe(notTie);
+      expect(await resolveBalancePoLineTie(undefined, tiedInput(), code)).toBeUndefined();
+      expect(code).not.toHaveBeenCalled();
+    });
   });
 });
