@@ -58,7 +58,6 @@ const ocrResult: InvoiceOcrResult = {
     phone: null,
     email: 'kristysawyer@sawyerprivacyconsultants.com',
     taxId: '12-3456789',
-    industry: 'Privacy consulting',
     memo: 'Privacy consulting services for the week of Sept 28',
   },
   printedBillTo: {
@@ -80,6 +79,7 @@ const ocrResult: InvoiceOcrResult = {
   extractedTaxRate: '8.25%',
   extractedOtherCharges: [{ label: 'EnvChg Tax', amount: '$17.00' }],
   extractedSummaryCharges: [{ label: 'Decoration', amount: '$5.00' }, { label: 'Discount 10%', amount: null }],
+  extractedSummaryCategories: [{ label: 'Equipment', amount: '$100.00' }],
   extractedLineSubtotal: null,
   extractedPartialPayment: null,
   extractedPriorPayments: null,
@@ -117,7 +117,6 @@ const ocrResponse: InvoiceOcrResponse = {
     phone: '',
     email: 'kristysawyer@sawyerprivacyconsultants.com',
     taxId: '12-3456789',
-    industry: 'Privacy consulting',
     memo: 'Privacy consulting services for the week of Sept 28',
   },
   printedBillTo: {
@@ -139,6 +138,7 @@ const ocrResponse: InvoiceOcrResponse = {
   extractedTaxRate: '8.25%',
   extractedOtherCharges: [{ label: ' EnvChg Tax ', amount: '$17.00' }, { label: '', amount: '$3.00' }, { label: 'Fuel Surcharge', amount: ' ' }],
   extractedSummaryCharges: [{ label: ' Decoration ', amount: ' $5.00 ' }, { label: '', amount: '$2.00' }, { label: 'Discount 10%', amount: '' }],
+  extractedSummaryCategories: ' Equipment | $100.00 \n | $5.00\nMisc | \nnot a row',
   extractedLineSubtotal: { label: '', amount: '' },
   extractedPartialPayment: { label: '', percent: '', amount: '' },
   extractedPriorPayments: [],
@@ -287,7 +287,15 @@ describe('invoice OCR pass', () => {
 
     expect(jsonSchema.properties.extractedStatementBalances).toMatchObject({ type: 'string' });
     expect(jsonSchema.required).toContain('extractedStatementBalances');
-    expect(Object.keys(jsonSchema.properties.printedSupplier.properties)).toContain('industry');
+    expect(Object.keys(jsonSchema.properties.printedSupplier.properties)).not.toContain('industry');
+  });
+
+  it('reads the summary categories as one string, because industry was dropped from the supplier to make room for them', async () => {
+    const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
+    const jsonSchema: any = await zodSchema(InvoiceOcrSchema).jsonSchema;
+
+    expect(jsonSchema.properties.extractedSummaryCategories).toMatchObject({ type: 'string' });
+    expect(jsonSchema.required).toContain('extractedSummaryCategories');
   });
 
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
@@ -1321,7 +1329,7 @@ describe('invoice OCR pass', () => {
           email: 'kristysawyer@sawyerprivacyconsultants.com',
           taxId: '12-3456789',
           website: null,
-          industry: 'Privacy consulting',
+          industry: null,
           contactPerson: null,
           memo: 'Privacy consulting services for the week of Sept 28',
         },
@@ -1583,6 +1591,36 @@ describe('invoice OCR pass', () => {
       expect(invoiceOcrPrompt).toContain('Do not add a minus sign that is not printed');
       expect(invoiceOcrPrompt).toContain('payments, deposits, applied credits, credit memos, retainers, or refunds');
       expect(InvoiceOcrSchema.shape.extractedSummaryCharges).toBeDefined();
+    });
+  });
+
+  describe('summary category rows', () => {
+    it('keeps labeled categories with an amount in printed order and drops the rest', () => {
+      expect(normalizeInvoiceOcrResult(ocrResponse).extractedSummaryCategories).toEqual([{ label: 'Equipment', amount: '$100.00' }]);
+      expect(normalizeInvoiceOcrResult({ ...ocrResponse, extractedSummaryCategories: '' }).extractedSummaryCategories).toBeNull();
+    });
+
+    it('drops a totals-block row that repeats a category, so the category is not also counted as a charge', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $100.00\nLabor | $200.00',
+        extractedSummaryCharges: [{ label: 'equipment', amount: '$100.00' }, { label: 'Decoration', amount: '$5.00' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
+      expect(normalized.extractedSummaryCategories).toHaveLength(2);
+    });
+
+    it('carries the categories through the merge and leaves them null when no document was read', () => {
+      expect(mergeInvoiceEnrichment(matchingResult, ocrResult).extractedSummaryCategories).toEqual(ocrResult.extractedSummaryCategories);
+      expect(mergeInvoiceEnrichment(matchingResult, undefined).extractedSummaryCategories).toBeNull();
+    });
+
+    it('asks for category rows without computing them, and for an empty amount on a blank extended cell', () => {
+      expect(invoiceOcrPrompt).toContain('Part 5.8: Summary Category Rows');
+      expect(invoiceOcrPrompt).toContain('A category named "Sales" is a category of goods, not sales tax');
+      expect(invoiceOcrPrompt).toContain('**Blank amount cell**');
+      expect(InvoiceOcrSchema.shape.extractedSummaryCategories).toBeDefined();
     });
   });
 

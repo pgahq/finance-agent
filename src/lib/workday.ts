@@ -552,6 +552,8 @@ interface buildSubmitInvoiceDataOptions {
   extractedTaxAmount?: string;
   freightCleared?: boolean;
   taxCleared?: boolean;
+  /** Cents of the supplier's own summary that no row itemizes and the agent left off; the amount check points at it. */
+  unitemizedSummaryCents?: number;
   omitTaxApplicability?: boolean;
   /** Workday rejected a per-line company: submit every line under the invoice company. */
   omitIntercompanyAffiliate?: boolean;
@@ -1806,7 +1808,7 @@ function chargeReconciliationFallbacks(options: buildSubmitInvoiceDataOptions, s
     ...(freightLinesMissing
       ? [FREIGHT_HEADER_FALLBACK_MESSAGE]
       : []),
-    ...reconciliations.flatMap(reconciliation => chargeReconciliationMessages(reconciliation)),
+    ...reconciliations.flatMap(reconciliation => chargeReconciliationMessages(reconciliation, { unitemizedSummaryCents: options.unitemizedSummaryCents })),
   ].map(label => ({ field: CHARGE_RECONCILIATION_FALLBACK_FIELD, label }));
 }
 
@@ -2978,6 +2980,8 @@ export interface SubmitSupplierInvoiceUpdateParams {
   extractedTaxAmount?: string;
   freightCleared?: boolean;
   taxCleared?: boolean;
+  /** Cents of the supplier's own summary that no row itemizes and the agent left off; the amount check points at it. */
+  unitemizedSummaryCents?: number;
   finalLines?: FinalInvoiceLine[];
   invoiceLineQuantityDisplayed?: boolean;
   relatedLobByCostCenter?: Map<string, RelatedLob>;
@@ -3010,6 +3014,7 @@ export async function submitSupplierInvoiceUpdate(
     extractedTaxAmount,
     freightCleared,
     taxCleared,
+    unitemizedSummaryCents,
     finalLines,
     invoiceLineQuantityDisplayed,
     relatedLobByCostCenter,
@@ -3085,6 +3090,7 @@ export async function submitSupplierInvoiceUpdate(
       extractedTaxAmount,
       freightCleared,
       taxCleared,
+      unitemizedSummaryCents,
       finalLines,
       invoiceLineQuantityDisplayed,
       relatedLobByCostCenter,
@@ -3133,6 +3139,8 @@ export interface SubmitNewSupplierInvoiceParams {
   extractedTaxAmount?: string;
   freightCleared?: boolean;
   taxCleared?: boolean;
+  /** Cents of the supplier's own summary that no row itemizes and the agent left off; the amount check points at it. */
+  unitemizedSummaryCents?: number;
   finalLines: FinalInvoiceLine[];
   invoiceLineQuantityDisplayed?: boolean;
   relatedLobByCostCenter?: Map<string, RelatedLob>;
@@ -3170,6 +3178,7 @@ export async function submitNewSupplierInvoice(
     extractedTaxAmount,
     freightCleared,
     taxCleared,
+    unitemizedSummaryCents,
     finalLines,
     invoiceLineQuantityDisplayed,
     relatedLobByCostCenter,
@@ -3248,6 +3257,7 @@ export async function submitNewSupplierInvoice(
       extractedTaxAmount,
       freightCleared,
       taxCleared,
+      unitemizedSummaryCents,
       finalLines,
       invoiceLineQuantityDisplayed,
       relatedLobByCostCenter,

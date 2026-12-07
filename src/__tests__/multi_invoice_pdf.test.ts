@@ -53,7 +53,7 @@ function attachment(fileName: string, buffer: Buffer): PresignedAttachment {
 function ocrResponseFor(numbers: string[], amountDue: string, poNumber: string): InvoiceOcrResponse {
   return {
     printedSupplier: {
-      supplierName: 'LevelBlue, LLC', address: '', remitToAddress: '', phone: '', email: '', taxId: '', industry: '', memo: '',
+      supplierName: 'LevelBlue, LLC', address: '', remitToAddress: '', phone: '', email: '', taxId: '', memo: '',
     },
     printedBillTo: { companyName: 'The PGA of America', address: '', phone: '', email: '' },
     extractedInvoiceDate: '2026-03-03',
@@ -69,6 +69,7 @@ function ocrResponseFor(numbers: string[], amountDue: string, poNumber: string):
     extractedTaxRate: '',
     extractedOtherCharges: [],
     extractedSummaryCharges: [],
+    extractedSummaryCategories: '',
     extractedLineSubtotal: { label: '', amount: '' },
     extractedPartialPayment: { label: '', percent: '', amount: '' },
     extractedPriorPayments: [],

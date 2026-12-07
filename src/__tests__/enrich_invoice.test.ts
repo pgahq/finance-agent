@@ -119,7 +119,7 @@ jest.mock('../lib/ai.js', () => {
   const toOcrResult = (full: any) => {
     const headerText = Object.fromEntries(
       Object.entries(full ?? {})
-        .filter(([key]) => key.startsWith('extracted') && !['extractedPaymentTerms', 'extractedInvoiceLines', 'extractedOtherCharges', 'extractedSummaryCharges', 'extractedLineSubtotal', 'extractedPartialPayment', 'extractedPriorPayments', 'extractedRetainage', 'extractedStatementBalances'].includes(key))
+        .filter(([key]) => key.startsWith('extracted') && !['extractedPaymentTerms', 'extractedInvoiceLines', 'extractedOtherCharges', 'extractedSummaryCharges', 'extractedSummaryCategories', 'extractedLineSubtotal', 'extractedPartialPayment', 'extractedPriorPayments', 'extractedRetainage', 'extractedStatementBalances'].includes(key))
         .map(([key, value]) => [key, text(value)])
     );
     return {
@@ -129,6 +129,7 @@ jest.mock('../lib/ai.js', () => {
       bankingInfoPrinted: full?.bankingInfoPrinted ?? false,
       extractedOtherCharges: full?.extractedOtherCharges ?? [],
       extractedSummaryCharges: full?.extractedSummaryCharges ?? [],
+      extractedSummaryCategories: (full?.extractedSummaryCategories ?? []).map((category: { label: string; amount: string }) => `${category.label} | ${category.amount}`).join('\n'),
       extractedLineSubtotal: full?.extractedLineSubtotal ?? { label: '', amount: '' },
       extractedPartialPayment: full?.extractedPartialPayment ?? { label: '', percent: '', amount: '' },
       // The model lists retainage among the printed payment rows; code splits it out.
@@ -2125,6 +2126,63 @@ describe('enrich_invoice', () => {
     expect(params.buildNotes([])).toContain(`Amount check: ${added}`);
     expect(params.buildNotes([])).not.toContain('Line total review');
     expect(notifyEnrichmentResult.mock.calls.at(-1)[0].chargeCheck).toEqual([added]);
+  });
+
+  it('leaves a rate-only row and an unitemized summary amount off on update and flags both (fictional staging invoice)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { acmeStagingHeader, acmeStagingRows } = require('./fixtures/supplier_summary_unitemized.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Acme Staging & Events', memo: 'staging' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...acmeStagingHeader,
+      extractedInvoiceLines: acmeStagingRows,
+    });
+    const amount = (value: string) => Number(value.replace(/[$,]/g, ''));
+    invoiceLines.buildFinalInvoiceLines.mockImplementation(async (extracted: Array<{ description: string; totalPrice: string; quantity: number | null }>) => ({
+      lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: line.quantity, unitCost: null, extendedAmount: amount(line.totalPrice) })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount])).toEqual([
+      ['Lead Technician', 4000], ['Audio Engineer', 2800], ['Stagehand', 3000],
+      ['LED Wall Panels', 3000], ['Line Array Speakers', 2000], ['Wireless Microphones', 600],
+      ['Discount', -1500],
+    ]);
+    expect(params.unitemizedSummaryCents).toBe(140000);
+    const notes = params.buildNotes([]);
+    expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no quantity or amount');
+    expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00)');
+    expect(notes).not.toContain('Line subtotal review');
+    expect(notes).not.toContain('Line total review');
   });
 
   it('keeps a payroll Taxes row on the lines on update instead of header tax (fictional payroll recharge)', async () => {
