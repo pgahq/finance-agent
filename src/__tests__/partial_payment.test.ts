@@ -2239,6 +2239,10 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         const bareThenDatedPeriod = tiedInput({ poLines: years, lines: row('Example Network Service - April retainer (service period: April 2026)') });
         expect((await resolveBalancePoLineTie(planBalanceInvoice(bareThenDatedPeriod), bareThenDatedPeriod, codedTo('PL-Y-25')))?.applied).toBe(false);
 
+        const inherited = tiedInput({ poLines: monthly, lines: row('Example Network Service - constructor toString __proto__ hasOwnProperty April') });
+        const inheritedResolved = await resolveBalancePoLineTie(planBalanceInvoice(inherited), inherited, codedTo('PL-M-4'));
+        expect(inheritedResolved?.applied).toBe(true);
+
         const undated = [line('PL-D-25', 'APRIL 2025'), line('PL-D-26', 'APRIL 2026'), line('PL-D-X', 'APRIL RETAINER')];
         const sameMonth = tiedInput({ poLines: undated, lines: row('Example Network Service - April 2025 retainer') });
         for (const picked of ['PL-D-25', 'PL-D-X']) {

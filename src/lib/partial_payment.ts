@@ -1118,11 +1118,11 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
 }
 
 const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
-const MONTH_ALIASES: Record<string, string> = {
-  ...Object.fromEntries(MONTH_NAMES.map(month => [month, month])),
-  ...Object.fromEntries(MONTH_NAMES.map(month => [month.slice(0, 3), month])),
-  sept: 'september',
-};
+const MONTH_ALIASES = new Map<string, string>([
+  ...MONTH_NAMES.map((month): [string, string] => [month, month]),
+  ...MONTH_NAMES.map((month): [string, string] => [month.slice(0, 3), month]),
+  ['sept', 'september'],
+]);
 
 function lineWords(text: string | null | undefined): Set<string> {
   return new Set((normalizeLabel(text) ?? '').split(' ').filter(word => word.length > 1));
@@ -1138,12 +1138,12 @@ function namedMonths(text: string | null | undefined, poLabel = false): Set<stri
   const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
   const months = new Set<string>();
   tokens.forEach((token, index) => {
-    const month = MONTH_ALIASES[token.toLowerCase()];
+    const month = MONTH_ALIASES.get(token.toLowerCase());
     if (!month) return;
     if (month === 'may' && !(poLabel && token[0] === token[0].toUpperCase())) {
       const nearby = tokens.slice(Math.max(0, index - 2), index + 3).filter((_, offset) => offset !== Math.min(index, 2));
       const capitalized = token[0] === token[0].toUpperCase();
-      if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
+      if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES.has(other.toLowerCase())))) return;
     }
     const isYear = (other: string | undefined): other is string => other !== undefined && /^20\d\d$/.test(other);
     // A day or a run of days ("30", "1-30") can sit between the month and its year.
