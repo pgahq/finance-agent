@@ -235,6 +235,25 @@ function printsDiscount(lineDiscount: string | null | undefined): boolean {
   return Boolean(text) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
 }
 
+// One malformed row makes the whole category set unusable: a dropped row would change the sum the tie-out checks.
+function parseSummaryCategories(raw: unknown): InvoiceOcrSummaryCategory[] {
+  const rows = (typeof raw === 'string' ? raw : '').split('\n').map(row => row.trim()).filter(Boolean);
+  const categories: InvoiceOcrSummaryCategory[] = [];
+  for (const row of rows) {
+    const fields = row.split('|').map(field => field.trim());
+    if (fields.length !== 2 || !fields[0] || !fields[1]) return [];
+    categories.push({ label: fields[0], amount: fields[1] });
+  }
+  return categories;
+}
+
+// Whitespace, case, currency symbols, commas, and a leading minus or parentheses do not make two printed rows differ.
+function summaryRowKey(label: string, amount: string): string {
+  const credit = /^\s*(?:\$\s*)?[-\u2212(]/.test(amount) || /[-\u2212]\s*$/.test(amount);
+  const digits = amount.replace(/[^0-9.]/g, '');
+  return `${label.toLowerCase().replace(/\s+/g, ' ').trim()}|${credit ? '-' : ''}${digits}`;
+}
+
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {
   const {
     printedSupplier, printedBillTo, extractedPaymentTerms, extractedInvoiceLines, extractedOtherCharges, extractedSummaryCharges,
@@ -245,19 +264,13 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
   const otherCharges = (extractedOtherCharges ?? [])
     .filter(charge => charge.label.trim() && charge.amount.trim())
     .map(charge => ({ label: charge.label.trim(), amount: charge.amount.trim() }));
-  const summaryCategories = (typeof extractedSummaryCategories === 'string' ? extractedSummaryCategories : '')
-    .split('\n')
-    .map(row => {
-      const separator = row.lastIndexOf('|');
-      return separator < 0 ? undefined : { label: row.slice(0, separator).trim(), amount: row.slice(separator + 1).trim() };
-    })
-    .filter((category): category is InvoiceOcrSummaryCategory => Boolean(category?.label && category.amount));
-  const categoryKeys = new Set(summaryCategories.map(category => `${category.label.toLowerCase()}|${category.amount}`));
+  const summaryCategories = parseSummaryCategories(extractedSummaryCategories);
+  const categoryKeys = new Set(summaryCategories.map(category => summaryRowKey(category.label, category.amount)));
   // A category row listed in both fields is one printed row; the totals-block field must not count it as a charge.
   const summaryCharges = (extractedSummaryCharges ?? [])
     .filter(charge => charge.label.trim())
     .map(charge => ({ label: charge.label.trim(), amount: textOrNull(charge.amount)?.trim() ?? null }))
-    .filter(charge => !categoryKeys.has(`${charge.label.toLowerCase()}|${charge.amount}`));
+    .filter(charge => charge.amount == null || !categoryKeys.has(summaryRowKey(charge.label, charge.amount)));
   const lineSubtotal = textOrNull(extractedLineSubtotal?.amount)
     ? { label: (extractedLineSubtotal?.label ?? '').trim(), amount: (extractedLineSubtotal?.amount ?? '').trim() }
     : null;

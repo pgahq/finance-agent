@@ -138,7 +138,7 @@ const ocrResponse: InvoiceOcrResponse = {
   extractedTaxRate: '8.25%',
   extractedOtherCharges: [{ label: ' EnvChg Tax ', amount: '$17.00' }, { label: '', amount: '$3.00' }, { label: 'Fuel Surcharge', amount: ' ' }],
   extractedSummaryCharges: [{ label: ' Decoration ', amount: ' $5.00 ' }, { label: '', amount: '$2.00' }, { label: 'Discount 10%', amount: '' }],
-  extractedSummaryCategories: ' Equipment | $100.00 \n | $5.00\nMisc | \nnot a row',
+  extractedSummaryCategories: ' Equipment | $100.00 \n\n',
   extractedLineSubtotal: { label: '', amount: '' },
   extractedPartialPayment: { label: '', percent: '', amount: '' },
   extractedPriorPayments: [],
@@ -1609,6 +1609,22 @@ describe('invoice OCR pass', () => {
 
       expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
       expect(normalized.extractedSummaryCategories).toHaveLength(2);
+    });
+
+    it('drops the whole category set when one row is malformed, because a missing row would change the sum', () => {
+      for (const malformed of ['Equipment | $100.00\nnot a row', 'Equipment | $100.00\n | $5.00', 'Equipment | $100.00\nMisc | ', 'Equipment | $100.00\nA | B | $5.00']) {
+        expect(normalizeInvoiceOcrResult({ ...ocrResponse, extractedSummaryCategories: malformed }).extractedSummaryCategories).toBeNull();
+      }
+    });
+
+    it('treats equivalent spellings of a category row in the totals block as the same row', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $7,000.00\nCredit | ($100.00)',
+        extractedSummaryCharges: [{ label: '  EQUIPMENT ', amount: '$ 7000.00' }, { label: 'Credit', amount: '-$100.00' }, { label: 'Decoration', amount: '$5.00' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
     });
 
     it('carries the categories through the merge and leaves them null when no document was read', () => {

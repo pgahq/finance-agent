@@ -1342,8 +1342,11 @@ export function planSummaryTieOut(input: {
   if (amountDue == null) return undefined;
   const lineAmounts = input.lines.map(line => signedChargeLineAmount(line));
   if (lineAmounts.some(amount => amount == null)) return undefined;
+  // A freight or tax row among the lines would be counted again beside the header amount.
+  if (input.lines.some(line => isFreightOrHandlingLine(line.description) || isTaxChargeDescription(line.description))) return undefined;
 
   const categories: Array<{ label: string; cents: number }> = [];
+  const seenLabels = new Set<string>();
   for (const category of input.categories) {
     const tokens = labelTokens(category.label);
     if (tokens.length === 0) return undefined;
@@ -1351,6 +1354,10 @@ export function planSummaryTieOut(input: {
       || labelMatchesFreight(category.label) || isShippingAbbreviation(tokens) || isTaxLikeChargeLabel(category.label)) continue;
     const parsed = parseSummaryAmount(category.amount);
     if (!parsed || parsed.printedCredit || parsed.cents <= 0) return undefined;
+    // A repeated category is more likely a repeated summary block than two categories, and would inflate the sum.
+    const identity = tokens.join(' ');
+    if (seenLabels.has(identity)) return undefined;
+    seenLabels.add(identity);
     categories.push({ label: category.label, cents: parsed.cents });
   }
   if (categories.length < MIN_SUMMARY_CATEGORIES) return undefined;
@@ -1384,7 +1391,7 @@ export function planSummaryTieOut(input: {
   const tied = categories.filter(category => tableSums.has(category.cents));
   const untied = categories.filter(category => !tableSums.has(category.cents));
   const naming = tied.length && untied.length
-    ? ` The rows add up to ${listCategories(tied)} exactly, so the difference is in ${untied.map(category => printable(category.label)).join(' and ')}.`
+    ? ` The rows add up to ${listCategories(tied)} exactly, so the difference is likely in ${untied.map(category => printable(category.label)).join(' and ')}.`
     : '';
 
   const placedSentence = candidates.length
@@ -1392,7 +1399,7 @@ export function planSummaryTieOut(input: {
     : '';
   const unitemized: UnitemizedSummary = {
     cents: unitemizedCents,
-    note: `The supplier's summary bills ${listCategories(categories)} (${centsDollars(summaryCents)}), but the invoice rows add up to ${centsDollars(lineCents)}, `
+    note: `The supplier's summary bills ${listCategories(categories)} (${centsDollars(summaryCents)}), but the rows printed on the invoice add up to ${centsDollars(lineCents)}, `
       + `so ${centsDollars(unitemizedCents)} is not itemized on any row. That amount was not added as a line.${naming}${placedSentence}`
       + ` Confirm the ${centsDollars(unitemizedCents)} with the supplier before approving.`,
   };

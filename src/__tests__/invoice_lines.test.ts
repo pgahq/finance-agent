@@ -4235,6 +4235,15 @@ describe('removeRateOnlyRows', () => {
     expect(removeRateOnlyRows([...labor, ...otherTable])).toEqual({ rows: [...labor, ...otherTable], removed: [] });
   });
 
+  it('keeps a row, and does not pool rows, when the table number is unknown', () => {
+    const unknown = <T extends object>(row: T) => ({ ...row, tableNumber: null });
+    const rows = [...labor.map(unknown), unknown(rateOnly)];
+
+    expect(removeRateOnlyRows(rows)).toEqual({ rows, removed: [] });
+    const mixed = [...labor, unknown(rateOnly)];
+    expect(removeRateOnlyRows(mixed)).toEqual({ rows: mixed, removed: [] });
+  });
+
   it('keeps the row when fewer than three rows print an amount', () => {
     const rows = [labor[0], labor[1], rateOnly];
 

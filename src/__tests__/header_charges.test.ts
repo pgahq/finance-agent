@@ -2281,9 +2281,9 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
     expect(plan?.lines).toEqual([{ description: 'Discount', quantity: null, unitCost: null, totalPrice: '-1500.00', hasDiscount: true }]);
     expect(plan?.unitemized?.cents).toBe(140000);
     expect(plan?.unitemized?.note).toBe(
-      'The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the invoice rows add up to $15,400.00, '
+      'The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, '
       + 'so $1,400.00 is not itemized on any row. That amount was not added as a line. '
-      + 'The rows add up to Labor $9,800.00 exactly, so the difference is in Equipment. '
+      + 'The rows add up to Labor $9,800.00 exactly, so the difference is likely in Equipment. '
       + '"Discount" -$1,500.00 from the invoice totals was added as an invoice line. Confirm the $1,400.00 with the supplier before approving.'
     );
     expect(plan?.message).toBe(
@@ -2321,6 +2321,12 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
     expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '-$7,000.00' }] })).toBeUndefined();
     expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '40%' }] })).toBeUndefined();
     expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Misc', quantity: null, unitCost: null, totalPrice: null }] })).toBeUndefined();
+  });
+
+  it('does nothing when a category is repeated or a freight or tax row is also among the lines', () => {
+    expect(planSummaryTieOut({ ...input, categories: [...acmeStagingCategories, { label: ' equipment ', amount: '$7,000.00' }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Freight', quantity: null, unitCost: null, totalPrice: '$400.00', hasDiscount: false, tableNumber: 2 }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Sales Tax', quantity: null, unitCost: null, totalPrice: '$900.00', hasDiscount: false, tableNumber: 2 }] })).toBeUndefined();
   });
 
   it('ignores summary rows that are not categories and does not name a category when no table ties to one', () => {

@@ -324,8 +324,10 @@ function printsPositiveUnitCost(row: ExtractedInvoiceLine): boolean {
  * times rate would invent an amount the supplier did not bill, so the row stays off the invoice.
  */
 export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(rows: T[]): { rows: T[]; removed: T[] } {
-  const tableOf = (row: T) => row.tableNumber ?? 0;
-  const rateOnlyCandidates = rows.filter(row => row.description?.trim()
+  const tableOf = (row: T) => row.tableNumber;
+  // A row with no table number cannot be judged against a table, so it stays.
+  const rateOnlyCandidates = rows.filter(row => row.tableNumber != null
+    && row.description?.trim()
     && !row.totalPrice?.trim()
     && row.hasDiscount !== true
     && printsPositiveUnitCost(row)
