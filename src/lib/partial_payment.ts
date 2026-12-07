@@ -1172,7 +1172,9 @@ function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine
   // A tied line whose period cannot be read could be the line the invoice bills, so the tie stays open.
   if (monthly && labelMonths.some(months => months.size === 0)) return false;
   const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
-  const printedEvidence = [...new Set(printedLines.flatMap(line => [...evidence(line.description)]))];
+  const printedAll = [...new Set(printedLines.flatMap(line => [...evidence(line.description)]))];
+  // Once the invoice gives a year for a month, a bare mention of that month adds nothing and must not match any year.
+  const printedEvidence = monthly ? printedAll.filter(printed => printed.includes(' ') || !printedAll.some(other => other.startsWith(`${printed} `))) : printedAll;
   // A row naming several billed periods leaves the tie open even when only one of them has a tied PO line.
   // The same month in two explicit years is two billed periods; a bare month beside a dated one is one.
   if (monthly) {
