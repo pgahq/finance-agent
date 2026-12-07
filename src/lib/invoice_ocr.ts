@@ -142,7 +142,7 @@ export async function extractInvoiceDocuments(
       const added = rowsAddedBySecondRead(firstRows, retriedRows);
       // A second read replaces the first only when it keeps every first-read row and the rows it adds close the
       // gap to the amount due, or the rows total the printed line total, to the cent, so it can only add rows.
-      if (added && secondReadClosesGap(retryPlan, added, retriedRows, (result.extractedSummaryCategories ?? []).map(category => category.label))) {
+      if (added && secondReadClosesGap(retryPlan, added, retriedRows, result.extractedSummaryCategories ?? [])) {
         outcome = 'accepted';
         result = {
           ...result,
@@ -347,11 +347,15 @@ function secondReadClosesGap(
   plan: MissingRowsPlan,
   added: NonNullable<InvoiceOcrResult['extractedInvoiceLines']>,
   retriedRows: NonNullable<InvoiceOcrResult['extractedInvoiceLines']>,
-  categoryLabels: string[] = []
+  categories: Array<{ label: string; amount: string }> = []
 ): boolean {
-  // A row that only repeats a summary category is the summary, not an itemized row, however the totals work out.
-  const categories = new Set(categoryLabels.map(label => normalizeLabel(label)));
-  if (added.some(row => categories.has(normalizeLabel(row.description)))) return false;
+  // A row that repeats a summary category, by label and amount together, is the summary, not an itemized row, however
+  // the totals work out. A real row that only shares a category's name has its own amount and stays.
+  const repeatsCategory = (row: { description: string; totalPrice?: string | null }) => categories.some(category => {
+    const amount = chargeAmount(category.amount);
+    return normalizeLabel(category.label) === normalizeLabel(row.description) && amount != null && sumExtractedLineCents([row as never]) === Math.round(amount * 100);
+  });
+  if (added.some(repeatsCategory)) return false;
   if (plan.amountDueShortfall !== undefined) {
     // The instruction names the gap, so a tax, balance, payment, or finance row that equals it must not pass for a
     // missed line.

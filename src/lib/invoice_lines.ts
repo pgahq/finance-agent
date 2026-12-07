@@ -322,15 +322,14 @@ function printsPositiveUnitCost(row: ExtractedInvoiceLine): boolean {
  * A rate printed on its own: the row has a unit cost but no extended amount in a table where nearly every other
  * priced row prints one (`Project Coordinator $500.00/day` with the days and amount cells blank). Quantity
  * times rate would invent an amount the supplier did not bill, so the row stays off the invoice, unless the row prints a
- * quantity above one, which makes quantity times rate the amount the supplier billed.
+ * quantity, which makes quantity times rate the amount the supplier billed.
  */
 export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(rows: T[]): { rows: T[]; removed: T[] } {
   const tableOf = (row: T) => row.tableNumber;
   // A row with no table number cannot be judged against a table, so it stays.
-  // A quantity above one is a printed multiplier, so quantity times rate is the supplier's amount. A quantity of one
-  // (or none) leaves the rate itself as the only figure, which OCR also returns for a blank quantity cell.
+  // A printed quantity makes quantity times rate the supplier's amount, so only a row with no quantity can be rate-only.
   const rateOnlyCandidates = rows.filter(row => row.tableNumber != null
-    && (row.quantity ?? 1) <= 1
+    && row.quantity == null
     && row.description?.trim()
     && !row.totalPrice?.trim()
     && row.hasDiscount !== true

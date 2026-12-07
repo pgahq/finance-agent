@@ -515,8 +515,17 @@ describe('invoice OCR pass', () => {
           expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
         });
 
-        it('does not accept an added row that only repeats a summary category', async () => {
+        it('accepts a real row that shares a category label but has its own amount', async () => {
           mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Equipment')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Equipment', totalPrice: '$500.00' }]);
+        });
+
+        it('does not accept an added row that repeats a summary category by label and amount', async () => {
+          const withMisc = (rows: unknown[]) => ({ ...response(rows), extractedSummaryCategories: 'Labor | $9,800.00\nEquipment | $7,000.00\nMisc | $500.00' });
+          mockGetAiResponse.mockResolvedValueOnce(withMisc(firstRows)).mockResolvedValueOnce(withMisc([...firstRows, missed('Misc')]));
 
           const result = await extractInvoiceDocuments([pdf]);
 

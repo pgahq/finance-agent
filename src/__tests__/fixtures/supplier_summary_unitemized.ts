@@ -19,7 +19,7 @@ function row(table: number, description: string, quantity: number | null, unitCo
   return { description, descriptionCells: null, quantity, unitCost, totalPrice, hasDiscount: false, lineDiscount: null, tableNumber: table, sectionLabel: null };
 }
 
-export const rateOnlyRow = row(1, 'Project Coordinator', 1, '$500.00', '');
+export const rateOnlyRow = row(1, 'Project Coordinator', null, '$500.00', '');
 
 export const acmeStagingLaborRows: Row[] = [
   row(1, 'Lead Technician', 5, '$800.00', '$4,000.00'),

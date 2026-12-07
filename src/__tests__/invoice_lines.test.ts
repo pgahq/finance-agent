@@ -4216,7 +4216,7 @@ describe('removeRateOnlyRows', () => {
     priced('Audio Engineer', 4, '$700.00', '$2,800.00'),
     priced('Stagehand', 10, '$300.00', '$3,000.00'),
   ];
-  const rateOnly = { description: 'Project Coordinator', quantity: 1, unitCost: '$500.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
+  const rateOnly = { description: 'Project Coordinator', quantity: null, unitCost: '$500.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
 
   it('leaves off a row that prints a rate and no amount in a table where the other rows print one', () => {
     const result = removeRateOnlyRows([...labor, rateOnly]);
@@ -4229,12 +4229,13 @@ describe('removeRateOnlyRows', () => {
     );
   });
 
-  it('keeps a row that prints a quantity above one, and leaves off a row that prints one or no quantity', () => {
-    const counted = { ...rateOnly, description: 'Rental', quantity: 2, unitCost: '$50.00' };
+  it('keeps a row that prints any quantity, a printed 1 and a fraction included, and leaves off one with a blank quantity cell', () => {
+    const counted = { ...rateOnly, description: 'Consulting', unitCost: '$200.00' };
 
-    expect(removeRateOnlyRows([...labor, counted])).toEqual({ rows: [...labor, counted], removed: [] });
-    expect(removeRateOnlyRows([...labor, { ...counted, quantity: null }]).removed).toHaveLength(1);
-    expect(removeRateOnlyRows([...labor, { ...counted, quantity: 1 }]).removed).toHaveLength(1);
+    for (const quantity of [2, 1, 0.5]) {
+      expect(removeRateOnlyRows([...labor, { ...counted, quantity }])).toEqual({ rows: [...labor, { ...counted, quantity }], removed: [] });
+    }
+    expect(removeRateOnlyRows([...labor, counted]).removed).toEqual([counted]);
   });
 
   it('judges each table on its own rows', () => {
