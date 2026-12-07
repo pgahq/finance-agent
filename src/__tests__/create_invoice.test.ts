@@ -1932,7 +1932,7 @@ describe('create_invoice', () => {
       expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no amount');
       expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, so $1,400.00 is not itemized on any row.');
       expect(notes).toContain('Confirm the $1,400.00 with the supplier before approving.');
-      expect(notes).toContain('Added "Discount" -$1,500.00 from the invoice totals as an invoice line so lines, freight, and tax equal the amount due less the $1,400.00 the supplier\'s summary bills without itemizing.');
+      expect(notes).toContain('Added "Discount" -$1,500.00 from the invoice totals as an invoice line.');
       expect(notes).not.toContain('Line subtotal review');
       expect(notes).not.toContain('Line total review');
       const lineReview = slack.notifyResult.mock.calls[0][3].lineReview;

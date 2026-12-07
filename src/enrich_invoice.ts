@@ -424,7 +424,7 @@ async function processInvoice(
       : { rows: result.extractedInvoiceLines ?? [], removed: [] };
     if (freeRows.length) debug(`Free rows left off: ${freeRowsNote(freeRows)}`);
     const { rows: extractedRows, removed: rateOnlyRows } = canModifyInvoice && submitSupplierWID
-      ? removeRateOnlyRows(pricedRows, { amountDue: result.extractedAmountDue, freight: result.extractedFreightAmount, tax: result.extractedTaxAmount })
+      ? removeRateOnlyRows(pricedRows)
       : { rows: pricedRows, removed: [] };
     const rateOnlyRowsReview = rateOnlyRowsNote(rateOnlyRows);
     if (rateOnlyRowsReview) debug(`Rate-only rows left off: ${rateOnlyRowsReview}`);

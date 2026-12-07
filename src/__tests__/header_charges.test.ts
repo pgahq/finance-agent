@@ -2287,7 +2287,7 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
       + 'Confirm the $1,400.00 with the supplier before approving.'
     );
     expect(plan?.message).toBe(
-      'Added "Discount" -$1,500.00 from the invoice totals as an invoice line so lines, freight, and tax equal the amount due less the $1,400.00 the supplier\'s summary bills without itemizing.'
+      'Added "Discount" -$1,500.00 from the invoice totals as an invoice line.'
     );
   });
 
@@ -2345,6 +2345,13 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
 
     expect(plan?.unitemized?.cents).toBe(140000);
     expect(plan?.unitemized?.note).not.toContain('exactly');
+  });
+
+  it('removes a totals row that repeats a category only once the categories are accepted', () => {
+    const repeat = { label: ' EQUIPMENT ', amount: '$ 7000' };
+    expect(planSummaryTieOut({ ...input, charges: [acmeStagingDiscount, repeat] })?.lines.map(line => line.description)).toEqual(['Discount']);
+    // An unusable category (here an estimate) leaves the plan undefined, and the totals rows stay untouched for the exact-gap rule.
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '$7,000.00 (estimate)' }], charges: [acmeStagingDiscount, repeat] })).toBeUndefined();
   });
 
   it('ignores summary rows that are not categories and does not name a category when no table ties to one', () => {

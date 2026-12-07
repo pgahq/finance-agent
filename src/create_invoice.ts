@@ -1257,7 +1257,7 @@ async function processInvoiceCluster(
     const { rows: pricedRows, removed: freeRows } = removeFreeRows(result.extractedInvoiceLines ?? []);
     if (freeRows.length) debug(`Free rows left off: ${freeRowsNote(freeRows)}`);
     // A rate printed with no amount is not billed; quantity times rate would invent an amount.
-    const { rows: extractedRows, removed: rateOnlyRows } = removeRateOnlyRows(pricedRows, { amountDue: result.extractedAmountDue, freight: result.extractedFreightAmount, tax: result.extractedTaxAmount });
+    const { rows: extractedRows, removed: rateOnlyRows } = removeRateOnlyRows(pricedRows);
     const rateOnlyRowsReview = rateOnlyRowsNote(rateOnlyRows);
     if (rateOnlyRowsReview) debug(`Rate-only rows left off: ${rateOnlyRowsReview}`);
     // A row or printed charge that names a PO service line (delivery, pickup, a surcharge) is billed on that line

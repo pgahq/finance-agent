@@ -4229,14 +4229,12 @@ describe('removeRateOnlyRows', () => {
     );
   });
 
-  it('keeps a row whose quantity times rate makes the invoice add up to the amount due, and drops one that does not', () => {
-    const small = [priced('Setup', 1, '$100.00', '$100.00'), priced('Labor', 1, '$100.00', '$100.00'), priced('Teardown', 1, '$100.00', '$100.00')];
-    const counted = { description: 'Rental', quantity: 2, unitCost: '$50.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
-    const header = { amountDue: '$400.00', freight: null, tax: null };
+  it('keeps a row that prints a quantity above one, and leaves off a row that prints one or no quantity', () => {
+    const counted = { ...rateOnly, description: 'Rental', quantity: 2, unitCost: '$50.00' };
 
-    expect(removeRateOnlyRows([...small, counted], header)).toEqual({ rows: [...small, counted], removed: [] });
-    expect(removeRateOnlyRows([...small, { ...counted, quantity: null }], header).removed).toHaveLength(1);
-    expect(removeRateOnlyRows([...small, counted], { ...header, amountDue: '$450.00' }).removed).toEqual([counted]);
+    expect(removeRateOnlyRows([...labor, counted])).toEqual({ rows: [...labor, counted], removed: [] });
+    expect(removeRateOnlyRows([...labor, { ...counted, quantity: null }]).removed).toHaveLength(1);
+    expect(removeRateOnlyRows([...labor, { ...counted, quantity: 1 }]).removed).toHaveLength(1);
   });
 
   it('judges each table on its own rows', () => {

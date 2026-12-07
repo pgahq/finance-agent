@@ -14,7 +14,7 @@ import { supin472108DeliveryRow, supin472108Header, supin472108PickupRow, supin4
 import { supin474922Header, supin474922Rows } from './fixtures/supin_474922.js';
 import { payrollRechargeHeader, payrollRechargeRows, payrollRechargeSiblingRows } from './fixtures/payroll_recharge.js';
 import { supin477515Rows } from './fixtures/supin_477515.js';
-import { acmeStagingCategories, acmeStagingEquipmentRows, acmeStagingHeader, acmeStagingLaborRows } from './fixtures/supplier_summary_unitemized.js';
+import { acmeStagingCategories, acmeStagingEquipmentRows, acmeStagingHeader, acmeStagingLaborRows, rateOnlyRow } from './fixtures/supplier_summary_unitemized.js';
 
 jest.mock('@pga/logger', () => ({ debug: jest.fn(), warn: jest.fn() }));
 
@@ -492,6 +492,38 @@ describe('invoice OCR pass', () => {
 
         expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
         expect(mockGetAiResponse.mock.calls[1][0].messages[0].content[0].text).not.toContain('short of the amount due');
+      });
+
+      describe('a printed subtotal with a rate-only row and a summary that ties out', () => {
+        const toRows = (rows: object[]) => rows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        const firstRows = toRows([...acmeStagingLaborRows, rateOnlyRow, ...acmeStagingEquipmentRows]);
+        const response = (rows: unknown[]) => ({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedLineSubtotal: { label: 'Total Cost of Services', amount: '$15,900.00' },
+          extractedInvoiceLines: rows,
+        });
+        const missed = (description: string) => toRows([{ ...acmeStagingEquipmentRows[0], description, quantity: 1, unitCost: '$500.00', totalPrice: '$500.00' }])[0];
+
+        it('reads again although the blank rate-only row would make the rows unreadable, and accepts a real missed item', async () => {
+          mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Cable Ramps')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
+        });
+
+        it('does not accept an added row that only repeats a summary category', async () => {
+          mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Equipment')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+          expect(result?.extractedRowsAddedOnSecondRead).toBeUndefined();
+          expect(result?.extractedInvoiceLines).toHaveLength(firstRows.length);
+        });
       });
 
       it('reads the document once more and uses the second read when it matches the printed total', async () => {
@@ -1633,14 +1665,14 @@ describe('invoice OCR pass', () => {
       expect(normalizeInvoiceOcrResult({ ...ocrResponse, extractedSummaryCategories: '' }).extractedSummaryCategories).toBeNull();
     });
 
-    it('drops a totals-block row that repeats a category, so the category is not also counted as a charge', () => {
+    it('keeps a totals-block row that repeats a category; the tie-out removes it once the categories are accepted', () => {
       const normalized = normalizeInvoiceOcrResult({
         ...ocrResponse,
         extractedSummaryCategories: 'Equipment | $100.00\nLabor | $200.00',
         extractedSummaryCharges: [{ label: 'equipment', amount: '$100.00' }, { label: 'Decoration', amount: '$5.00' }],
       });
 
-      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'equipment', amount: '$100.00' }, { label: 'Decoration', amount: '$5.00' }]);
       expect(normalized.extractedSummaryCategories).toHaveLength(2);
     });
 
@@ -1650,34 +1682,14 @@ describe('invoice OCR pass', () => {
       }
     });
 
-    it('treats equivalent spellings of a category row in the totals block as the same row', () => {
+    it('keeps every totals charge, including one that repeats a category, for the tie-out and the exact-gap rule to judge', () => {
       const normalized = normalizeInvoiceOcrResult({
         ...ocrResponse,
         extractedSummaryCategories: 'Equipment | $7,000.00\nLabor | $9,800.00',
-        extractedSummaryCharges: [{ label: '  EQUIPMENT ', amount: '$ 7000.00' }, { label: 'Decoration', amount: '$5.00' }],
+        extractedSummaryCharges: [{ label: 'Equipment', amount: '$7,000' }, { label: 'Decoration', amount: '$5.00' }],
       });
 
-      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
-    });
-
-    it('keeps every totals charge when a category amount is not a plain dollar figure, so the exact-gap rule can still place it', () => {
-      const normalized = normalizeInvoiceOcrResult({
-        ...ocrResponse,
-        extractedSummaryCategories: 'Equipment | $100.00 (estimate)\nLabor | $200.00',
-        extractedSummaryCharges: [{ label: 'Equipment', amount: '$100.00' }],
-      });
-
-      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Equipment', amount: '$100.00' }]);
-    });
-
-    it('compares a category and a totals row by value, so $7,000 and $7,000.00 are the same row', () => {
-      const normalized = normalizeInvoiceOcrResult({
-        ...ocrResponse,
-        extractedSummaryCategories: 'Equipment | $7,000.00\nLabor | $9,800.00',
-        extractedSummaryCharges: [{ label: 'Equipment', amount: '$7,000' }, { label: 'Labor', amount: '$9,800.50' }],
-      });
-
-      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Labor', amount: '$9,800.50' }]);
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Equipment', amount: '$7,000' }, { label: 'Decoration', amount: '$5.00' }]);
     });
 
     it('carries the categories through the merge and leaves them null when no document was read', () => {

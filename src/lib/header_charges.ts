@@ -1314,6 +1314,14 @@ export function placeSummaryCharges(input: {
 
 const MIN_SUMMARY_CATEGORIES = 2;
 
+// Whitespace, case, currency symbols, commas, and a leading minus or parentheses do not make two printed rows differ.
+function summaryRowKey(label: string, amount: string): string {
+  const credit = /^\s*(?:\$\s*)?[-\u2212(]/.test(amount) || /[-\u2212]\s*$/.test(amount);
+  const value = Number.parseFloat(amount.replace(/[^0-9.]/g, ''));
+  const cents = Number.isFinite(value) ? Math.round(value * 100) : amount.trim();
+  return `${label.toLowerCase().replace(/\s+/g, ' ').trim()}|${credit ? '-' : ''}${cents}`;
+}
+
 function listCategories(categories: Array<{ label: string; cents: number }>): string {
   const described = categories.map(category => `${printable(category.label)} ${centsDollars(category.cents)}`);
   return described.length > 1 ? `${described.slice(0, -1).join(', ')} and ${described[described.length - 1]}` : described[0];
@@ -1348,7 +1356,7 @@ export function planSummaryTieOut(input: {
   // A freight or tax row among the lines would be counted again beside the header amount.
   if (input.lines.some(line => isFreightOrHandlingLine(line.description) || isTaxChargeDescription(line.description))) return undefined;
 
-  const categories: Array<{ label: string; cents: number }> = [];
+  const categories: Array<{ label: string; amount: string; cents: number }> = [];
   const seenLabels = new Set<string>();
   for (const category of input.categories) {
     const tokens = labelTokens(category.label);
@@ -1362,7 +1370,7 @@ export function planSummaryTieOut(input: {
     const identity = tokens.join(' ');
     if (seenLabels.has(identity)) return undefined;
     seenLabels.add(identity);
-    categories.push({ label: category.label, cents: parsed.cents });
+    categories.push({ label: category.label, amount: category.amount, cents: parsed.cents });
   }
   if (categories.length < MIN_SUMMARY_CATEGORIES) return undefined;
 
@@ -1370,8 +1378,11 @@ export function planSummaryTieOut(input: {
   const lineCents = lineCentsList.reduce((total, cents) => total + cents, 0);
   const freightCents = input.freightCleared ? 0 : toCents(chargeAmount(input.freight) ?? 0);
   const taxCents = input.taxCleared ? 0 : toCents(chargeAmount(input.tax) ?? 0);
+  // A totals-block row that repeats a category is the same printed row, not a charge on top of it. It is removed here,
+  // once the categories are accepted, so the exact-gap fallback still sees every totals row.
+  const categoryKeys = new Set(categories.map(category => summaryRowKey(category.label, category.amount)));
   const { candidates, withoutAmount, settlements } = collectSummaryCandidates(
-    input.charges ?? [],
+    (input.charges ?? []).filter(charge => charge.amount == null || !categoryKeys.has(summaryRowKey(charge.label, charge.amount))),
     input.lines,
     lineCentsList,
     freightCents,
@@ -1405,7 +1416,9 @@ export function planSummaryTieOut(input: {
       + `so ${centsDollars(unitemizedCents)} is not itemized on any row. That amount was not added as a line.${naming}`
       + ` Confirm the ${centsDollars(unitemizedCents)} with the supplier before approving.`,
   };
-  const equalsClause = `so lines, freight, and tax equal the amount due less the ${centsDollars(unitemizedCents)} the supplier's summary bills without itemizing`;
+  // No claim about the totals here: the unitemized amount is not final until Workday builds the request, so the
+  // submit-time amount check alone states the gap.
+  const equalsClause = '';
   return {
     lines: candidates.map(candidate => {
       const cents = signedCents(candidate);
@@ -1420,7 +1433,7 @@ export function planSummaryTieOut(input: {
     unitemized,
     equalsClause,
     ...(candidates.length && {
-      message: `Added ${candidates.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals as ${candidates.length > 1 ? 'invoice lines' : 'an invoice line'} ${equalsClause}.`,
+      message: `Added ${candidates.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals as ${candidates.length > 1 ? 'invoice lines' : 'an invoice line'}.`,
     }),
   };
 }
@@ -1628,7 +1641,7 @@ export function settlePlacedSummaryLines(
   const included = submittedCents != null && submittedCents === readCents;
   const described = describeExtractedLines(placed.lines);
   const message = included
-    ? `Added ${described} from the invoice totals ${equalsClause}. ${describeExtractedLines(missing)} ${plural ? 'are' : 'is'} included in the submitted lines but not as ${plural ? 'separate lines' : 'a separate line'}.${unlinkedSentence}`
+    ? `Added ${described} from the invoice totals${equalsClause ? ` ${equalsClause}` : ''}. ${describeExtractedLines(missing)} ${plural ? 'are' : 'is'} included in the submitted lines but not as ${plural ? 'separate lines' : 'a separate line'}.${unlinkedSentence}`
     : undefined;
   const missingNote = included
     ? undefined
