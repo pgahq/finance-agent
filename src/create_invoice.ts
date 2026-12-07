@@ -112,7 +112,7 @@ import {
 } from './lib/invoice_lines.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
-import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, planPartialPayment, poTotalReviewNote, secondReadRowsNote } from './lib/partial_payment.js';
+import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, planPartialPayment, poTotalReviewNote, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
 import {
   findNotePurchaseOrders,
   findNotePurchaseOrdersForOtherInvoices,
@@ -1482,7 +1482,7 @@ async function processInvoiceCluster(
       });
     // A remaining-balance invoice prints the full contract but bills only what is still unpaid, so one balance line replaces the lines.
     // It runs after repeated tables and totals charges so their explanations of the gap win.
-    const balancePlan = depositPlan || chargeWithheld || freightAsLines
+    let balancePlan = depositPlan || chargeWithheld || freightAsLines
       ? undefined
       : planBalanceInvoice({
         currency: documentCurrency,
@@ -1509,7 +1509,7 @@ async function processInvoiceCluster(
     const billedTaxAmount = balanceTax ? (balanceTax.cleared ? undefined : balanceTax.amount) : extractedTaxAmount;
     const billedTaxCleared = balanceTax ? Boolean(balanceTax.cleared) : taxCleared;
     const summaryCharges: PlacedSummaryCharges = balanceApplied ? { lines: [] } : placedSummaryCharges;
-    const billedPlan = depositPlan ?? balancePlan;
+    let billedPlan = depositPlan ?? balancePlan;
     const billedPlanApplied = depositApplied || balanceApplied;
     const lineSubtotalNote = [
       lineSubtotalBaseNote,
@@ -1561,6 +1561,27 @@ async function processInvoiceCluster(
 
     const relatedLobLookup = (costCenterIds: string[]) =>
       getCostCenterRelatedLobsByCodes(context.dbConnection, costCenterIds);
+    if (balancePlan?.applied && balancePlan.lumpSum) {
+      // The work lines are coded as they would have been, so the lump-sum line lands on the PO line they use.
+      balancePlan = await resolveLumpSumPoLine(
+        balancePlan,
+        poLines,
+        (workLines, workPoLines) => buildFinalInvoiceLines(
+          workLines,
+          workPoLines,
+          emailContext?.plainTextBody,
+          fallbackIds,
+          emailWorktags,
+          relatedLobLookup,
+          resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, workLines),
+          poClosedForInvoicing ? undefined : { invoiceDate: extractedInvoiceDate, servicePeriod: result.extractedServicePeriod },
+          abortSignal
+        ),
+        documentCurrency
+      );
+      billedPlan = depositPlan ?? balancePlan;
+      debug(`Pay application PO line: ${balancePlan.note}`);
+    }
     const merged = await buildFinalInvoiceLines(
       candidateLines,
       billedPlan?.poLines ?? poLines,

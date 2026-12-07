@@ -1150,6 +1150,14 @@ describe('invoice OCR pass', () => {
       expect(normalizeInvoiceOcrResult(response({ extractedPriorPayments: [] })).extractedRetainage).toBeNull();
     });
 
+    it('splits a printed "5% Retainage" row with a negative amount out of the payment rows (SUPIN-479572)', () => {
+      const normalized = normalizeInvoiceOcrResult(response({
+        extractedPriorPayments: [{ label: '5% Retainage', amount: '-10,810.27' }],
+      }));
+      expect(normalized.extractedRetainage).toEqual({ label: '5% Retainage', percent: '5%', amount: '-10,810.27' });
+      expect(normalized.extractedPriorPayments).toBeNull();
+    });
+
     it.each(['Total Earned Less Retainage', 'Balance to Finish, including retainage', 'Deposit retained'])('does not split the "%s" row out as retainage held, and keeps looking for the real retainage row', label => {
       const other = { label, amount: '$551,250.00' };
       const retainage = { label: 'Retainage 10%', amount: '$55,125.00' };

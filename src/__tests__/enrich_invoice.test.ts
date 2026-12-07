@@ -2801,6 +2801,84 @@ describe('enrich_invoice', () => {
     expect(notes).not.toContain('Line total review');
   });
 
+  it('books a lump-sum line on the PO line the work lines use when a pay application prints retainage and no contract sum, on an update (SUPIN-479572, fictional fixture)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { payAppNoContractSumHeader, payAppNoContractSumRows, payAppNoContractSumPoLines } = require('./fixtures/pay_app_no_contract_sum.js');
+
+    getPurchaseOrder.mockResolvedValueOnce({
+      Response_Data: {
+        Purchase_Order: {
+          Purchase_Order_Data: {
+            Document_Number: 'PO-900456',
+            Purchase_Order_Document_Status_Reference: {
+              descriptor: 'Issued',
+              ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'ISSUED' }]
+            },
+            Service_Line_Data: payAppNoContractSumPoLines.map((line: any) => ({
+              Line_Number: line.lineOrder,
+              Service_Order_Line_ID: line.purchaseOrderLineId,
+              Description: line.description,
+              Extended_Amount: line.extendedAmount
+            }))
+          }
+        }
+      }
+    });
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Northfield Site Works LLC', memo: 'site work' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...payAppNoContractSumHeader,
+      extractedInvoiceLines: payAppNoContractSumRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementation(async (extracted: Array<{ description: string; totalPrice: string }>) => ({
+      lines: extracted.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: 1,
+        unitCost: 1,
+        extendedAmount: Number(line.totalPrice.replace(/[$,]/g, '')),
+        purchaseOrderLineId: 'POL-SOUTH'
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const [workCall, lumpCall] = invoiceLines.buildFinalInvoiceLines.mock.calls.slice(-2);
+    expect(workCall[0]).toHaveLength(3);
+    expect(lumpCall[0]).toEqual([expect.objectContaining({ quantity: 1, totalPrice: '$205,395.07' })]);
+    expect(lumpCall[1]).toEqual([expect.objectContaining({ purchaseOrderLineId: 'POL-SOUTH' })]);
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.finalLines).toHaveLength(1);
+    expect(params.finalLines[0].extendedAmount).toBe(205395.07);
+    expect(params.buildNotes([])).toContain('Current payment due $205,395.07');
+  });
+
   it('books one balance line on a PO final-payment line larger than the balance, on an update (fictional fixture)', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');

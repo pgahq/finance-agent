@@ -294,6 +294,12 @@ export interface PartialPaymentPlan {
    * tax, so the caller submits this amount instead of the header tax it read. Present only when applied.
    */
   headerTax?: { amount: string; breakdown: string; cleared?: boolean };
+  /**
+   * Set on a pay application booked as one lump-sum line because the document prints no contract sum. When several PO
+   * lines are open, its PO line is the one the printed work lines are coded to, which only the line merge can say:
+   * the caller runs `resolveLumpSumPoLine` before building the final lines.
+   */
+  lumpSum?: { itemizedLines: ExtractedInvoiceLine[] };
 }
 
 function poLineAmountCents(line: PurchaseOrderLine): number | undefined {
@@ -594,6 +600,42 @@ function selectPayApplicationPoLine(poLines: PurchaseOrderLine[] | undefined, du
   return { status: 'unpinned', reason: `${exact.reason}, and no open PO line can be picked for the ${centsDollars(baseCents, currency)} total to date (an only line must cover it), so the PO line was left to the line merge` };
 }
 
+type LumpSumPoSelection =
+  | { status: 'no_po' }
+  | { status: 'matched'; line: PurchaseOrderLine; consumed: boolean }
+  | { status: 'unpinned'; reason: string }
+  | { status: 'from_itemized' };
+
+/**
+ * The PO line for a pay application's lump-sum line. A line equal to the amount due wins, then the PO's only line when
+ * it covers the amount (an Intercom note that names a line has already narrowed the PO to it). With several lines the
+ * work lines' own coding decides (`resolveLumpSumPoLine`), so the lump sum lands on the line they would have used.
+ */
+function selectLumpSumPoLine(poLines: PurchaseOrderLine[] | undefined, dueCents: number, currency?: string): LumpSumPoSelection {
+  const exact = selectDepositPoLine(poLines, dueCents, currency);
+  if (exact.status === 'no_po') return exact;
+  if (exact.status === 'matched') return exact;
+  const lines = poLines ?? [];
+  if (lines.length > 1) return { status: 'from_itemized' };
+  const onlyCents = poLineAmountCents(lines[0]);
+  if (onlyCents != null && onlyCents >= dueCents) return { status: 'matched', line: lines[0], consumed: lines[0].availableForInvoicing === false };
+  const lineText = onlyCents != null ? `the PO's only line is ${centsDollars(onlyCents, currency)}, less than` : "the PO's only line has no readable amount to compare with";
+  return { status: 'unpinned', reason: `${lineText} the ${centsDollars(dueCents, currency)} current payment due, so the PO line was left to the line merge` };
+}
+
+function sentenceCase(text: string): string {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
+const LUMP_SUM_ROWS_LISTED = 20;
+const BREAKDOWN_LABEL_LENGTH = 160;
+
+/** A work line's description for the breakdown: one line, no quotes or control characters, long enough to keep a full row name. */
+function breakdownLabel(description: string | null | undefined): string {
+  const text = (description ?? '').replace(/["\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  return text.length > BREAKDOWN_LABEL_LENGTH ? `${text.slice(0, BREAKDOWN_LABEL_LENGTH - 3)}...` : text;
+}
+
 function paymentsText(payments: PrintedPriorPayment[] | null | undefined): string {
   return payments?.length === 1 ? `"${printable(payments[0].label)}"` : 'the previous payments';
 }
@@ -740,6 +782,150 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   };
 }
 
+interface NoBaseFigures {
+  dueCents: number;
+  linesCents: number | undefined;
+  retainedCents: number | undefined;
+  paidCents: number | undefined;
+}
+
+/** Why a pay application that prints no contract sum or completed-to-date total is left as printed, with the arithmetic when retainage is printed. */
+function noBaseReason(input: BalanceInvoiceInput, figures: NoBaseFigures): string {
+  const money = (cents: number) => centsDollars(cents, input.currency);
+  const base = 'the document prints no contract sum or completed-to-date total to reconcile the figures against';
+  const { linesCents, retainedCents, paidCents, dueCents } = figures;
+  if (linesCents == null || retainedCents == null) return base;
+  const settledCents = retainedCents + (paidCents ?? 0);
+  if (linesCents - settledCents === dueCents) return base;
+  const parts = [`${money(retainedCents)} retainage`, ...(paidCents != null ? [`${money(paidCents)} in previous payments`] : [])];
+  const count = input.lines.length;
+  return `${base}, and the ${count} printed line${count === 1 ? '' : 's'} (${money(linesCents)}) less ${parts.join(' and ')} is ${money(linesCents - settledCents)}, not the current payment due ${money(dueCents)}`;
+}
+
+/**
+ * A pay application that prints a retainage amount but no contract sum or completed-to-date total (SUPIN-479572). The
+ * work lines less the printed retainage must equal the amount due to the cent: that arithmetic is what makes a line
+ * sum a safe base. Then AP's rule applies: one lump-sum line for the payment due, with the work lines and the
+ * retainage listed in the note. Undefined when it does not tie or when anything else is printed beside the lines
+ * (previous payments, freight, tax, other charges), which keeps the lines as printed with the warning note.
+ */
+function planRetainageLumpSum(input: BalanceInvoiceInput, figures: NoBaseFigures): PartialPaymentPlan | undefined {
+  const { dueCents, linesCents, retainedCents, paidCents } = figures;
+  if (retainedCents == null || retainedCents <= 0 || linesCents == null || input.lines.length === 0) return undefined;
+  if (paidCents != null || linesCents - retainedCents !== dueCents) return undefined;
+  const freightCents = toCents(parseCanonicalChargeAmount(input.freightAmount) ?? 0);
+  const headerTaxCents = input.taxCleared ? 0 : toCents(parseCanonicalChargeAmount(input.taxAmount) ?? 0);
+  if (freightCents !== 0 || headerTaxCents !== 0) return undefined;
+  const extra = printedExtraChargeCents({
+    summaryCharges: input.summaryCharges,
+    otherCharges: input.otherCharges,
+    lines: input.lines,
+    taxLabel: input.taxLabel,
+    headerTaxCents,
+    freightCents,
+  });
+  if (extra.chargeCents !== 0 || extra.extraTaxCents !== 0) return undefined;
+  const pricedExtras = [...(input.summaryCharges ?? []), ...(input.otherCharges ?? [])].some(charge => toCents(chargeAmount(charge.amount) ?? 0) !== 0);
+  if (pricedExtras) return undefined;
+
+  const money = (cents: number) => centsDollars(cents, input.currency);
+  const selection = selectLumpSumPoLine(input.poLines, dueCents, input.currency);
+  const retainageLabel = printable(input.retainage?.label) || 'Retainage';
+  const percent = printedPercent(input.retainage?.percent);
+  const count = input.lines.length;
+  const workText = `${count} work line${count === 1 ? '' : 's'}`;
+  const linesText = money(linesCents);
+  const retainedText = money(retainedCents);
+  const dueText = money(dueCents);
+  const percentCheck = percent != null && Math.abs(Math.round(linesCents * percent / 100) - retainedCents) > 1
+    ? ` ${formatPercent(percent)} of ${linesText} is ${money(Math.round(linesCents * percent / 100))}, not the printed retainage ${retainedText}; check the retainage against the PDF.`
+    : '';
+  const listed = input.lines.slice(0, LUMP_SUM_ROWS_LISTED).map((line, index) => `${index + 1}. "${breakdownLabel(line.description)}" ${money(lineTotalCents(line) ?? 0)}`);
+  const unlisted = input.lines.slice(LUMP_SUM_ROWS_LISTED);
+  const moreRow = unlisted.length
+    ? [`and ${unlisted.length} more work line${unlisted.length === 1 ? '' : 's'} totaling ${money(unlisted.reduce((total, line) => total + (lineTotalCents(line) ?? 0), 0))} (see the PDF)`]
+    : [];
+  const breakdown = ['Breakdown:', ...listed, ...moreRow, `"${retainageLabel}" -${retainedText}`, `Current payment due ${dueText}`].join('\n');
+  const amount = formatChargeDollars(dueCents / 100);
+  const poLineNote = selection.status === 'unpinned'
+    ? ` ${sentenceCase(selection.reason)}; check the PO line coding before approving.`
+    : selection.status === 'matched' && selection.consumed
+      ? ' The PO line for this pay application is already fully invoiced or closed; check whether this pay application was billed before approving.'
+      : '';
+  return {
+    applied: true,
+    noteLabel: PAY_APPLICATION_NOTE_LABEL,
+    line: {
+      description: `Pay application - current payment due (${workText} ${linesText} less "${retainageLabel}" ${retainedText})`,
+      quantity: 1,
+      unitCost: amount,
+      totalPrice: amount,
+      hasDiscount: null,
+      tableNumber: 1,
+    },
+    ...(selection.status === 'matched' ? { poLines: [selection.line] } : {}),
+    ...(selection.status === 'from_itemized' ? { lumpSum: { itemizedLines: input.lines } } : {}),
+    note: `The document prints no contract sum or completed-to-date total. Its ${workText} total ${linesText}, less "${retainageLabel}"${percent != null && !retainageLabel.includes('%') ? ` (${formatPercent(percent)})` : ''} ${retainedText} is ${dueText}, which is the current payment due. The invoice bills the current payment due, so it was submitted as one ${dueText} line instead of the ${workText}.${percentCheck}${poLineNote}\n${breakdown}`,
+    amountDueNote: `pay application, ${linesText} work less retainage`,
+    slackLines: [
+      `${workText} ${linesText}, less ${retainedText} retainage, ${dueText} current payment due (no contract sum printed). Submitted as one pay-application line, not the printed lines.`,
+      ...(poLineNote ? [poLineNote.trim()] : []),
+    ],
+  };
+}
+
+/** What the line merge returned for the work lines, as far as their PO line goes. */
+interface CodedLine {
+  purchaseOrderLineId?: string | null;
+}
+
+/**
+ * Settles the PO line of a lump-sum pay application with several PO lines: the work lines are coded exactly as they
+ * would have been, and when every one of them lands on the same PO line the lump-sum line is pinned to it. Work lines
+ * that split across PO lines, or link to none, leave the PO line to the line merge with a warning in the note.
+ */
+export async function resolveLumpSumPoLine(
+  plan: PartialPaymentPlan,
+  poLines: PurchaseOrderLine[] | undefined,
+  codeWorkLines: (lines: ExtractedInvoiceLine[], poLines: PurchaseOrderLine[]) => Promise<{ lines: CodedLine[] }>,
+  currency?: string
+): Promise<PartialPaymentPlan> {
+  if (!plan.applied || !plan.lumpSum || !poLines?.length) return plan;
+  const { lines } = await codeWorkLines(plan.lumpSum.itemizedLines, poLines);
+  const ids = new Set(lines.flatMap(line => (line.purchaseOrderLineId ? [line.purchaseOrderLineId] : [])));
+  const someUnlinked = lines.some(line => !line.purchaseOrderLineId);
+  const only = ids.size === 1 && !someUnlinked ? [...ids][0] : null;
+  const line = only ? poLines.find(candidate => candidate.purchaseOrderLineId === only) : undefined;
+  const rest: PartialPaymentPlan = { ...plan };
+  delete rest.lumpSum;
+  const dueCents = toCents(parseCanonicalChargeAmount(plan.line?.totalPrice) ?? 0);
+  const due = centsDollars(dueCents, currency);
+  const lineCents = line ? poLineAmountCents(line) : undefined;
+  if (line && lineCents != null && lineCents >= dueCents) {
+    const consumed = line.availableForInvoicing === false;
+    const consumedNote = consumed ? ' The PO line the work lines are coded to is already fully invoiced or closed; check whether this pay application was billed before approving.' : '';
+    return {
+      ...rest,
+      poLines: [line],
+      note: `${plan.note.replace('\nBreakdown:', `${consumedNote}\nBreakdown:`)}`,
+      slackLines: [...plan.slackLines, ...(consumedNote ? [consumedNote.trim()] : [])],
+    };
+  }
+  const reason = line
+    ? `the PO line the work lines were coded to ${lineCents != null ? `is ${centsDollars(lineCents, currency)}, less than` : 'has no readable amount to compare with'} the ${due} line, so the PO line was left to the line merge`
+    : ids.size > 1
+      ? `the work lines were coded to several PO lines, so no single PO line could be picked for the ${due} line and it was left to the line merge`
+      : ids.size === 1
+        ? `some work lines were coded to a PO line and some to none, so no single PO line could be picked for the ${due} line and it was left to the line merge`
+        : `the work lines were coded to no PO line, so no single PO line could be picked for the ${due} line and it was left to the line merge`;
+  const warning = ` ${sentenceCase(reason)}; check the PO line coding before approving.`;
+  return {
+    ...rest,
+    note: plan.note.replace('\nBreakdown:', `${warning}\nBreakdown:`),
+    slackLines: [...plan.slackLines, warning.trim()],
+  };
+}
+
 /**
  * A remaining-balance invoice prints the full contract or project total, but only what is left after earlier
  * payments is due. The submitted invoice must bill the amount due, so the printed lines are replaced by one line
@@ -783,7 +969,7 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   if (contractCents === dueCents && !(payApplication && settledCents === 0)) return undefined;
   // A pay application's lines can be one period's work, so its printed base (completed to date or contract sum) must be printed, not summed.
   if (payApplication && printedBase == null) {
-    return balanceNotApplied('the document prints no contract sum or completed-to-date total to reconcile the figures against', true);
+    return planRetainageLumpSum(input, { dueCents, linesCents, retainedCents, paidCents }) ?? balanceNotApplied(noBaseReason(input, { dueCents, linesCents, retainedCents, paidCents }), true);
   }
   const paymentsExplainGap = (settlementPrinted || payApplication) && contractCents - settledCents === dueCents;
   const emailAmount = parseCanonicalChargeAmount(input.emailBalanceDue?.amount);
