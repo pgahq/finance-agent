@@ -2231,6 +2231,12 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         const secondMonth = tiedInput({ poLines: gap, lines: row('Example Network Service - April and May 2026 retainer') });
         expect((await resolveBalancePoLineTie(planBalanceInvoice(secondMonth), secondMonth, codedTo('PL-G-4')))?.applied).toBe(false);
 
+        const twoYears = [line('PL-T-26', 'APRIL 2026 RETAINER'), line('PL-T-6', 'JUNE 2026 RETAINER'), { ...line('PL-T-25', 'APRIL 2025 RETAINER'), extendedAmount: 7000 }];
+        const sameMonthTwice = tiedInput({ poLines: twoYears, lines: row('Example Network Service - April 2025 and April 2026 retainer') });
+        expect((await resolveBalancePoLineTie(planBalanceInvoice(sameMonthTwice), sameMonthTwice, codedTo('PL-T-26')))?.applied).toBe(false);
+        const bareAndDated = tiedInput({ poLines: twoYears, lines: row('Example Network Service - April retainer, April 2026') });
+        expect((await resolveBalancePoLineTie(planBalanceInvoice(bareAndDated), bareAndDated, codedTo('PL-T-26')))?.applied).toBe(true);
+
         const undated = [line('PL-D-25', 'APRIL 2025'), line('PL-D-26', 'APRIL 2026'), line('PL-D-X', 'APRIL RETAINER')];
         const sameMonth = tiedInput({ poLines: undated, lines: row('Example Network Service - April 2025 retainer') });
         for (const picked of ['PL-D-25', 'PL-D-X']) {

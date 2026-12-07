@@ -1173,8 +1173,16 @@ function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine
   if (monthly && labelMonths.some(months => months.size === 0)) return false;
   const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
   const printedEvidence = [...new Set(printedLines.flatMap(line => [...evidence(line.description)]))];
-  // A row naming several billed months leaves the tie open even when only one of them has a tied PO line.
-  if (monthly && new Set(printedEvidence.map(printed => printed.split(' ')[0])).size > 1) return false;
+  // A row naming several billed periods leaves the tie open even when only one of them has a tied PO line.
+  // The same month in two explicit years is two billed periods; a bare month beside a dated one is one.
+  if (monthly) {
+    const years = new Map<string, Set<string>>();
+    for (const printed of printedEvidence) {
+      const [month, year] = printed.split(' ');
+      years.set(month, (years.get(month) ?? new Set()).add(year ?? ''));
+    }
+    if (years.size > 1 || [...years.values()].some(set => [...set].filter(Boolean).length > 1)) return false;
+  }
   const lineEvidence = monthly ? labelMonths : tied.map(line => lineWords(line.description));
   // A month with a year on both sides must agree on the year; a month without one matches that month in any year.
   const same = (a: string, b: string): boolean => {
