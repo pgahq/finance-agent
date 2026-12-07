@@ -2284,7 +2284,7 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
       'The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, '
       + 'so $1,400.00 is not itemized on any row. That amount was not added as a line. '
       + 'The rows add up to Labor $9,800.00 exactly, so the difference is likely in Equipment. '
-      + '"Discount" -$1,500.00 from the invoice totals was added as an invoice line. Confirm the $1,400.00 with the supplier before approving.'
+      + 'Confirm the $1,400.00 with the supplier before approving.'
     );
     expect(plan?.message).toBe(
       'Added "Discount" -$1,500.00 from the invoice totals as an invoice line so lines, freight, and tax equal the amount due less the $1,400.00 the supplier\'s summary bills without itemizing.'

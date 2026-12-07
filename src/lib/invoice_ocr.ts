@@ -250,9 +250,10 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
   const lines = result.extractedInvoiceLines ?? [];
   const summed = sumExtractedLineCents(lines);
   if (summed === undefined) return undefined;
-  // A summary that bills more than the rows itemize, and ties out to the amount due, is not a missing row: a second
-  // read must not be able to turn that unitemized amount into a billed line.
-  const itemized = removeRateOnlyRows(removeFreeRows(lines).rows).rows;
+  // A summary that bills more than the rows itemize, and ties out to the amount due, is not a missing row: the amount
+  // due gap it explains is never a reason to read again, so a second read cannot turn it into a billed line. A printed
+  // line-table subtotal that the rows fall short of still is, and only rows that close that subtotal are accepted.
+  const itemized = removeRateOnlyRows(removeFreeRows(lines).rows, { amountDue: result.extractedAmountDue, freight: result.extractedFreightAmount, tax: result.extractedTaxAmount }).rows;
   const summaryTieOut = planSummaryTieOut({
     categories: result.extractedSummaryCategories,
     charges: result.extractedSummaryCharges,
@@ -263,7 +264,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
     freightCleared: false,
     taxCleared: false,
   });
-  if (summaryTieOut?.unitemized) return undefined;
+  const summaryExplainsGap = Boolean(summaryTieOut?.unitemized);
   const printedTaxRows = mergePrintedTaxRows(result.extractedOtherCharges, result.extractedSummaryCharges);
   // A tax the printed rate and the amount due agree on is not a missing row, so it does not call for a second read.
   const rateTax = deriveTaxFromPrintedRate(
@@ -295,7 +296,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
   // Rows, freight, and tax that already reach the amount due leave nothing missing, whatever part of the table a
   // printed subtotal covers (an agreement subtotal can leave a fuel row out).
   if (amountDueGapCents(gapInput) === 0) return undefined;
-  const amountDueShortfall = amountDueShortfallCents(gapInput);
+  const amountDueShortfall = summaryExplainsGap ? undefined : amountDueShortfallCents(gapInput);
   const discountCounted = Boolean(gapInput.creditCents) && (amountDueGapCents({ ...gapInput, creditCents: 0 }) ?? 0) < 0;
   // A subtotal that already contains the freight is compared with the rows without it.
   const subtotalFreight = subtotalFreightCents({

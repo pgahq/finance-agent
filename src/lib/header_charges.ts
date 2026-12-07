@@ -1399,13 +1399,10 @@ export function planSummaryTieOut(input: {
     ? ` The rows add up to ${listCategories(tied)} exactly, so the difference is likely in ${untied.map(category => printable(category.label)).join(' and ')}.`
     : '';
 
-  const placedSentence = candidates.length
-    ? ` ${candidates.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals ${candidates.length > 1 ? 'were' : 'was'} added as ${candidates.length > 1 ? 'invoice lines' : 'an invoice line'}.`
-    : '';
   const unitemized: UnitemizedSummary = {
     cents: unitemizedCents,
     note: `The supplier's summary bills ${listCategories(categories)} (${centsDollars(summaryCents)}), but the rows printed on the invoice add up to ${centsDollars(lineCents)}, `
-      + `so ${centsDollars(unitemizedCents)} is not itemized on any row. That amount was not added as a line.${naming}${placedSentence}`
+      + `so ${centsDollars(unitemizedCents)} is not itemized on any row. That amount was not added as a line.${naming}`
       + ` Confirm the ${centsDollars(unitemizedCents)} with the supplier before approving.`,
   };
   const equalsClause = `so lines, freight, and tax equal the amount due less the ${centsDollars(unitemizedCents)} the supplier's summary bills without itemizing`;

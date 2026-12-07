@@ -424,7 +424,7 @@ async function processInvoice(
       : { rows: result.extractedInvoiceLines ?? [], removed: [] };
     if (freeRows.length) debug(`Free rows left off: ${freeRowsNote(freeRows)}`);
     const { rows: extractedRows, removed: rateOnlyRows } = canModifyInvoice && submitSupplierWID
-      ? removeRateOnlyRows(pricedRows)
+      ? removeRateOnlyRows(pricedRows, { amountDue: result.extractedAmountDue, freight: result.extractedFreightAmount, tax: result.extractedTaxAmount })
       : { rows: pricedRows, removed: [] };
     const rateOnlyRowsReview = rateOnlyRowsNote(rateOnlyRows);
     if (rateOnlyRowsReview) debug(`Rate-only rows left off: ${rateOnlyRowsReview}`);
@@ -1070,6 +1070,12 @@ async function processInvoice(
       poLineCount: poLines?.length,
       ...(chargeCheck.length || fallbacks.chargeReconciliationLabels?.length
         ? { chargeCheck: mergeAmountCheckMessages(chargeCheck, fallbacks.chargeReconciliationLabels ?? []) }
+        : {}),
+      ...(summaryCharges.unitemized || rateOnlyRowsReview
+        ? { lineReview: [
+          ...(summaryCharges.unitemized ? [`Supplier summary review: ${summaryCharges.unitemized.note}`] : []),
+          ...(rateOnlyRowsReview ? [`Rate-only rows review: ${rateOnlyRowsReview}`] : []),
+        ] }
         : {}),
       suggestedCostCenters: result.emailWorktags?.costCenter
         ? [{ name: result.emailWorktags.costCenter.name ?? result.emailWorktags.costCenter.extracted ?? '', code: result.emailWorktags.costCenter.code }]

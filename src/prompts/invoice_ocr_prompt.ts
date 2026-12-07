@@ -247,6 +247,8 @@ function parseSummaryCategories(raw: unknown): InvoiceOcrSummaryCategory[] {
   return categories;
 }
 
+const PLAIN_DOLLAR_AMOUNT = /^\$?\s*\d[\d,]*(?:\.\d{1,2})?$/;
+
 // Whitespace, case, currency symbols, commas, and a leading minus or parentheses do not make two printed rows differ.
 function summaryRowKey(label: string, amount: string): string {
   const credit = /^\s*(?:\$\s*)?[-\u2212(]/.test(amount) || /[-\u2212]\s*$/.test(amount);
@@ -266,8 +268,12 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     .filter(charge => charge.label.trim() && charge.amount.trim())
     .map(charge => ({ label: charge.label.trim(), amount: charge.amount.trim() }));
   const summaryCategories = parseSummaryCategories(extractedSummaryCategories);
-  const categoryKeys = new Set(summaryCategories.map(category => summaryRowKey(category.label, category.amount)));
   // A category row listed in both fields is one printed row; the totals-block field must not count it as a charge.
+  // That is only judged when every category amount is a plain positive dollar figure, so a category the tie-out will
+  // reject (an estimate, a percent, a signed amount) never removes a charge the exact-gap rule could still place.
+  const categoryKeys = new Set(summaryCategories.every(category => PLAIN_DOLLAR_AMOUNT.test(category.amount))
+    ? summaryCategories.map(category => summaryRowKey(category.label, category.amount))
+    : []);
   const summaryCharges = (extractedSummaryCharges ?? [])
     .filter(charge => charge.label.trim())
     .map(charge => ({ label: charge.label.trim(), amount: textOrNull(charge.amount)?.trim() ?? null }))

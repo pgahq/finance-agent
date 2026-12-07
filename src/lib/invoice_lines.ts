@@ -318,12 +318,26 @@ function printsPositiveUnitCost(row: ExtractedInvoiceLine): boolean {
   return (row.unitCost ? parseExtractedUnitCost(row.unitCost) ?? 0 : 0) > 0;
 }
 
+function rowsReachAmountDue(rows: ExtractedInvoiceLine[], header: { amountDue?: string | null; freight?: string | null; tax?: string | null }): boolean {
+  const amountDue = chargeAmount(header.amountDue);
+  if (amountDue == null) return false;
+  const amounts = rows.map(row => signedChargeLineAmount(row));
+  if (amounts.some(amount => amount == null)) return false;
+  const cents = amounts.reduce<number>((total, amount) => total + toCents(amount ?? 0), 0)
+    + toCents(chargeAmount(header.freight) ?? 0) + toCents(chargeAmount(header.tax) ?? 0);
+  return cents === toCents(amountDue);
+}
+
 /**
  * A rate printed on its own: the row has a unit cost but no extended amount in a table where nearly every other
  * priced row prints one (`Project Coordinator $500.00/day` with the days and amount cells blank). Quantity
- * times rate would invent an amount the supplier did not bill, so the row stays off the invoice.
+ * times rate would invent an amount the supplier did not bill, so the row stays off the invoice, unless the rows
+ * with it already add up to the amount due.
  */
-export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(rows: T[]): { rows: T[]; removed: T[] } {
+export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(
+  rows: T[],
+  header: { amountDue?: string | null; freight?: string | null; tax?: string | null } = {}
+): { rows: T[]; removed: T[] } {
   const tableOf = (row: T) => row.tableNumber;
   // A row with no table number cannot be judged against a table, so it stays.
   const rateOnlyCandidates = rows.filter(row => row.tableNumber != null
@@ -340,6 +354,9 @@ export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(rows: T[]): {
     return extended.length >= RATE_ONLY_MIN_EXTENDED_ROWS && extended.length / priced.length >= RATE_ONLY_MIN_EXTENDED_SHARE;
   });
   if (removed.length === 0 || removed.length === rows.length) return { rows, removed: [] };
+  // Quantity times rate that makes the invoice add up to the amount due to the cent is the supplier's billing, not an
+  // invented amount, so the row stays.
+  if (rowsReachAmountDue(rows, header)) return { rows, removed: [] };
   return { rows: rows.filter(row => !removed.includes(row)), removed };
 }
 

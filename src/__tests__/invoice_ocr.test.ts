@@ -477,6 +477,23 @@ describe('invoice OCR pass', () => {
         expect(result?.extractedSecondReadOutcome).toBeUndefined();
       });
 
+      it('still reads again when the summary ties out but a printed line-table subtotal shows the rows fall short, and asks about rows rather than the amount due', async () => {
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        const response = {
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedLineSubtotal: { label: 'Total Cost of Services', amount: '$15,900.00' },
+          extractedInvoiceLines: rows,
+        };
+        mockGetAiResponse.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
+
+        await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+        expect(mockGetAiResponse.mock.calls[1][0].messages[0].content[0].text).not.toContain('short of the amount due');
+      });
+
       it('reads the document once more and uses the second read when it matches the printed total', async () => {
         mockGetAiResponse.mockResolvedValueOnce(responseWith(productionRows)).mockResolvedValueOnce(responseWith(fullRows));
 
@@ -1636,11 +1653,21 @@ describe('invoice OCR pass', () => {
     it('treats equivalent spellings of a category row in the totals block as the same row', () => {
       const normalized = normalizeInvoiceOcrResult({
         ...ocrResponse,
-        extractedSummaryCategories: 'Equipment | $7,000.00\nCredit | ($100.00)',
-        extractedSummaryCharges: [{ label: '  EQUIPMENT ', amount: '$ 7000.00' }, { label: 'Credit', amount: '-$100.00' }, { label: 'Decoration', amount: '$5.00' }],
+        extractedSummaryCategories: 'Equipment | $7,000.00\nLabor | $9,800.00',
+        extractedSummaryCharges: [{ label: '  EQUIPMENT ', amount: '$ 7000.00' }, { label: 'Decoration', amount: '$5.00' }],
       });
 
       expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Decoration', amount: '$5.00' }]);
+    });
+
+    it('keeps every totals charge when a category amount is not a plain dollar figure, so the exact-gap rule can still place it', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $100.00 (estimate)\nLabor | $200.00',
+        extractedSummaryCharges: [{ label: 'Equipment', amount: '$100.00' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Equipment', amount: '$100.00' }]);
     });
 
     it('compares a category and a totals row by value, so $7,000 and $7,000.00 are the same row', () => {

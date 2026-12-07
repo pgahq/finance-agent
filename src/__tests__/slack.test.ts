@@ -1066,6 +1066,21 @@ describe('notifyEnrichmentResult', () => {
     expect(texts).not.toContain('*Coding split*');
   });
 
+  it('shows the line review notes on enrich success', async () => {
+    await notifyEnrichmentResult({
+      processingTime: 1500,
+      invoiceNumber: 'SUPIN-468509',
+      canModify: true,
+      supplier: { status: 'matching', resolvedName: 'Acme', isDefault: false },
+      extracted: {},
+      fallbacks: { defaultSupplier: false },
+      lineReview: ['Supplier summary review: The supplier\'s summary bills A & B.', 'Rate-only rows review: Row "X" prints a rate but no amount.'],
+    });
+    const texts = postedSlackBody(global.fetch as jest.Mock).blocks.map((block) => block.text?.text ?? '').join('\n');
+    expect(texts).toContain('*Line review*\n• Supplier summary review: The supplier\'s summary bills A &amp; B.');
+    expect(texts).toContain('• Rate-only rows review: Row "X" prints a rate but no amount.');
+  });
+
   it('shows the PO supplier and the email PO that replaced the invoice PO on enrich success', async () => {
     await notifyEnrichmentResult({
       processingTime: 1500,

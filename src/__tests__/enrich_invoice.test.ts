@@ -2183,6 +2183,11 @@ describe('enrich_invoice', () => {
     expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00)');
     expect(notes).not.toContain('Line subtotal review');
     expect(notes).not.toContain('Line total review');
+    const { notifyEnrichmentResult } = require('../lib/slack.js');
+    expect(notifyEnrichmentResult.mock.calls.at(-1)[0].lineReview).toEqual([
+      expect.stringMatching(/^Supplier summary review: The supplier's summary bills Labor/),
+      expect.stringMatching(/^Rate-only rows review: Row "Project Coordinator"/),
+    ]);
   });
 
   it('keeps a payroll Taxes row on the lines on update instead of header tax (fictional payroll recharge)', async () => {

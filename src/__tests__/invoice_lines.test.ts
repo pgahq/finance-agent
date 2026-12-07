@@ -4229,6 +4229,16 @@ describe('removeRateOnlyRows', () => {
     );
   });
 
+  it('keeps a row whose quantity times rate makes the invoice add up to the amount due, and drops one that does not', () => {
+    const small = [priced('Setup', 1, '$100.00', '$100.00'), priced('Labor', 1, '$100.00', '$100.00'), priced('Teardown', 1, '$100.00', '$100.00')];
+    const counted = { description: 'Rental', quantity: 2, unitCost: '$50.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
+    const header = { amountDue: '$400.00', freight: null, tax: null };
+
+    expect(removeRateOnlyRows([...small, counted], header)).toEqual({ rows: [...small, counted], removed: [] });
+    expect(removeRateOnlyRows([...small, { ...counted, quantity: null }], header).removed).toHaveLength(1);
+    expect(removeRateOnlyRows([...small, counted], { ...header, amountDue: '$450.00' }).removed).toEqual([counted]);
+  });
+
   it('judges each table on its own rows', () => {
     const otherTable = [{ ...rateOnly, tableNumber: 2 }, priced('Rate card hourly', 1, '$95.00', '', 2)];
 
