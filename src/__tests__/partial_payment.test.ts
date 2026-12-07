@@ -2198,6 +2198,24 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         expect(unresolved?.applied).toBe(false);
       });
 
+      it('reads months, not ordinary wording, and folds month abbreviations', async () => {
+        const line = (id: string, description: string) => ({ lineOrder: 1, purchaseOrderLineId: id, description, extendedAmount: 5000 }) as any;
+        const monthly = [line('PL-M-4', 'APRIL 2026 - Retainer'), line('PL-M-5', 'MAY 2026 - Premium retainer')];
+        const row = (description: string) => [{ ...tiedBalanceRows[0], description }];
+
+        const verb = tiedInput({ poLines: monthly, lines: row('Example Network Service - Installment, rates may vary') });
+        expect((await resolveBalancePoLineTie(planBalanceInvoice(verb), verb, codedTo('PL-M-5')))?.applied).toBe(false);
+
+        const abbreviated = tiedInput({ poLines: monthly, lines: row('Example Network Service - Apr retainer (premium rate)') });
+        expect((await resolveBalancePoLineTie(planBalanceInvoice(abbreviated), abbreviated, codedTo('PL-M-5')))?.applied).toBe(false);
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(abbreviated), abbreviated, codedTo('PL-M-4'));
+        expect(resolved?.applied).toBe(true);
+        expect(resolved?.poLines).toEqual([monthly[0]]);
+
+        const may = tiedInput({ poLines: monthly, lines: row('Example Network Service - May 2026 Installment') });
+        expect((await resolveBalancePoLineTie(planBalanceInvoice(may), may, codedTo('PL-M-5')))?.applied).toBe(true);
+      });
+
       it('ignores service windows and dates, which only the description can settle', async () => {
         const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
         const input = tiedInput({ poLines: windowed });

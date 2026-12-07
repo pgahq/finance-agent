@@ -1117,23 +1117,54 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   };
 }
 
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const MONTH_ALIASES: Record<string, string> = {
+  ...Object.fromEntries(MONTH_NAMES.map(month => [month, month])),
+  ...Object.fromEntries(MONTH_NAMES.map(month => [month.slice(0, 3), month])),
+  sept: 'september',
+};
+
 function lineWords(text: string | null | undefined): Set<string> {
   return new Set((normalizeLabel(text) ?? '').split(' ').filter(word => word.length > 1));
 }
 
 /**
+ * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so it counts only
+ * when it is capitalized and sits within two words of a number or another month ("May 2026", "April and May").
+ */
+function namedMonths(text: string | null | undefined): Set<string> {
+  const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
+  const months = new Set<string>();
+  tokens.forEach((token, index) => {
+    const month = MONTH_ALIASES[token.toLowerCase()];
+    if (!month) return;
+    if (month === 'may') {
+      const nearby = tokens.slice(Math.max(0, index - 2), index + 3).filter((_, offset) => offset !== Math.min(index, 2));
+      const capitalized = token[0] === token[0].toUpperCase();
+      if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
+    }
+    months.add(month);
+  });
+  return months;
+}
+
+/**
  * Whether the invoice's own text singles the coded PO line out from the other tied lines, consumed ones included. A
- * tied line is supported when a word of its description is printed on an invoice line and is not on every tied line
- * (a word all of them share, like the contract name or the year, says nothing). A month two lines share still counts
- * for both of them. The coded line must be the only supported one: a row that names two months, or a month that two
- * lines share, supports more than one line and the tie stays open, even when the other line is already invoiced. A
- * merge asked for the best match returns one line even when nothing tells the candidates apart, so a returned ID alone
- * is not enough. Dates are not used here: the extracted service date is only the last or end date of what is printed.
+ * tied line is supported when the invoice names evidence for it that is not on every tied line. When the tied lines
+ * are monthly, the evidence is the month the line and the invoice name (abbreviations folded, "may" the verb ignored),
+ * so ordinary wording cannot back a line; otherwise it is a word of the line's description printed on an invoice line
+ * (a word all tied lines share, like the contract name, says nothing). A month two lines share still counts for both.
+ * The coded line must be the only supported one: a row that names two months, or a month that two lines share,
+ * supports more than one line and the tie stays open, even when the other line is already invoiced. A merge asked for
+ * the best match returns one line even when nothing tells the candidates apart, so a returned ID alone is not enough.
+ * Dates are not used here: the extracted service date is only the last or end date of what is printed.
  */
 function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[]): boolean {
-  const printedWords = new Set(printedLines.flatMap(line => [...lineWords(line.description)]));
-  const wordSets = tied.map(line => lineWords(line.description));
-  const supported = tied.filter((_line, index) => [...wordSets[index]].some(word => printedWords.has(word) && wordSets.some(other => !other.has(word))));
+  const monthly = tied.some(line => namedMonths(line.description).size > 0);
+  const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
+  const printedEvidence = new Set(printedLines.flatMap(line => [...evidence(line.description)]));
+  const lineEvidence = tied.map(line => evidence(line.description));
+  const supported = tied.filter((_line, index) => [...lineEvidence[index]].some(word => printedEvidence.has(word) && lineEvidence.some(other => !other.has(word))));
   return supported.length === 1 && supported[0] === linked;
 }
 
