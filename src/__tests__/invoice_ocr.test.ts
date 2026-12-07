@@ -535,6 +535,21 @@ describe('invoice OCR pass', () => {
         });
       });
 
+      it('does not read again for a row marked N/C when the summary ties out', async () => {
+        const freeRow = { ...acmeStagingEquipmentRows[0], description: 'Courtesy Cable Cover', quantity: 1, unitCost: '', totalPrice: 'N/C' };
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows, freeRow].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        mockGetAiResponse.mockResolvedValueOnce({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedInvoiceLines: rows,
+        });
+
+        await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
+      });
+
       it('reads the document once more and uses the second read when it matches the printed total', async () => {
         mockGetAiResponse.mockResolvedValueOnce(responseWith(productionRows)).mockResolvedValueOnce(responseWith(fullRows));
 

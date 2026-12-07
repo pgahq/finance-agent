@@ -2347,6 +2347,14 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
     expect(plan?.unitemized?.note).not.toContain('exactly');
   });
 
+  it('does nothing when a row already carries a discount that the totals-block discount may include', () => {
+    const discounted = lines.map((line, index) => (index === 0 ? { ...line, lineDiscount: '10%' } : line));
+    const flagged = lines.map((line, index) => (index === 0 ? { ...line, hasDiscount: true } : line));
+
+    expect(planSummaryTieOut({ ...input, lines: discounted })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: flagged })).toBeUndefined();
+  });
+
   it('removes a totals row that repeats a category only once the categories are accepted', () => {
     const repeat = { label: ' EQUIPMENT ', amount: '$ 7000' };
     expect(planSummaryTieOut({ ...input, charges: [acmeStagingDiscount, repeat] })?.lines.map(line => line.description)).toEqual(['Discount']);

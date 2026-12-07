@@ -7,7 +7,7 @@ import { officeKind, toModelDocument } from './office_to_pdf.js';
 import type { PresignedAttachment } from './types.js';
 import { amountDueGapCents, amountDueShortfallCents, isRetainageHeldLabel, lineSubtotalShortfallCents, NOT_BILLED_WORDS, subtotalFreightCents, sumExtractedLineCents } from './partial_payment.js';
 import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, planSummaryTieOut, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
-import { chargeAmount, formatChargeDollars, normalizeLabel, removeRateOnlyRows } from './invoice_lines.js';
+import { chargeAmount, formatChargeDollars, normalizeLabel, removeFreeRows, removeRateOnlyRows } from './invoice_lines.js';
 import { applyStatementCurrentCharges } from './statement_balance.js';
 
 export interface InvoiceAttachmentRole {
@@ -247,9 +247,10 @@ interface MissingRowsPlan {
 }
 
 function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined {
-  // A rate printed with no amount is left off the invoice, so it is left out of the sums here too: its blank amount
-  // would otherwise make the rows unreadable and hide a real shortfall.
-  const lines = removeRateOnlyRows(result.extractedInvoiceLines ?? []).rows;
+  // A free row and a rate printed with no amount are left off the invoice, so they are left out of the sums here too:
+  // a blank or N/C amount would otherwise make the rows unreadable and hide a real shortfall or the summary tie-out.
+  const printedRows = result.extractedInvoiceLines ?? [];
+  const lines = removeRateOnlyRows(removeFreeRows(printedRows).rows).rows;
   const summed = sumExtractedLineCents(lines);
   if (summed === undefined) return undefined;
   // A summary that bills more than the rows itemize, and ties out to the amount due, is not a missing row: the amount
@@ -315,7 +316,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
     : lineSubtotalShortfallCents(lines, result.extractedLineSubtotal, subtotalFreight);
   if (amountDueShortfall === undefined && subtotalShortfall === undefined) return undefined;
 
-  const parts = [`A first read returned ${lines.length} rows totaling ${formatChargeDollars(summed / 100)}`];
+  const parts = [`A first read returned ${printedRows.length} rows totaling ${formatChargeDollars(summed / 100)}`];
   if (subtotalShortfall !== undefined && result.extractedLineSubtotal) {
     parts[0] += `, but the document prints ${result.extractedLineSubtotal.amount} as "${result.extractedLineSubtotal.label}"${subtotalFreight > 0 ? `, which includes ${formatChargeDollars(subtotalFreight / 100)} of freight` : ''}.`;
   } else {
