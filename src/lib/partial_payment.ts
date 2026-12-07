@@ -1132,7 +1132,7 @@ function lineWords(text: string | null | undefined): Set<string> {
  * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so in printed text
  * it counts only when it is capitalized and sits within two words of a number or another month ("May 2026", "April and
  * May"). A PO label is a short name, so a capitalized "MAY" there is the month. A month printed next to a year is
- * kept as "month year", also across a day ("April 30, 2026").
+ * kept as "month year", also across a day or day range ("April 30, 2026", "April 1-30, 2026").
  */
 function namedMonths(text: string | null | undefined, poLabel = false): Set<string> {
   const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
@@ -1146,8 +1146,10 @@ function namedMonths(text: string | null | undefined, poLabel = false): Set<stri
       if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
     }
     const isYear = (other: string | undefined): other is string => other !== undefined && /^20\d\d$/.test(other);
-    const afterDay = /^\d{1,2}$/.test(tokens[index + 1] ?? '') ? tokens[index + 2] : undefined;
-    const year = [tokens[index + 1], afterDay, tokens[index - 1]].find(isYear);
+    // A day or a run of days ("30", "1-30") can sit between the month and its year.
+    let next = index + 1;
+    while (next <= index + 3 && /^\d{1,2}$/.test(tokens[next] ?? '')) next += 1;
+    const year = [tokens[index + 1], tokens[next], tokens[index - 1]].find(isYear);
     months.add(year ? `${month} ${year}` : month);
   });
   return months;
@@ -1171,6 +1173,8 @@ function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine
   if (monthly && labelMonths.some(months => months.size === 0)) return false;
   const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
   const printedEvidence = [...new Set(printedLines.flatMap(line => [...evidence(line.description)]))];
+  // A row naming several billed months leaves the tie open even when only one of them has a tied PO line.
+  if (monthly && new Set(printedEvidence.map(printed => printed.split(' ')[0])).size > 1) return false;
   const lineEvidence = monthly ? labelMonths : tied.map(line => lineWords(line.description));
   // A month with a year on both sides must agree on the year; a month without one matches that month in any year.
   const same = (a: string, b: string): boolean => {
