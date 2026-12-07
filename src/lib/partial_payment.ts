@@ -1132,7 +1132,7 @@ function lineWords(text: string | null | undefined): Set<string> {
  * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so in printed text
  * it counts only when it is capitalized and sits within two words of a number or another month ("May 2026", "April and
  * May"). A PO label is a short name, so a capitalized "MAY" there is the month. A month printed next to a year is
- * kept as "month year".
+ * kept as "month year", also across a day ("April 30, 2026").
  */
 function namedMonths(text: string | null | undefined, poLabel = false): Set<string> {
   const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
@@ -1145,7 +1145,9 @@ function namedMonths(text: string | null | undefined, poLabel = false): Set<stri
       const capitalized = token[0] === token[0].toUpperCase();
       if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
     }
-    const year = [tokens[index + 1], tokens[index - 1]].find(other => other !== undefined && /^20\d\d$/.test(other));
+    const isYear = (other: string | undefined): other is string => other !== undefined && /^20\d\d$/.test(other);
+    const afterDay = /^\d{1,2}$/.test(tokens[index + 1] ?? '') ? tokens[index + 2] : undefined;
+    const year = [tokens[index + 1], afterDay, tokens[index - 1]].find(isYear);
     months.add(year ? `${month} ${year}` : month);
   });
   return months;
@@ -1177,8 +1179,10 @@ function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine
     const [monthB, yearB] = b.split(' ');
     return monthA === monthB && (!yearA || !yearB || yearA === yearB);
   };
+  // Monthly lines are supported by any matching month, undated labels included; counting only the words that tell lines
+  // apart would drop an undated label that matches every dated one and let a dated line win by default.
   const supported = tied.filter((_line, index) => [...lineEvidence[index]].some(word => (
-    printedEvidence.some(printed => same(printed, word)) && lineEvidence.some(other => ![...other].some(candidate => same(candidate, word)))
+    printedEvidence.some(printed => same(printed, word)) && (monthly || lineEvidence.some(other => ![...other].some(candidate => same(candidate, word))))
   )));
   return supported.length === 1 && supported[0] === linked;
 }
