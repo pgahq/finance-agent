@@ -2159,7 +2159,7 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         const input = tiedInput({ poLines: twins });
         const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-2'));
         expect(resolved?.applied).toBe(false);
-        expect(resolved?.note).toContain('the printed line matched the PO line "Network retainer", but nothing on the invoice (a service date or a distinguishing word in the description) singles it out from the other PO lines for that amount');
+        expect(resolved?.note).toContain('the printed line matched the PO line "Network retainer", but nothing on the invoice (a distinguishing word in the description) singles it out from the other PO lines for that amount');
       });
 
       it('does not take the picked line when its distinguishing word is not printed on the invoice', async () => {
@@ -2169,18 +2169,19 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         expect(resolved?.note).toContain('singles it out from the other PO lines for that amount');
       });
 
-      it('takes the picked line when the printed service date falls only in its service window', async () => {
-        const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
-        const input = tiedInput({ poLines: windowed, serviceDate: '2026-04-15' });
-        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-2'));
-        expect(resolved?.applied).toBe(true);
-        expect(resolved?.poLines).toEqual([windowed[1]]);
+      it('leaves the tie open when one printed row names two of the tied lines', async () => {
+        const input = tiedInput({ lines: [{ ...tiedBalanceRows[0], description: 'Example Network Service - April and May 2026 Installment' }] });
+        for (const picked of [TIED_APRIL_PO_LINE_ID, 'PL-TIE-5']) {
+          const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(picked));
+          expect(resolved?.applied).toBe(false);
+          expect(resolved?.note).toContain('singles it out from the other PO lines for that amount');
+        }
       });
 
-      it('does not take the picked line when the printed service date points at a different line', async () => {
+      it('ignores service windows and dates, which only the description can settle', async () => {
         const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
-        const input = tiedInput({ poLines: windowed, serviceDate: '2026-04-15' });
-        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-1'));
+        const input = tiedInput({ poLines: windowed });
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-2'));
         expect(resolved?.applied).toBe(false);
       });
     });

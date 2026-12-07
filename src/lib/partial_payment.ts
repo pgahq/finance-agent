@@ -536,8 +536,6 @@ export interface BalanceInvoiceInput {
   payrollInvoice?: boolean;
   /** The PO line the printed lines were matched to, which breaks a tie between several PO lines for the balance (`resolveBalancePoLineTie`). */
   linkedPoLineId?: string;
-  /** The service date the document prints (YYYY-MM-DD), which can single out one of several tied PO lines by its service window. */
-  serviceDate?: string | null;
 }
 
 const BALANCE_NOTE_LABEL = 'Balance invoice';
@@ -1123,30 +1121,21 @@ function lineWords(text: string | null | undefined): Set<string> {
   return new Set((normalizeLabel(text) ?? '').split(' ').filter(word => word.length > 1));
 }
 
-function serviceWindowCovers(line: PurchaseOrderLine, date: string): boolean | undefined {
-  const start = line.startDate?.slice(0, 10);
-  const end = line.endDate?.slice(0, 10);
-  if (!start && !end) return undefined;
-  return (!start || date >= start) && (!end || date <= end);
-}
-
 /**
- * Whether something on the invoice singles the coded PO line out from the other open tied lines: the printed service
- * date falls in its service window and no other tied line's, or a word of its description that no other tied line
- * has (the month, a site name) is printed on the invoice line. A merge asked for the best match returns one line even
- * when nothing tells the candidates apart, so a returned ID alone is not enough.
+ * Whether the invoice's own text singles the coded PO line out from the other open tied lines. Each tied line's
+ * distinguishing words are the ones no other open tied line has (the month, a site name); the invoice supports a line
+ * when one of its distinguishing words is printed on an invoice line. The coded line must be the only one supported:
+ * a row that names two months supports both and the tie stays open, and a row that names none supports none. A merge
+ * asked for the best match returns one line even when nothing tells the candidates apart, so a returned ID alone is
+ * not enough. Dates are not used here: the extracted service date is only the last or end date of what is printed.
  */
-function singlesOutTiedPoLine(linked: PurchaseOrderLine, tiedOpen: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[], serviceDate: string | null | undefined): boolean {
-  const date = serviceDate && /^\d{4}-\d{2}-\d{2}/.test(serviceDate) ? serviceDate.slice(0, 10) : undefined;
-  if (date) {
-    const covering = tiedOpen.filter(line => serviceWindowCovers(line, date) === true);
-    if (covering.length === 1) return covering[0] === linked;
-  }
-  const others = tiedOpen.filter(line => line !== linked);
-  const distinguishing = [...lineWords(linked.description)].filter(word => others.every(other => !lineWords(other.description).has(word)));
-  if (distinguishing.length === 0) return false;
+function singlesOutTiedPoLine(linked: PurchaseOrderLine, tiedOpen: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[]): boolean {
   const printedWords = new Set(printedLines.flatMap(line => [...lineWords(line.description)]));
-  return distinguishing.some(word => printedWords.has(word));
+  const supported = tiedOpen.filter(candidate => {
+    const others = tiedOpen.filter(other => other !== candidate);
+    return [...lineWords(candidate.description)].some(word => printedWords.has(word) && others.every(other => !lineWords(other.description).has(word)));
+  });
+  return supported.length === 1 && supported[0] === linked;
 }
 
 /**
@@ -1190,8 +1179,8 @@ export async function resolveBalancePoLineTie(
   const tied = only != null && poLineTie.candidateIds.includes(only);
   if (linked && tied && linked.availableForInvoicing !== false && input.linkedPoLineId == null) {
     const tiedOpen = input.poLines.filter(line => line.purchaseOrderLineId && poLineTie.candidateIds.includes(line.purchaseOrderLineId) && line.availableForInvoicing !== false);
-    if (!singlesOutTiedPoLine(linked, tiedOpen, input.lines, input.serviceDate)) {
-      return unresolved(`${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", but nothing on the invoice (a service date or a distinguishing word in the description) singles it out from the other PO lines for that amount`);
+    if (!singlesOutTiedPoLine(linked, tiedOpen, input.lines)) {
+      return unresolved(`${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", but nothing on the invoice (a distinguishing word in the description) singles it out from the other PO lines for that amount`);
     }
     return planBalanceInvoice({ ...input, linkedPoLineId: only }) ?? plan;
   }
