@@ -1896,16 +1896,24 @@ describe('resolveLumpSumPoLine', () => {
     expect(resolved.note).toContain('The PO line the work lines are coded to is already fully invoiced or closed; check whether this pay application was billed before approving.\nBreakdown:');
   });
 
+  it('leaves the PO line to the merge and warns when the coded PO line is smaller than the payment due', async () => {
+    const small = [payAppNoContractSumPoLines[0], { ...payAppNoContractSumPoLines[1], extendedAmount: 100000 }];
+    const resolved = await resolveLumpSumPoLine(plan(), small, coded('POL-SOUTH', 'POL-SOUTH', 'POL-SOUTH'));
+    expect(resolved.poLines).toBeUndefined();
+    expect(resolved.note).toContain('The PO line the work lines were coded to is $100,000.00, less than the $205,395.07 line, so the PO line was left to the line merge; check the PO line coding before approving.\nBreakdown:');
+    expect(resolved.slackLines).toHaveLength(2);
+  });
+
   it.each([
-    ['split across PO lines', ['POL-NORTH', 'POL-SOUTH', 'POL-NORTH'], 'several PO lines'],
-    ['linked to none', [null, null, null], 'no PO line'],
-    ['partly unlinked', ['POL-NORTH', null, 'POL-NORTH'], 'several PO lines'],
+    ['split across PO lines', ['POL-NORTH', 'POL-SOUTH', 'POL-NORTH'], 'The work lines were coded to several PO lines'],
+    ['linked to none', [null, null, null], 'The work lines were coded to no PO line'],
+    ['partly unlinked', ['POL-NORTH', null, 'POL-NORTH'], 'Some work lines were coded to a PO line and some to none'],
   ])('leaves the PO line to the merge and warns when the work lines are %s', async (_name, ids, words) => {
     const resolved = await resolveLumpSumPoLine(plan(), payAppNoContractSumPoLines, coded(...(ids as Array<string | null>)));
     expect(resolved.applied).toBe(true);
     expect(resolved.poLines).toBeUndefined();
     expect(resolved.lumpSum).toBeUndefined();
-    expect(resolved.note).toContain(`The work lines were coded to ${words}, so no single PO line could be picked for the $205,395.07 line and it was left to the line merge; check the PO line coding before approving.\nBreakdown:`);
+    expect(resolved.note).toContain(`${words}, so no single PO line could be picked for the $205,395.07 line and it was left to the line merge; check the PO line coding before approving.\nBreakdown:`);
     expect(resolved.slackLines).toHaveLength(2);
   });
 

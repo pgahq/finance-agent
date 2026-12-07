@@ -892,12 +892,16 @@ export async function resolveLumpSumPoLine(
 ): Promise<PartialPaymentPlan> {
   if (!plan.applied || !plan.lumpSum || !poLines?.length) return plan;
   const { lines } = await codeWorkLines(plan.lumpSum.itemizedLines, poLines);
-  const ids = new Set(lines.map(line => line.purchaseOrderLineId ?? null));
-  const only = ids.size === 1 ? [...ids][0] : null;
+  const ids = new Set(lines.flatMap(line => (line.purchaseOrderLineId ? [line.purchaseOrderLineId] : [])));
+  const someUnlinked = lines.some(line => !line.purchaseOrderLineId);
+  const only = ids.size === 1 && !someUnlinked ? [...ids][0] : null;
   const line = only ? poLines.find(candidate => candidate.purchaseOrderLineId === only) : undefined;
   const rest: PartialPaymentPlan = { ...plan };
   delete rest.lumpSum;
-  if (line) {
+  const dueCents = toCents(parseCanonicalChargeAmount(plan.line?.totalPrice) ?? 0);
+  const due = centsDollars(dueCents, currency);
+  const lineCents = line ? poLineAmountCents(line) : undefined;
+  if (line && (lineCents == null || lineCents >= dueCents)) {
     const consumed = line.availableForInvoicing === false;
     const consumedNote = consumed ? ' The PO line the work lines are coded to is already fully invoiced or closed; check whether this pay application was billed before approving.' : '';
     return {
@@ -907,7 +911,13 @@ export async function resolveLumpSumPoLine(
       slackLines: [...plan.slackLines, ...(consumedNote ? [consumedNote.trim()] : [])],
     };
   }
-  const reason = `the work lines were coded to ${ids.size > 1 ? 'several PO lines' : 'no PO line'}, so no single PO line could be picked for the ${centsDollars(toCents(parseCanonicalChargeAmount(plan.line?.totalPrice) ?? 0), currency)} line and it was left to the line merge`;
+  const reason = line
+    ? `the PO line the work lines were coded to is ${centsDollars(lineCents ?? 0, currency)}, less than the ${due} line, so the PO line was left to the line merge`
+    : ids.size > 1
+      ? `the work lines were coded to several PO lines, so no single PO line could be picked for the ${due} line and it was left to the line merge`
+      : ids.size === 1
+        ? `some work lines were coded to a PO line and some to none, so no single PO line could be picked for the ${due} line and it was left to the line merge`
+        : `the work lines were coded to no PO line, so no single PO line could be picked for the ${due} line and it was left to the line merge`;
   const warning = ` ${sentenceCase(reason)}; check the PO line coding before approving.`;
   return {
     ...rest,
