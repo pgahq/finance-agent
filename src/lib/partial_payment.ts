@@ -1129,16 +1129,17 @@ function lineWords(text: string | null | undefined): Set<string> {
 }
 
 /**
- * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so it counts only
- * when it is capitalized and sits within two words of a number or another month ("May 2026", "April and May").
+ * The months a description names, with abbreviations folded to the full name. "May" is also a verb, so in printed text
+ * it counts only when it is capitalized and sits within two words of a number or another month ("May 2026", "April and
+ * May"). A PO label is a short name, so a capitalized "MAY" there is the month.
  */
-function namedMonths(text: string | null | undefined): Set<string> {
+function namedMonths(text: string | null | undefined, poLabel = false): Set<string> {
   const tokens = (text ?? '').match(/[A-Za-z0-9]+/g) ?? [];
   const months = new Set<string>();
   tokens.forEach((token, index) => {
     const month = MONTH_ALIASES[token.toLowerCase()];
     if (!month) return;
-    if (month === 'may') {
+    if (month === 'may' && !(poLabel && token[0] === token[0].toUpperCase())) {
       const nearby = tokens.slice(Math.max(0, index - 2), index + 3).filter((_, offset) => offset !== Math.min(index, 2));
       const capitalized = token[0] === token[0].toUpperCase();
       if (!capitalized || !nearby.some(other => /^\d+$/.test(other) || (other.toLowerCase() !== 'may' && MONTH_ALIASES[other.toLowerCase()]))) return;
@@ -1160,10 +1161,13 @@ function namedMonths(text: string | null | undefined): Set<string> {
  * Dates are not used here: the extracted service date is only the last or end date of what is printed.
  */
 function singlesOutTiedPoLine(linked: PurchaseOrderLine, tied: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[]): boolean {
-  const monthly = tied.some(line => namedMonths(line.description).size > 0);
+  const labelMonths = tied.map(line => namedMonths(line.description, true));
+  const monthly = labelMonths.some(months => months.size > 0);
+  // A tied line whose period cannot be read could be the line the invoice bills, so the tie stays open.
+  if (monthly && labelMonths.some(months => months.size === 0)) return false;
   const evidence = (text: string | null | undefined): Set<string> => (monthly ? namedMonths(text) : lineWords(text));
   const printedEvidence = new Set(printedLines.flatMap(line => [...evidence(line.description)]));
-  const lineEvidence = tied.map(line => evidence(line.description));
+  const lineEvidence = monthly ? labelMonths : tied.map(line => lineWords(line.description));
   const supported = tied.filter((_line, index) => [...lineEvidence[index]].some(word => printedEvidence.has(word) && lineEvidence.some(other => !other.has(word))));
   return supported.length === 1 && supported[0] === linked;
 }
