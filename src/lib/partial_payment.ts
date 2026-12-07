@@ -901,7 +901,7 @@ export async function resolveLumpSumPoLine(
   const dueCents = toCents(parseCanonicalChargeAmount(plan.line?.totalPrice) ?? 0);
   const due = centsDollars(dueCents, currency);
   const lineCents = line ? poLineAmountCents(line) : undefined;
-  if (line && (lineCents == null || lineCents >= dueCents)) {
+  if (line && lineCents != null && lineCents >= dueCents) {
     const consumed = line.availableForInvoicing === false;
     const consumedNote = consumed ? ' The PO line the work lines are coded to is already fully invoiced or closed; check whether this pay application was billed before approving.' : '';
     return {
@@ -912,7 +912,7 @@ export async function resolveLumpSumPoLine(
     };
   }
   const reason = line
-    ? `the PO line the work lines were coded to is ${centsDollars(lineCents ?? 0, currency)}, less than the ${due} line, so the PO line was left to the line merge`
+    ? `the PO line the work lines were coded to ${lineCents != null ? `is ${centsDollars(lineCents, currency)}, less than` : 'has no readable amount to compare with'} the ${due} line, so the PO line was left to the line merge`
     : ids.size > 1
       ? `the work lines were coded to several PO lines, so no single PO line could be picked for the ${due} line and it was left to the line merge`
       : ids.size === 1

@@ -1904,6 +1904,13 @@ describe('resolveLumpSumPoLine', () => {
     expect(resolved.slackLines).toHaveLength(2);
   });
 
+  it('leaves the PO line to the merge and warns when the coded PO line has no readable amount', async () => {
+    const unreadable = [payAppNoContractSumPoLines[0], { ...payAppNoContractSumPoLines[1], extendedAmount: undefined, quantity: undefined, unitCost: undefined }];
+    const resolved = await resolveLumpSumPoLine(plan(), unreadable, coded('POL-SOUTH', 'POL-SOUTH', 'POL-SOUTH'));
+    expect(resolved.poLines).toBeUndefined();
+    expect(resolved.note).toContain('The PO line the work lines were coded to has no readable amount to compare with the $205,395.07 line, so the PO line was left to the line merge; check the PO line coding before approving.\nBreakdown:');
+  });
+
   it.each([
     ['split across PO lines', ['POL-NORTH', 'POL-SOUTH', 'POL-NORTH'], 'The work lines were coded to several PO lines'],
     ['linked to none', [null, null, null], 'The work lines were coded to no PO line'],
