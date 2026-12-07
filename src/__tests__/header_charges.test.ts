@@ -2353,6 +2353,9 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
 
     expect(planSummaryTieOut({ ...input, lines: discounted })).toBeUndefined();
     expect(planSummaryTieOut({ ...input, lines: flagged })).toBeUndefined();
+    for (const zero of ['0%', '$0.00', '-']) {
+      expect(planSummaryTieOut({ ...input, lines: lines.map((line, index) => (index === 0 ? { ...line, lineDiscount: zero } : line)) })?.unitemized?.cents).toBe(140000);
+    }
   });
 
   it('removes a totals row that repeats a category only once the categories are accepted', () => {

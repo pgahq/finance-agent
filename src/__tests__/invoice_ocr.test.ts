@@ -515,6 +515,15 @@ describe('invoice OCR pass', () => {
           expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
         });
 
+        it('keeps a free row with a blank amount out of the second read subtotal sum, so a real missed item still closes the gap', async () => {
+          const freeRow = toRows([{ ...acmeStagingEquipmentRows[0], description: 'Courtesy Cable Cover', quantity: 1, unitCost: '$0.00', totalPrice: '' }])[0];
+          mockGetAiResponse.mockResolvedValueOnce(response([...firstRows, freeRow])).mockResolvedValueOnce(response([...firstRows, freeRow, missed('Cable Ramps')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
+        });
+
         it('accepts a real row that shares a category label but has its own amount', async () => {
           mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Equipment')]));
 

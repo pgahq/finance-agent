@@ -1355,7 +1355,9 @@ export function planSummaryTieOut(input: {
   if (input.lines.some(line => !line.totalPrice?.trim()) || lineAmounts.some(amount => (amount ?? 0) < 0)) return undefined;
   // The categories are printed before discounts. A row that already carries a discount may be part of the totals-block
   // discount too, so the difference could be that discount and not unitemized goods.
-  if (input.lines.some(line => line.hasDiscount === true || line.lineDiscount?.trim())) return undefined;
+  // A zero figure ("0.00", "0%", "-") is an empty Discount column, not a discount.
+  const printsLineDiscount = (text?: string | null) => Boolean(text?.trim()) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
+  if (input.lines.some(line => line.hasDiscount === true || printsLineDiscount(line.lineDiscount))) return undefined;
   // A freight or tax row among the lines would be counted again beside the header amount.
   if (input.lines.some(line => isFreightOrHandlingLine(line.description) || isTaxChargeDescription(line.description))) return undefined;
 

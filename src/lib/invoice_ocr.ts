@@ -363,7 +363,7 @@ function secondReadClosesGap(
     if (sumExtractedLineCents(added) === plan.amountDueShortfall && added.every(row => (sumExtractedLineCents([row]) ?? -1) >= 0 && !isNonLineRowLabel(row.description, { lines: retriedRows }))) return true;
   }
   if (plan.subtotalShortfall !== undefined) {
-    const retriedCents = sumExtractedLineCents(removeRateOnlyRows(retriedRows).rows);
+    const retriedCents = sumExtractedLineCents(removeRateOnlyRows(removeFreeRows(retriedRows).rows).rows);
     return retriedCents !== undefined && retriedCents === plan.subtotalRowsCents && added.every(row => !isRetainageHeldLabel(row.description));
   }
   return false;
