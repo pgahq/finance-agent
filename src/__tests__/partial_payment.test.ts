@@ -1990,23 +1990,24 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       expect(plan.poLineTie).toBeUndefined();
       expect(plan.poLines).toEqual([april]);
       expect(plan.line).toEqual(expect.objectContaining({
+        pinnedPurchaseOrderLineId: TIED_APRIL_PO_LINE_ID,
         description: 'Example Network Service - April 2026 Installment: $6,200.00 less $1,200.00 Payments/Credits',
         quantity: 1,
         unitCost: '$5,000.00',
         totalPrice: '$5,000.00',
       }));
       expect(plan.note).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
-      expect(plan.note).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+      expect(plan.note).toContain('Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
       expect(plan.note).not.toContain('check before approving');
-      expect(plan.note.split('so the invoice was booked on the PO line').length).toBe(2);
-      expect(plan.slackLines).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+      expect(plan.note.split('was picked for the balance line').length).toBe(2);
+      expect(plan.slackLines).toContain('Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
     });
 
     it('names the printed subtotal when there are several printed lines', () => {
       const lines = [tiedBalanceRows[0], { ...tiedBalanceRows[0], description: 'Second row', totalPrice: '0.00', unitCost: '0.00' }];
       const plan = planBalanceInvoice(tiedInput({ lines, linkedPoLineId: TIED_APRIL_PO_LINE_ID }))!;
       expect(plan.line?.description).toBe('Subtotal: $6,200.00 less $1,200.00 Payments/Credits');
-      expect(plan.note).toContain('so the invoice was booked on the PO line the printed lines were matched to ("APRIL 2026 - Retainer").');
+      expect(plan.note).toContain('so the PO line the printed lines were matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
     });
 
     it('keeps the tie for an email-only balance signal (AP has not confirmed that trigger) and for a pay application', () => {
@@ -2050,7 +2051,8 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       const linked = planBalanceInvoice(finalBill({ linkedPoLineId: 'PL-FC-B' }))!;
       expect(linked.applied).toBe(true);
       expect(linked.poLines).toEqual([tiedLines[1]]);
-      const clause = 'booked on the PO line the printed lines were matched to ("Event block B")';
+      expect(linked.line).toEqual(expect.objectContaining({ pinnedPurchaseOrderLineId: 'PL-FC-B' }));
+      const clause = 'the PO line the printed lines were matched to ("Event block B") was picked for the balance line';
       expect(linked.note.split(clause)).toHaveLength(2);
       expect(linked.slackLines.filter(line => line.includes(clause))).toHaveLength(1);
     });
@@ -2145,6 +2147,42 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
         return { lines: [{ purchaseOrderLineId: TIED_APRIL_PO_LINE_ID }] };
       });
       await expect(resolveBalancePoLineTie(planBalanceInvoice(input), input, code, controller.signal)).rejects.toThrow();
+    });
+
+    describe('when the invoice does not single out the PO line the model picked', () => {
+      const twins = [
+        { lineOrder: 1, purchaseOrderLineId: 'PL-TW-1', description: 'Network retainer', extendedAmount: 5000 },
+        { lineOrder: 2, purchaseOrderLineId: 'PL-TW-2', description: 'Network retainer', extendedAmount: 5000 },
+      ] as any[];
+
+      it('does not take one of two indistinguishable open lines just because the model returned it', async () => {
+        const input = tiedInput({ poLines: twins });
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-2'));
+        expect(resolved?.applied).toBe(false);
+        expect(resolved?.note).toContain('the printed line matched the PO line "Network retainer", but nothing on the invoice (a service date or a distinguishing word in the description) singles it out from the other PO lines for that amount');
+      });
+
+      it('does not take the picked line when its distinguishing word is not printed on the invoice', async () => {
+        const input = tiedInput({ lines: [{ ...tiedBalanceRows[0], description: 'Example Network Service - Installment' }] });
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo(TIED_APRIL_PO_LINE_ID));
+        expect(resolved?.applied).toBe(false);
+        expect(resolved?.note).toContain('singles it out from the other PO lines for that amount');
+      });
+
+      it('takes the picked line when the printed service date falls only in its service window', async () => {
+        const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
+        const input = tiedInput({ poLines: windowed, serviceDate: '2026-04-15' });
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-2'));
+        expect(resolved?.applied).toBe(true);
+        expect(resolved?.poLines).toEqual([windowed[1]]);
+      });
+
+      it('does not take the picked line when the printed service date points at a different line', async () => {
+        const windowed = twins.map((line, index) => ({ ...line, startDate: index === 0 ? '2026-03-01' : '2026-04-01', endDate: index === 0 ? '2026-03-31' : '2026-04-30' }));
+        const input = tiedInput({ poLines: windowed, serviceDate: '2026-04-15' });
+        const resolved = await resolveBalancePoLineTie(planBalanceInvoice(input), input, codedTo('PL-TW-1'));
+        expect(resolved?.applied).toBe(false);
+      });
     });
 
     it('does not code anything for a plan that is not a tie', async () => {

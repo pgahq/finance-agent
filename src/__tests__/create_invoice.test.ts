@@ -4698,11 +4698,11 @@ describe('create_invoice', () => {
       expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 5000, purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })]);
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
-      expect(notes).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+      expect(notes).toContain('Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
       expect(notes).not.toContain('check before approving');
       expect(notes).not.toContain('Line total review');
       expect(slack.notifyResult.mock.calls[0][3].balanceInvoice).toContain(
-        'Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").'
+        'Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.'
       );
     });
 

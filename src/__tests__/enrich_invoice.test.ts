@@ -3047,7 +3047,7 @@ describe('enrich_invoice', () => {
     expect(params.finalLines).toEqual([expect.objectContaining({ extendedAmount: 5000 })]);
     const notes = params.buildNotes([]);
     expect(notes).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
-    expect(notes).toContain('Several PO lines are for $5,000.00, so the invoice was booked on the PO line the printed line was matched to ("APRIL 2026 - Retainer").');
+    expect(notes).toContain('Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
     expect(notes).not.toContain('Line total review');
   });
 

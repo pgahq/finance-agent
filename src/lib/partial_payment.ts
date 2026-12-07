@@ -536,6 +536,8 @@ export interface BalanceInvoiceInput {
   payrollInvoice?: boolean;
   /** The PO line the printed lines were matched to, which breaks a tie between several PO lines for the balance (`resolveBalancePoLineTie`). */
   linkedPoLineId?: string;
+  /** The service date the document prints (YYYY-MM-DD), which can single out one of several tied PO lines by its service window. */
+  serviceDate?: string | null;
 }
 
 const BALANCE_NOTE_LABEL = 'Balance invoice';
@@ -566,10 +568,15 @@ function balancePoLineNotApplied(selection: { reason: string; ambiguous?: boolea
   return candidateIds.length > 1 ? { ...plan, poLineTie: { candidateIds, reason: selection.reason } } : plan;
 }
 
+/** A tie-resolved balance line is pinned to its PO line, so a failed or empty second merge cannot leave it with no PO link. */
+function pinnedLink(selection: BalancePoSelection): { pinnedPurchaseOrderLineId?: string } {
+  return selection.status === 'matched' && selection.linked && selection.line.purchaseOrderLineId ? { pinnedPurchaseOrderLineId: selection.line.purchaseOrderLineId } : {};
+}
+
 /** What the note and Slack say when the PO line came from the line the printed lines matched, not from the amount alone. */
 function linkedPoLineClause(selection: BalancePoSelection, tiedReason: string, printedLineCount: number): string {
   if (selection.status !== 'matched' || !selection.linked) return '';
-  return ` ${sentenceCase(tiedReason)}, so the invoice was booked on the PO line the ${printedLineCount === 1 ? 'printed line was' : 'printed lines were'} matched to ("${printable(selection.line.description) || selection.line.purchaseOrderLineId}").`;
+  return ` ${sentenceCase(tiedReason)}, so the PO line the ${printedLineCount === 1 ? 'printed line was' : 'printed lines were'} matched to ("${printable(selection.line.description) || selection.line.purchaseOrderLineId}") was picked for the balance line.`;
 }
 
 /**
@@ -806,7 +813,7 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
-    line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
+    line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pinnedLink(selection as BalancePoSelection) },
     ...(selection.status === 'matched' ? { poLines: [selection.line] } : {}),
     ...(taxPrinted ? { headerTax: { amount: (taxCents / 100).toFixed(2), breakdown: taxBreakdown, ...(taxCents === 0 ? { cleared: true } : {}) } } : {}),
     note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The invoice bills the final balance, so it was submitted as one ${lineText} line (the amount due less ${[taxPrinted ? 'tax' : undefined, freightText ? 'freight' : undefined].filter(Boolean).join(' and ') || 'nothing'})${headerClause ? ` ${headerClause}` : ''} instead of the printed lines. No printed charge was dropped. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
@@ -1099,7 +1106,7 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
-    line: { description: linkedDescription ?? `${label} (balance due of ${contractText})`, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1 },
+    line: { description: linkedDescription ?? `${label} (balance due of ${contractText})`, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pinnedLink(balanceSelection) },
     ...poLines,
     note: `${basis} The invoice bills the balance due, so it was submitted as one ${dueText} line instead of the printed lines. The full line list is below and on the attached PDF.${poLineNote}${linkedClause}${overage.note}`,
     amountDueNote: `remaining balance of ${contractText}`,
@@ -1112,10 +1119,40 @@ export function planBalanceInvoice(input: BalanceInvoiceInput): PartialPaymentPl
   };
 }
 
+function lineWords(text: string | null | undefined): Set<string> {
+  return new Set((normalizeLabel(text) ?? '').split(' ').filter(word => word.length > 1));
+}
+
+function serviceWindowCovers(line: PurchaseOrderLine, date: string): boolean | undefined {
+  const start = line.startDate?.slice(0, 10);
+  const end = line.endDate?.slice(0, 10);
+  if (!start && !end) return undefined;
+  return (!start || date >= start) && (!end || date <= end);
+}
+
+/**
+ * Whether something on the invoice singles the coded PO line out from the other open tied lines: the printed service
+ * date falls in its service window and no other tied line's, or a word of its description that no other tied line
+ * has (the month, a site name) is printed on the invoice line. A merge asked for the best match returns one line even
+ * when nothing tells the candidates apart, so a returned ID alone is not enough.
+ */
+function singlesOutTiedPoLine(linked: PurchaseOrderLine, tiedOpen: PurchaseOrderLine[], printedLines: ExtractedInvoiceLine[], serviceDate: string | null | undefined): boolean {
+  const date = serviceDate && /^\d{4}-\d{2}-\d{2}/.test(serviceDate) ? serviceDate.slice(0, 10) : undefined;
+  if (date) {
+    const covering = tiedOpen.filter(line => serviceWindowCovers(line, date) === true);
+    if (covering.length === 1) return covering[0] === linked;
+  }
+  const others = tiedOpen.filter(line => line !== linked);
+  const distinguishing = [...lineWords(linked.description)].filter(word => others.every(other => !lineWords(other.description).has(word)));
+  if (distinguishing.length === 0) return false;
+  const printedWords = new Set(printedLines.flatMap(line => [...lineWords(line.description)]));
+  return distinguishing.some(word => printedWords.has(word));
+}
+
 /**
  * Settles a remaining-balance plan that was not applied only because several PO lines are for the balance (monthly
  * retainer lines, say). The printed lines are coded exactly as they would have been, and when every one of them
- * lands on the same one of the tied PO lines, and that line is still open, the plan is made again with that line as
+ * lands on the same one of the tied PO lines, that line is still open, and something on the invoice singles it out, the plan is made again with that line as
  * the tie-break, so the one balance line is booked on the PO line the invoice line belongs to. Anything else (the
  * lines split across PO lines, link to none, land on a line that is not tied, or land on a consumed line) leaves the
  * plan not applied, with what the coding did added to the reason: the line is never guessed.
@@ -1152,6 +1189,10 @@ export async function resolveBalancePoLineTie(
   const linked = only ? input.poLines.find(line => line.purchaseOrderLineId === only) : undefined;
   const tied = only != null && poLineTie.candidateIds.includes(only);
   if (linked && tied && linked.availableForInvoicing !== false && input.linkedPoLineId == null) {
+    const tiedOpen = input.poLines.filter(line => line.purchaseOrderLineId && poLineTie.candidateIds.includes(line.purchaseOrderLineId) && line.availableForInvoicing !== false);
+    if (!singlesOutTiedPoLine(linked, tiedOpen, input.lines, input.serviceDate)) {
+      return unresolved(`${printed} matched the PO line "${printable(linked.description) || linked.purchaseOrderLineId}", but nothing on the invoice (a service date or a distinguishing word in the description) singles it out from the other PO lines for that amount`);
+    }
     return planBalanceInvoice({ ...input, linkedPoLineId: only }) ?? plan;
   }
   const why = !linked

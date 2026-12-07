@@ -1506,6 +1506,7 @@ async function processInvoiceCluster(
       taxLabel: result.extractedTaxLabel,
       taxCleared,
       payrollInvoice: payrollTaxCharges.addedLines > 0 || isPayrollRechargeInvoice({ lines: result.extractedInvoiceLines ?? [], poLines }),
+      serviceDate: result.extractedServiceDate,
     };
     let balancePlan = depositPlan || chargeWithheld || freightAsLines ? undefined : planBalanceInvoice(balanceInput);
     // Several PO lines for the balance amount are a tie the amount cannot break; the PO line the printed lines match decides it.
