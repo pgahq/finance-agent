@@ -9,6 +9,7 @@ import {
   lineSubtotalShortfallCents,
   planBalanceInvoice,
   planPartialPayment,
+  resolveLumpSumPoLine,
   reviewAmountDueGapCents,
   secondReadRowsNote,
   subtotalFreightCents,
@@ -29,6 +30,13 @@ import { supin472322Header, supin472322PoLines, supin472322ProductionRows, supin
 import { summaryCreditCents } from '../lib/header_charges.js';
 import { supin472108Header, supin472108ProductionRows, supin472108Rows } from './fixtures/supin_472108.js';
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
+import {
+  payAppNoContractSumHeader,
+  payAppNoContractSumPoLines,
+  payAppNoContractSumRetainage,
+  payAppNoContractSumRows,
+  payAppNoContractSumSinglePoLine,
+} from './fixtures/pay_app_no_contract_sum.js';
 import { supin474922Header, supin474922Payments, supin474922PrintedHeader, supin474922PrintedRetainage, supin474922Retainage, supin474922Rows } from './fixtures/supin_474922.js';
 import {
   remainingBalanceAmbiguousPoLines,
@@ -1691,5 +1699,220 @@ describe('planBalanceInvoice with every printed charge and tax (final event bill
     const plan = planBalanceInvoice(finalBill({ poLines: [{ ...eventFinalBalancePoLine[0], extendedAmount: 20000 }] }))!;
     expect(plan.applied).toBe(false);
     expect(plan.note).toContain('is only $20,000.00, less than the $27,200.00 amount due');
+  });
+});
+
+describe('planBalanceInvoice for a pay application that prints retainage but no contract sum (SUPIN-479572)', () => {
+  const lumpSumInput = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => ({
+    priorPayments: null,
+    retainage: payAppNoContractSumRetainage,
+    emailBalanceDue: null,
+    lineSubtotal: null,
+    amountDue: payAppNoContractSumHeader.extractedAmountDue,
+    lines: payAppNoContractSumRows,
+    poLines: undefined,
+    ...overrides,
+  });
+
+  it('has work lines less the printed retainage that equal the amount due to the cent', () => {
+    expect(120534 + 500000 + 21000000 - 1081027).toBe(20539507);
+    expect(sumExtractedLineCents(payAppNoContractSumRows)).toBe(21620534);
+  });
+
+  it('books one lump-sum line for the payment due and lists the work lines and retainage in the note', () => {
+    const plan = planBalanceInvoice(lumpSumInput())!;
+
+    expect(plan.applied).toBe(true);
+    expect(plan.noteLabel).toBe('Pay application');
+    expect(plan.line).toEqual({
+      description: 'Pay application - current payment due (3 work lines $216,205.34 less "5% Retainage" $10,810.27)',
+      quantity: 1,
+      unitCost: '$205,395.07',
+      totalPrice: '$205,395.07',
+      hasDiscount: null,
+      tableNumber: 1,
+    });
+    expect(plan.note).toBe([
+      'The document prints no contract sum or completed-to-date total. Its 3 work lines total $216,205.34, less "5% Retainage" $10,810.27 is $205,395.07, which is the current payment due. The invoice bills the current payment due, so it was submitted as one $205,395.07 line instead of the 3 work lines.',
+      'Breakdown:',
+      '1. "Services - P1 SITE CLEARING AND GRADING" $1,205.34',
+      '2. "Services - P2 DRAINAGE SWALE INSTALL" $5,000.00',
+      '3. "Services - P3 BASE COURSE W/ GEOGRID" $210,000.00',
+      '"5% Retainage" -$10,810.27',
+      'Current payment due $205,395.07',
+    ].join('\n'));
+    expect(plan.amountDueNote).toBe('pay application, $216,205.34 work less retainage');
+    expect(plan.slackLines).toEqual(['3 work lines $216,205.34, less $10,810.27 retainage, $205,395.07 current payment due (no contract sum printed). Submitted as one pay-application line, not the printed lines.']);
+  });
+
+  it('never reads the progress percents under the work lines as discounts', () => {
+    expect(payAppNoContractSumRows.every(row => row.hasDiscount === true && row.lineDiscount)).toBe(true);
+    const plan = planBalanceInvoice(lumpSumInput())!;
+    expect(plan.applied).toBe(true);
+    expect(plan.note).not.toContain('-10%');
+    expect(plan.note).toContain('"Services - P3 BASE COURSE W/ GEOGRID" $210,000.00');
+  });
+
+  it('keeps a long work line name whole in the breakdown and caps the listed rows', () => {
+    const longName = 'Services - P2 GENERAL SITE PREPARATION (INCLUDING TREE REMOVAL AND HAULING OF DEBRIS)';
+    const rows = Array.from({ length: 22 }, (_, index) => ({ ...payAppNoContractSumRows[0], description: index === 0 ? longName : `Services - Phase ${index}`, totalPrice: '100.00' }));
+    const plan = planBalanceInvoice(lumpSumInput({ lines: rows, amountDue: '$2,189.99', retainage: { ...payAppNoContractSumRetainage, amount: '-10.01' } }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.note).toContain(`1. "${longName}" $100.00`);
+    expect(plan.note).toContain('20. "Services - Phase 19" $100.00\nand 2 more work lines totaling $200.00 (see the PDF)\n"5% Retainage" -$10.01');
+    expect(plan.note).not.toContain('21. ');
+  });
+
+  it.each([['-10,810.27'], ['($10,810.27)'], ['10,810.27'], ['$10,810.27']])('reads retainage printed as %s', (amount) => {
+    expect(planBalanceInvoice(lumpSumInput({ retainage: { ...payAppNoContractSumRetainage, amount } }))!.applied).toBe(true);
+  });
+
+  it('applies but cross-checks a printed percent that does not match the retainage', () => {
+    const plan = planBalanceInvoice(lumpSumInput({ retainage: { ...payAppNoContractSumRetainage, label: 'Retainage', percent: '10%' } }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.note).toContain('10% of $216,205.34 is $21,620.53, not the printed retainage $10,810.27; check the retainage against the PDF.');
+    expect(plan.note).toContain('less "Retainage" (10%) $10,810.27');
+  });
+
+  it('does not apply, and shows the arithmetic, when the figures are a cent apart', () => {
+    const plan = planBalanceInvoice(lumpSumInput({ retainage: { ...payAppNoContractSumRetainage, amount: '-10,810.28' } }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.line).toBeUndefined();
+    expect(plan.noteLabel).toBe('Pay application');
+    expect(plan.note).toContain('the document prints no contract sum or completed-to-date total to reconcile the figures against, and the 3 printed lines ($216,205.34) less $10,810.28 retainage is $205,395.06, not the current payment due $205,395.07, so the printed lines were submitted unchanged');
+  });
+
+  it.each([
+    ['previous payments are printed', { priorPayments: [{ label: 'Less previous payments', amount: '$1,000.00' }], amountDue: '$204,395.07' }],
+    ['freight is printed', { freightAmount: '$25.00', amountDue: '$205,420.07' }],
+    ['tax is printed', { taxAmount: '$10.00', amountDue: '$205,405.07' }],
+    ['a priced totals row is printed', { summaryCharges: [{ label: 'Admin fee', amount: '$25.00' }], amountDue: '$205,420.07' }],
+  ] as Array<[string, Partial<BalanceInvoiceInput>]>)('keeps the printed lines when %s', (_name, overrides) => {
+    const plan = planBalanceInvoice(lumpSumInput(overrides))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.line).toBeUndefined();
+  });
+
+  it('keeps the printed lines when a row has no readable total', () => {
+    expect(planBalanceInvoice(lumpSumInput({ lines: [...payAppNoContractSumRows, { ...payAppNoContractSumRows[0], totalPrice: null }] }))).toBeUndefined();
+  });
+
+  it('leaves a printed $0.00 retainage and an unlabeled row to the existing rules', () => {
+    expect(planBalanceInvoice(lumpSumInput({ retainage: { ...payAppNoContractSumRetainage, amount: '$0.00' } }))!.applied).toBe(false);
+    expect(planBalanceInvoice(lumpSumInput({ retainage: { ...payAppNoContractSumRetainage, label: 'Tax' } }))!.note).toContain('is not labeled as retainage held');
+  });
+
+  it('does nothing when the lines already equal the amount due', () => {
+    expect(planBalanceInvoice(lumpSumInput({ amountDue: '$216,205.34' }))).toBeUndefined();
+  });
+
+  it('keeps the contract-sum path when a completed-to-date total is printed, even if the lines tie', () => {
+    const plan = planBalanceInvoice(lumpSumInput({ lineSubtotal: { label: 'Total Completed and Stored to Date', amount: '$216,205.34' } }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.description).toBe('Pay application - current payment due (Total Completed and Stored to Date $216,205.34)');
+    expect(plan.lumpSum).toBeUndefined();
+  });
+
+  describe('PO line', () => {
+    const due = 20539507;
+    it('pins nothing and needs no PO line when the invoice has no PO lines', () => {
+      const plan = planBalanceInvoice(lumpSumInput())!;
+      expect(plan.poLines).toBeUndefined();
+      expect(plan.lumpSum).toBeUndefined();
+    });
+
+    it('pins the only PO line when it covers the payment due', () => {
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: payAppNoContractSumSinglePoLine }))!;
+      expect(plan.poLines).toEqual(payAppNoContractSumSinglePoLine);
+      expect(plan.lumpSum).toBeUndefined();
+      expect(plan.note).not.toContain('PO line');
+    });
+
+    it('pins the only PO line an AP note already narrowed the PO to, even when it is the second line', () => {
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: [payAppNoContractSumPoLines[1]] }))!;
+      expect(plan.poLines).toEqual([payAppNoContractSumPoLines[1]]);
+    });
+
+    it('pins a PO line equal to the payment due', () => {
+      const exact = { ...payAppNoContractSumPoLines[1], extendedAmount: due / 100 };
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: [payAppNoContractSumPoLines[0], exact] }))!;
+      expect(plan.poLines).toEqual([exact]);
+      expect(plan.lumpSum).toBeUndefined();
+    });
+
+    it('pins a consumed only line and warns', () => {
+      const consumed = { ...payAppNoContractSumSinglePoLine[0], availableForInvoicing: false };
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: [consumed] }))!;
+      expect(plan.poLines).toEqual([consumed]);
+      expect(plan.note).toContain('The PO line for this pay application is already fully invoiced or closed');
+      expect(plan.slackLines).toHaveLength(2);
+    });
+
+    it('leaves an only line that cannot cover the payment due to the merge and warns', () => {
+      const small = { ...payAppNoContractSumSinglePoLine[0], extendedAmount: 100000 };
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: [small] }))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.poLines).toBeUndefined();
+      expect(plan.lumpSum).toBeUndefined();
+      expect(plan.note).toContain("The PO's only line is $100,000.00, less than the $205,395.07 current payment due, so the PO line was left to the line merge; check the PO line coding before approving.");
+    });
+
+    it('defers the PO line to the work lines\' coding when several PO lines are open', () => {
+      const plan = planBalanceInvoice(lumpSumInput({ poLines: payAppNoContractSumPoLines }))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.poLines).toBeUndefined();
+      expect(plan.lumpSum?.itemizedLines).toEqual(payAppNoContractSumRows);
+    });
+  });
+});
+
+describe('resolveLumpSumPoLine', () => {
+  const plan = () => planBalanceInvoice({
+    priorPayments: null,
+    retainage: payAppNoContractSumRetainage,
+    emailBalanceDue: null,
+    lineSubtotal: null,
+    amountDue: payAppNoContractSumHeader.extractedAmountDue,
+    lines: payAppNoContractSumRows,
+    poLines: payAppNoContractSumPoLines,
+  })!;
+  const coded = (...ids: Array<string | null>) => jest.fn().mockResolvedValue({ lines: ids.map(purchaseOrderLineId => ({ purchaseOrderLineId })) });
+
+  it('pins the PO line every work line was coded to', async () => {
+    const code = coded('POL-SOUTH', 'POL-SOUTH', 'POL-SOUTH');
+    const resolved = await resolveLumpSumPoLine(plan(), payAppNoContractSumPoLines, code);
+
+    expect(code).toHaveBeenCalledWith(payAppNoContractSumRows, payAppNoContractSumPoLines);
+    expect(resolved.poLines).toEqual([payAppNoContractSumPoLines[1]]);
+    expect(resolved.lumpSum).toBeUndefined();
+    expect(resolved.note).toBe(plan().note);
+    expect(resolved.slackLines).toEqual(plan().slackLines);
+  });
+
+  it('warns when the pinned PO line is already fully invoiced or closed', async () => {
+    const consumed = [payAppNoContractSumPoLines[0], { ...payAppNoContractSumPoLines[1], availableForInvoicing: false }];
+    const resolved = await resolveLumpSumPoLine(plan(), consumed, coded('POL-SOUTH', 'POL-SOUTH', 'POL-SOUTH'));
+    expect(resolved.poLines).toEqual([consumed[1]]);
+    expect(resolved.note).toContain('The PO line the work lines are coded to is already fully invoiced or closed; check whether this pay application was billed before approving.\nBreakdown:');
+  });
+
+  it.each([
+    ['split across PO lines', ['POL-NORTH', 'POL-SOUTH', 'POL-NORTH'], 'several PO lines'],
+    ['linked to none', [null, null, null], 'no PO line'],
+    ['partly unlinked', ['POL-NORTH', null, 'POL-NORTH'], 'several PO lines'],
+  ])('leaves the PO line to the merge and warns when the work lines are %s', async (_name, ids, words) => {
+    const resolved = await resolveLumpSumPoLine(plan(), payAppNoContractSumPoLines, coded(...(ids as Array<string | null>)));
+    expect(resolved.applied).toBe(true);
+    expect(resolved.poLines).toBeUndefined();
+    expect(resolved.lumpSum).toBeUndefined();
+    expect(resolved.note).toContain(`The work lines were coded to ${words}, so no single PO line could be picked for the $205,395.07 line and it was left to the line merge; check the PO line coding before approving.\nBreakdown:`);
+    expect(resolved.slackLines).toHaveLength(2);
+  });
+
+  it('returns other plans untouched without coding anything', async () => {
+    const code = coded();
+    const noLumpSum = { ...plan(), lumpSum: undefined };
+    expect(await resolveLumpSumPoLine(noLumpSum, payAppNoContractSumPoLines, code)).toBe(noLumpSum);
+    expect(code).not.toHaveBeenCalled();
   });
 });

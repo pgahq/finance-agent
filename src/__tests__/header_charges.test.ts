@@ -8,6 +8,7 @@ import { chargeReconciliationMessages, prepareInvoiceCharges, reconcileSubmitted
 import { supin477515Detail, supin477515Header, supin477515Rows, supin477515Tax } from './fixtures/supin_477515.js';
 import { acmeCityTax, acmeHeader, acmeListRows, acmeListRowsWithAmounts, acmeNetRows } from './fixtures/line_discounts.js';
 import { cityTaxRefundCityTax, cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundRows, cityTaxRefundStateTax } from './fixtures/city_tax_and_refund.js';
+import { payAppNoContractSumHeader, payAppNoContractSumRetainage, payAppNoContractSumRows } from './fixtures/pay_app_no_contract_sum.js';
 import { supin477265CityTax, supin477265FlatFeeDescriptions, supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 
 // SUPIN-467011: two lines, Sales Tax $28.26, a printed EnvChg tax row of $17.00, amount due $387.76.
@@ -2080,6 +2081,20 @@ describe('applyPrintedLineDiscounts', () => {
 
   it('changes nothing when a deposit, payment, or retainage is printed', () => {
     expect(applyPrintedLineDiscounts(acmeListRows, { ...input, settlementPrinted: true }).lines).toBe(acmeListRows);
+  });
+
+  it('does not net the progress percents on pay application rows, with or without the retainage read', () => {
+    const settlementPrinted = hasPrintedSettlement({
+      extractedPartialPayment: null,
+      extractedPriorPayments: null,
+      extractedRetainage: payAppNoContractSumRetainage,
+      emailBalanceDue: null,
+    });
+    expect(settlementPrinted).toBe(true);
+    const input = { amountDue: payAppNoContractSumHeader.extractedAmountDue };
+
+    expect(applyPrintedLineDiscounts(payAppNoContractSumRows, { ...input, settlementPrinted }).lines).toBe(payAppNoContractSumRows);
+    expect(applyPrintedLineDiscounts(payAppNoContractSumRows, input).lines).toBe(payAppNoContractSumRows);
   });
 
   it('rounds a percentage discount to the cent, half up', () => {
