@@ -60,6 +60,7 @@ import {
   recordGeneratedInvoiceNumberInvoice,
   releaseConversationInvoiceClaim,
   reserveGeneratedInvoiceNumber,
+  findLikelyDuplicateOfGeneratedNumber,
   settleGeneratedInvoiceNumber,
   upsertConversationSupplierInvoice,
   type ConversationSupplierInvoice,
@@ -77,6 +78,7 @@ import {
   reimbursementCodingLine,
   reimbursementCodingNote,
   reimbursementNote,
+  invoiceDateWasReplaced,
   reimbursementSlackLines,
 } from './lib/reimbursement_packet.js';
 import { getCostCenterRelatedLobsByCodes, getCostCenterWorkdayIdsByCodes, getOrgWorktagKindsByIds } from './lib/database.js';
@@ -473,6 +475,8 @@ export interface CreateInvoiceRequest {
   latestMessageAt?: number;
   /** Newest `receivedAt` among files grouped into the conversation's other invoice clusters. */
   otherClustersLatestReceivedAt?: number;
+  /** How many invoice clusters (separate claims or invoices) the conversation's attachments were grouped into. */
+  clusterCount?: number;
   /** File names of older copies of a document left out of this cluster; reported in Slack only. */
   supersededFileNames?: string[];
   /** Cluster plan row this fanned-out record processes (`invoice_cluster_plans`). */
@@ -524,7 +528,7 @@ async function fanOutCluster(
   clusterFiles: CreateInvoiceAttachment[],
   shared: Pick<
     CreateInvoiceRequest,
-    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'supersededFileNames' | 'planId' | 'clusterIndex'
+    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex'
   >
 ): Promise<void> {
   if (!process.env.AWS_STACK_NAME) {
@@ -608,6 +612,7 @@ async function processNewInvoice(
     conversationPdf,
     latestMessageAt,
     otherClustersLatestReceivedAt,
+    clusterCount: requestClusterCount,
     supersededFileNames,
     planId: requestPlanId,
     clusterIndex: requestClusterIndex,
@@ -670,7 +675,7 @@ async function processNewInvoice(
         conversationId,
         clusterFiles.map((files) => files.map((file) => file.fileName))
       );
-      const shared = { emailContext, conversationId, intercomAppId, assigneeEmail, conversationCreatedAt, conversationPdf, latestMessageAt };
+      const shared = { emailContext, conversationId, intercomAppId, assigneeEmail, conversationCreatedAt, conversationPdf, latestMessageAt, clusterCount };
       const dispatches = await Promise.allSettled(
         clusterFiles.slice(1).map((files, offset) => {
           const otherLatest = othersLatest(offset + 1);
@@ -719,6 +724,7 @@ async function processNewInvoice(
         conversationPdf,
         latestMessageAt,
         otherClustersLatestReceivedAt: firstOtherClustersLatestReceivedAt,
+        clusterCount,
         supersededFileNames: firstSupersededFileNames,
         preloadedBuffers,
         plan: { planId, clusterIndex: 0 },
@@ -759,6 +765,7 @@ async function processNewInvoice(
       conversationPdf,
       latestMessageAt,
       otherClustersLatestReceivedAt,
+      ...(requestClusterCount != null ? { clusterCount: requestClusterCount } : {}),
       supersededFileNames,
       ...(clustered && requestPlanId && requestClusterIndex != null
         ? { plan: { planId: requestPlanId, clusterIndex: requestClusterIndex } }
@@ -780,6 +787,7 @@ async function processNewInvoice(
         assigneeEmail: attachment.assigneeEmail ?? assigneeEmail,
         conversationCreatedAt: attachment.conversationCreatedAt ?? conversationCreatedAt,
         conversationPdf,
+        clusterCount: attachments.length,
         startTime: Date.now(),
         clustered: false,
       }, abortSignal);
@@ -823,6 +831,7 @@ interface ClusterInvoiceInput {
   };
   latestMessageAt?: number;
   otherClustersLatestReceivedAt?: number;
+  clusterCount?: number;
   supersededFileNames?: string[];
   /** Buffers already downloaded for classification in this invocation, keyed by S3 key. */
   preloadedBuffers?: Map<string, Buffer>;
@@ -938,6 +947,7 @@ async function processInvoiceCluster(
     conversationPdf,
     latestMessageAt,
     otherClustersLatestReceivedAt,
+    clusterCount,
     supersededFileNames,
     preloadedBuffers,
     startTime,
@@ -1020,7 +1030,7 @@ async function processInvoiceCluster(
     const reimbursementDecision = await decideReimbursement(
       context.dbConnection,
       await readReimbursementPacket(processedAttachments, emailContext, abortSignal),
-      { defaultSupplierWid: DEFAULT_SUPPLIER_WID, emailContext, conversationCreatedAt }
+      { defaultSupplierWid: DEFAULT_SUPPLIER_WID, emailContext, conversationCreatedAt, ...(clusterCount != null ? { claimCount: clusterCount } : {}) }
     );
     if (reimbursementDecision.outcome === 'manual_entry') {
       debug('Reimbursement packet not booked', reimbursementDecision.manual);
@@ -1183,11 +1193,43 @@ async function processInvoiceCluster(
         break;
       }
     }
+    // A payment to a person must not be made twice. A re-exported copy of a claim already invoiced in this conversation
+    // has new bytes, so the reservation would give it a -2 suffix and Workday would accept a second draft. With the same
+    // amount (or an amount that cannot be compared) it is treated as a resend and left to AP.
+    const reservationCandidates = [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number));
+    const sameClaimHolder = reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId && reservationCandidates.length
+      ? await findLikelyDuplicateOfGeneratedNumber(context.dbConnection, {
+        conversationId,
+        supplierWid: submitSupplierWID ?? '',
+        candidates: reservationCandidates,
+        documentHash: generatedNumberDocumentHash,
+        amountDue: result.extractedAmountDue,
+      })
+      : undefined;
+    // An earlier invoice AP canceled is not a duplicate, so a copy sent after the cancellation is booked as usual.
+    const holderCanceled = sameClaimHolder?.workdayInvoiceWid
+      ? await getSupplierInvoiceEditability(context, sameClaimHolder.workdayInvoiceWid)
+        .then((editability) => editability.found && (editability.isCanceled || editability.status === 'Canceled'))
+      : false;
+    const likelyResend = holderCanceled ? undefined : sameClaimHolder;
+    if (reimbursement && likelyResend) {
+      debug('Reimbursement packet looks like a copy of a claim already invoiced; not booked', { conversationId, suppliersInvoiceNumber: likelyResend.assignedNumber });
+      await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+        attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+        ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+        reimbursementManualEntry: {
+          reason: `this packet looks like another copy of a claim already invoiced in this conversation under supplier invoice number ${likelyResend.assignedNumber} (same payee, same invoice date, and the same or an unreadable amount), so no second invoice was created. Check that invoice before entering this one`,
+          payeeName: reimbursement.payee.nameOnForm,
+          formAmount: reimbursement.amountLabel,
+        },
+      }, conversationId, intercomAppId));
+      return;
+    }
     const generatedNumberReservation = needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId && composedSuppliersInvoiceNumber.number
       ? await reserveGeneratedInvoiceNumber(context.dbConnection, {
         conversationId,
         supplierWid: submitSupplierWID ?? '',
-        candidates: [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number)),
+        candidates: reservationCandidates,
         documentHash: generatedNumberDocumentHash,
         amountDue: result.extractedAmountDue,
       })
@@ -1907,7 +1949,7 @@ async function processInvoiceCluster(
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -2279,6 +2321,7 @@ async function processInvoiceCluster(
           invoiceWID: existing.workdayInvoiceWid,
           invoiceNumber: existing.workdayInvoiceNumber,
           ...submittedSlackAmountCheck(updateOutcome.appliedFallbacks),
+          ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement, { replaced: invoiceDateWasReplaced(updateOutcome.appliedFallbacks) }) } : {}),
           appliedFallbacks: updateOutcome.appliedFallbacks.filter(f => !isAmountCheck(f)).map(f => purchaseOrderLineFallbackLabel(f.label)),
           ...(updateOutcome.priorFailures?.length ? { priorFailures: updateOutcome.priorFailures } : {}),
           ...(updateRegistrySyncFailed ? { registrySync: 'failed' } : {}),
@@ -2397,6 +2440,7 @@ async function processInvoiceCluster(
         ...(assigneeName ? { assigneeName } : {}),
       } : {}),
       ...submittedSlackAmountCheck(createOutcome.appliedFallbacks),
+      ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement, { replaced: invoiceDateWasReplaced(createOutcome.appliedFallbacks) }) } : {}),
       appliedFallbacks: createOutcome.appliedFallbacks.filter(f => !isAmountCheck(f)).map(f => purchaseOrderLineFallbackLabel(f.label)),
       ...(createOutcome.priorFailures?.length ? { priorFailures: createOutcome.priorFailures } : {}),
       ...(registrySyncFailed ? { registrySync: 'failed' } : {}),

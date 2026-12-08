@@ -38,6 +38,7 @@ import {
   reimbursementOcr,
   reimbursementSignalTier,
   reimbursementSlackLines,
+  invoiceDateWasReplaced,
   type AppliedReimbursement,
   type FormMathSummary,
   type ReimbursementPacket,
@@ -1567,6 +1568,22 @@ describe('a form whose date is blank but prints the event dates', () => {
       expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: 'NOVEMBER 3-6' }))).toBe('the event dates');
     });
 
+    it('disagree when one read finds a blank form date and the other finds a date it cannot read, in either order', () => {
+      const unreadable = { formDate: '11/?/2026', eventDatesText: blankDate.eventDatesText };
+      expect(packetDisagreement(packet(blankDate), packet(unreadable))).toBe('the form date');
+      expect(packetDisagreement(packet(unreadable), packet(blankDate))).toBe('the form date');
+      expect(packetDisagreement(packet({ ...blankDate, eventDatesText: null }), packet({ formDate: '11/?/2026' }))).toBe('the form date');
+    });
+
+    it('stop the packet in manual entry when a read sees a date the other read left blank', async () => {
+      for (const reads of [[blankDate, { ...blankDate, formDate: '11/?/2026' }], [{ ...blankDate, formDate: '11/?/2026' }, blankDate]]) {
+        aiResponse.mockReset().mockResolvedValueOnce(packet(reads[0])).mockResolvedValueOnce(packet(reads[1]));
+        const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+        const decision = await decideReimbursement(db as never, read);
+        expect(decision).toMatchObject({ outcome: 'manual_entry', manual: { reason: 'two reads of the packet disagreed on the form date' } });
+      }
+    });
+
     it('agree when neither finds event dates, and ignore the event dates once a form date exists', () => {
       expect(packetDisagreement(packet({ formDate: null }), packet({ formDate: null }))).toBeUndefined();
       expect(packetDisagreement(
@@ -1657,17 +1674,43 @@ describe('a form whose date is blank but prints the event dates', () => {
     });
 
     describe('with an AP note that states the invoice date', () => {
-      const note = (text: string) => ({ emailContext: { adminConversationParts: text } as never });
+      const note = (text: string, extra: Partial<Parameters<typeof decideReimbursement>[2]> = {}) => ({ emailContext: { adminConversationParts: text } as never, ...extra });
+      const stops = async (overrides: Partial<ReimbursementPacket>, options: Parameters<typeof decideReimbursement>[2]) => {
+        const decision = await decideReimbursement(db as never, packet(overrides), options);
+        if (decision.outcome !== 'manual_entry') throw new Error(`expected manual entry, got ${JSON.stringify(decision)}`);
+        return decision.manual.reason;
+      };
 
-      it('uses the noted date ahead of the event dates', async () => {
-        const reimbursement = await applied(blankDate, note('<p>Invoice date: 11/09/2026</p>'));
-        expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-09', invoiceDateSource: 'ap_note' });
-        expect(reimbursement).not.toHaveProperty('eventDatesText');
+      it('never overrides the last day of the event, so the same form keeps one number in every conversation', async () => {
+        const reimbursement = await applied(blankDate, note('<p>Invoice date: 11/06/2026</p>'));
+        expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-06', invoiceDateSource: 'event_end' });
+        expect((await applied(blankDate)).invoiceDate).toBe(reimbursement.invoiceDate);
       });
 
-      it('uses the noted date when the form prints no event dates either', async () => {
+      it('stops for AP when the note names a different date than the last day of the event', async () => {
+        const reason = await stops(blankDate, note('<p>Invoice date: 11/09/2026</p>'));
+        expect(reason).toContain('an AP note states the invoice date 2026-11-09');
+        expect(reason).toContain('is 2026-11-06, so the invoice date needs AP to decide');
+      });
+
+      it('uses the noted date only when the form prints no event dates', async () => {
         const reimbursement = await applied({ formDate: null, eventDatesText: null }, note('Please use Nov 9, 2026 as the invoice date.'));
         expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-09', invoiceDateSource: 'ap_note' });
+      });
+
+      it('uses the noted date when the conversation holds one claim, and stops when it holds several', async () => {
+        expect((await applied({ formDate: null, eventDatesText: null }, note('Invoice date: 11/09/2026', { claimCount: 1 }))).invoiceDateSource).toBe('ap_note');
+        const reason = await stops({ formDate: null, eventDatesText: null }, note('Invoice date: 11/09/2026', { claimCount: 2 }));
+        expect(reason).toContain('holds more than one claim, so it cannot be tied to this one');
+      });
+
+      it('gives each of two claims in one conversation its own event date, and stops the one the note does not fit', async () => {
+        const firstClaim = { formDate: null, eventDatesText: 'NOVEMBER 3-6, 2026' };
+        const secondClaim = { formDate: null, eventDatesText: 'DECEMBER 1-4, 2026' };
+        const options = note('Invoice date: 11/06/2026', { claimCount: 2 });
+        expect(await applied(firstClaim, options)).toMatchObject({ invoiceDate: '2026-11-06', invoiceDateSource: 'event_end' });
+        expect(await stops(secondClaim, options)).toContain('needs AP to decide');
+        expect((await applied(secondClaim, note('', { claimCount: 2 }))).invoiceDate).toBe('2026-12-04');
       });
 
       it('never outranks a date written on the form', async () => {
@@ -1675,12 +1718,16 @@ describe('a form whose date is blank but prints the event dates', () => {
         expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-10', invoiceDateSource: 'form' });
       });
 
-      it('stops when the notes state different invoice dates', async () => {
-        const decision = await decideReimbursement(db as never, packet(blankDate), note('Invoice date: 11/09/2026\nInvoice date: 11/10/2026'));
-        expect(decision).toMatchObject({
-          outcome: 'manual_entry',
-          manual: { reason: expect.stringContaining('AP notes state different invoice dates (2026-11-09, 2026-11-10)') },
-        });
+      it('stops when the notes state different invoice dates, whichever way they are separated', async () => {
+        for (const text of ['Invoice date: 11/09/2026\nInvoice date: 11/10/2026', 'Invoice date: 11/09/2026; invoice date: 11/10/2026']) {
+          expect(await stops(blankDate, note(text))).toContain('AP notes state different invoice dates (2026-11-09, 2026-11-10)');
+        }
+      });
+
+      it('stops when a note gives a range or a date it cannot read in full, instead of taking the first day', async () => {
+        for (const text of ['Invoice date: 11/06/2026\u201311/09/2026', 'Invoice date: Nov 6, 2026 to Nov 9, 2026', 'Invoice date: 11/06/2026 or 11-09-2026', 'Invoice date: Nov 6']) {
+          expect(await stops(blankDate, note(text))).toContain('an AP note states an invoice date that cannot be read as one date');
+        }
       });
 
       it('ignores a note that only mentions a date', async () => {
@@ -1706,7 +1753,7 @@ describe('a form whose date is blank but prints the event dates', () => {
       });
 
       it('does not apply to an AP-stated date or a form date', async () => {
-        expect((await applied(blankDate, { conversationCreatedAt: '2024-01-01', emailContext: { adminConversationParts: 'Invoice date: 11/09/2026' } as never })).invoiceDate).toBe('2026-11-09');
+        expect((await applied({ formDate: null, eventDatesText: null }, { conversationCreatedAt: '2024-01-01', emailContext: { adminConversationParts: 'Invoice date: 11/09/2026' } as never })).invoiceDate).toBe('2026-11-09');
         expect((await applied({ formDate: '11/10/2026' }, { conversationCreatedAt: '2024-01-01' })).invoiceDate).toBe('2026-11-10');
       });
 
@@ -1745,6 +1792,26 @@ describe('a form whose date is blank but prints the event dates', () => {
       expect(reimbursementNote(fromNote)).toContain('Invoice date: 2026-11-06 was set from an invoice date stated in an AP note on the conversation, because the form\'s date was blank.');
       expect(reimbursementNote(fromNote)).not.toContain('last day of the event');
       expect(reimbursementSlackLines(fromNote)).toContainEqual('Invoice date: 2026-11-06, stated in an AP note, because the form\'s date was blank');
+    });
+
+    it('says the date was tried but Workday replaced it when the invoice date fallback applied', () => {
+      const replaced = { replaced: true };
+      const note = reimbursementNote(base, replaced);
+      expect(note).toContain('Invoice date: 2026-11-06 was set to the last day of the event, because the reimbursement form\'s date was blank, but Workday did not accept it, so the invoice was submitted with the default invoice date instead.');
+      expect(note).toContain('The generated supplier invoice number was built from 2026-11-06.');
+      expect(note).not.toContain('The generated supplier invoice number uses this date.');
+      expect(reimbursementSlackLines(base, replaced)).toContainEqual(
+        'Invoice date: 2026-11-06, the last day of the event ("NOVEMBER 3-6, 2026"), was tried because the form\'s date was blank, but Workday did not accept it and the default invoice date was used'
+      );
+      const fromNote: AppliedReimbursement = { ...base, invoiceDateSource: 'ap_note', eventDatesText: undefined };
+      expect(reimbursementNote(fromNote, replaced)).toContain('but Workday did not accept it, so the invoice was submitted with the default invoice date instead.');
+      expect(reimbursementSlackLines(fromNote, replaced).join('\n')).toContain('was tried because the form\'s date was blank');
+    });
+
+    it('recognizes the invoice date fallback among the fallbacks Workday applied', () => {
+      expect(invoiceDateWasReplaced([{ field: 'supplier' }, { field: 'invoiceDate' }])).toBe(true);
+      expect(invoiceDateWasReplaced([{ field: 'dueDate' }])).toBe(false);
+      expect(invoiceDateWasReplaced(undefined)).toBe(false);
     });
 
     it('adds nothing when the date is the form\'s own', () => {

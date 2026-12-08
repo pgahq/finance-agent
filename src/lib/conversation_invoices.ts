@@ -169,6 +169,32 @@ export async function findGeneratedInvoicesForDocument(
   }));
 }
 
+/**
+ * Another document of this conversation and supplier that already holds one of the candidate numbers (or a -2, -3
+ * suffix of one) and could be the same claim: its amount due matches, or either amount is unknown. Read-only, so a
+ * caller that stops on it leaves no reservation behind. A re-export of a form has new bytes and so a new document
+ * hash; this is how a reimbursement tells such a copy from a different claim.
+ */
+export async function findLikelyDuplicateOfGeneratedNumber(
+  db: DatabaseConnection,
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null }
+): Promise<{ assignedNumber: string; workdayInvoiceWid: string | null } | undefined> {
+  const candidates = [...new Set(params.candidates.filter(Boolean))];
+  if (!candidates.length) return undefined;
+  const rows = (await db.query(
+    `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1 AND supplier_wid = $2 AND document_hash <> $3`,
+    [params.conversationId, params.supplierWid, params.documentHash]
+  )) as GeneratedInvoiceNumberRow[];
+  const amountDue = generatedNumberAmountKey(params.amountDue);
+  const holder = rows.find((row) =>
+    candidates.some((candidate) => row.assigned_number === candidate
+      || (row.assigned_number.startsWith(`${candidate}-`) && /^\d+$/.test(row.assigned_number.slice(candidate.length + 1))))
+    && (amountDue === null || row.amount_due == null || generatedNumberAmountKey(row.amount_due) === amountDue)
+  );
+  return holder ? { assignedNumber: holder.assigned_number, workdayInvoiceWid: holder.workday_invoice_wid ?? null } : undefined;
+}
+
 // A conversation has a handful of invoices, so this only bounds a runaway loop.
 const MAX_GENERATED_NUMBER_SUFFIX = 50;
 

@@ -25,7 +25,7 @@ const ISO_DATE = pattern(ISO);
 
 // A second date left over after the first expression was cut out means the text is a list or a mix, not one event.
 const STRAY_DATE = new RegExp(
-  String.raw`\b${MONTH}\s+\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+${MONTH}\b|\b\d{1,2}/\d{1,2}\b|\b\d{4}-\d{2}-\d{2}\b`,
+  String.raw`\b${MONTH}\s+\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+${MONTH}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|\b\d{1,2}/\d{1,2}\b|\b\d{4}-\d{2}-\d{2}\b`,
   'i'
 );
 
@@ -88,34 +88,66 @@ export function eventLastDayOf(text: string | null | undefined): string | null {
 
 const SINGLE_DATE_READERS = [NAMED_DATE, DAY_FIRST_DATE, NUMERIC_DATE, ISO_DATE] as const;
 
-function singleDateAtStart(text: string): string | null {
+function singleDateAtStart(text: string): { date: string; rest: string } | null {
   const source = normalized(text);
   for (const regex of SINGLE_DATE_READERS) {
     const match = source.match(regex);
     if (!match || match.index !== 0) continue;
     const reader = READERS.find(([candidate]) => candidate === regex);
-    return reader ? reader[1](match) : null;
+    const date = reader ? reader[1](match) : null;
+    return date ? { date, rest: source.slice(match[0].length) } : null;
   }
   return null;
 }
 
-const INVOICE_DATE_AFTER_LABEL = /\binvoice\s+date\b\s*(?:is|should\s+be|to\s+be|will\s+be|=|:|-|\u2013)?\s*(?:the\s+)?(.{1,40})/gi;
+const INVOICE_DATE_LABEL = /\binvoice\s+date\b/gi;
+const LABEL_FILLER = /^\s*(?:is|should\s+be|to\s+be|will\s+be|=|:|-|\u2013)?\s*(?:the\s+)?/i;
 const USE_AS_INVOICE_DATE = /\buse\s+(.{1,30}?)\s+as\s+the\s+invoice\s+date\b/gi;
+const STATEMENT_LIMIT = 100;
+const SNIPPET_LIMIT = 40;
+// What a statement that is meant as a date starts with, so a note that only mentions the label adds nothing.
+const DATE_LIKE_START = new RegExp(String.raw`^(?:${MONTH}\s+\d|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH}\b|\d{1,2}[/.-]\d|\d{4}-\d)`, 'i');
+const RANGE_CONTINUATION = new RegExp(String.raw`^\s*(?:[-\u2013\u2014\u2212]|to\b|through\b|thru\b|until\b)\s*\d`, 'i');
+
+export interface NoteInvoiceDates {
+  /** The distinct dates stated, in the order they appear. */
+  dates: string[];
+  /** Statements that start like a date but are a range, a date with another date beside it, or not fully readable. */
+  unclear: string[];
+}
 
 /**
- * The dates an AP note states for the invoice itself ("Invoice date: 11/6/2026", "use Nov 6, 2026 as the invoice
- * date"), in the order they appear, de-duplicated. Only a labeled date counts; a date that merely appears in a note
- * does not. A note that gives no readable date after the label ("the invoice date is blank") adds nothing.
+ * Reads one statement ("11/6/2026", "Nov 6, 2026 per Tiffany"). Only one complete date counts: a range, a second date
+ * in the same statement, or a date that cannot be read in full is unclear and must go to a person.
  */
-export function invoiceDatesStatedInNote(text: string | null | undefined): string[] {
-  const found = new Set<string>();
-  for (const line of (text ?? '').split('\n')) {
-    for (const regex of [INVOICE_DATE_AFTER_LABEL, USE_AS_INVOICE_DATE]) {
-      for (const match of line.matchAll(regex)) {
-        const date = singleDateAtStart(match[1]);
-        if (date) found.add(date);
-      }
-    }
+function readStatement(statement: string, found: NoteInvoiceDates): void {
+  const text = normalized(statement);
+  if (!DATE_LIKE_START.test(text)) return;
+  const read = singleDateAtStart(text);
+  if (read && !STRAY_DATE.test(read.rest) && !RANGE_CONTINUATION.test(read.rest)) {
+    if (!found.dates.includes(read.date)) found.dates.push(read.date);
+    return;
   }
-  return [...found];
+  found.unclear.push(text.slice(0, SNIPPET_LIMIT));
+}
+
+/**
+ * The invoice dates an AP note states for the invoice itself ("Invoice date: 11/6/2026", "use Nov 6, 2026 as the
+ * invoice date"). Each labeled statement is read on its own, up to the next label, so two labels with two dates give
+ * two dates. Only a labeled date counts; a date that merely appears in a note does not, and a note that gives no date
+ * after the label ("the invoice date is blank") adds nothing. A statement that is a range, holds a second date, or
+ * starts like a date that cannot be read in full is returned as unclear instead of being guessed.
+ */
+export function invoiceDatesStatedInNote(text: string | null | undefined): NoteInvoiceDates {
+  const found: NoteInvoiceDates = { dates: [], unclear: [] };
+  for (const line of (text ?? '').split('\n')) {
+    const labels = [...line.matchAll(INVOICE_DATE_LABEL)];
+    labels.forEach((label, index) => {
+      const start = (label.index ?? 0) + label[0].length;
+      const end = labels[index + 1]?.index ?? line.length;
+      readStatement(line.slice(start, end).slice(0, STATEMENT_LIMIT).replace(LABEL_FILLER, ''), found);
+    });
+    for (const match of line.matchAll(USE_AS_INVOICE_DATE)) readStatement(match[1], found);
+  }
+  return found;
 }

@@ -1,6 +1,7 @@
 import {
   acquireConversationInvoiceClaim,
   findGeneratedInvoicesForDocument,
+  findLikelyDuplicateOfGeneratedNumber,
   generatedNumberAmountKey,
   getConversationSupplierInvoice,
   recordGeneratedInvoiceNumberInvoice,
@@ -463,5 +464,45 @@ describe('generated number amount and other-supplier lookups', () => {
     await expect(findGeneratedInvoicesForDocument(db, { conversationId: '123', supplierWid: 'supplier-wid', documentHash: params.documentHash }))
       .resolves.toEqual([{ supplierWid: 'default-supplier', assignedNumber: 'ABCD031126', workdayInvoiceWid: 'invoice-wid' }]);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('supplier_wid <> $3'), ['123', params.documentHash, 'supplier-wid']);
+  });
+});
+
+describe('findLikelyDuplicateOfGeneratedNumber', () => {
+  const params = { conversationId: '123', supplierWid: 'wid-payee', candidates: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
+  const row = (assigned_number: string, amount_due: string | null, workday_invoice_wid: string | null = 'wid-1') => ({ assigned_number, amount_due, workday_invoice_wid });
+
+  it('reads only other documents of the same conversation and supplier', async () => {
+    const { db, query } = mockDb([]);
+    await findLikelyDuplicateOfGeneratedNumber(db, params);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('document_hash <> $3'), ['123', 'wid-payee', 'hash-new']);
+  });
+
+  it.each([
+    ['the same number and amount', row('MORG110626', '1000.00')],
+    ['a suffixed number with the same amount', row('MORG110626-2', '1000.00')],
+    ['the same number and an amount that was not stored', row('MORG110626', null)],
+  ])('finds %s', async (_name, held) => {
+    const { db } = mockDb([held]);
+    await expect(findLikelyDuplicateOfGeneratedNumber(db, params)).resolves.toEqual({ assignedNumber: held.assigned_number, workdayInvoiceWid: 'wid-1' });
+  });
+
+  it('finds the claim when this packet\'s amount cannot be read, because a resend cannot be ruled out', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00')]);
+    await expect(findLikelyDuplicateOfGeneratedNumber(db, { ...params, amountDue: null })).resolves.toMatchObject({ assignedNumber: 'MORG110626' });
+  });
+
+  it.each([
+    ['a different amount, which is another claim', [row('MORG110626', '250.00')]],
+    ['a different number', [row('MORG110726', '1000.00')]],
+    ['a number that only starts the same way', [row('MORG110626X', '1000.00'), row('MORG110626-A', '1000.00')]],
+    ['nothing', []],
+  ])('finds nothing for %s', async (_name, rows) => {
+    const { db } = mockDb(rows);
+    await expect(findLikelyDuplicateOfGeneratedNumber(db, params)).resolves.toBeUndefined();
+  });
+
+  it('checks every candidate number', async () => {
+    const { db } = mockDb([row('MORG110326', '1000.00')]);
+    await expect(findLikelyDuplicateOfGeneratedNumber(db, { ...params, candidates: ['MORG110626', 'MORG110326'] })).resolves.toMatchObject({ assignedNumber: 'MORG110326' });
   });
 });

@@ -38,6 +38,11 @@ describe('eventLastDayOf', () => {
     ['an impossible month', 'NOVEMBR 3-6, 2026'],
     ['a list of separate dates', 'NOVEMBER 3, 2026 and NOVEMBER 6, 2026, with a stop on NOVEMBER 9'],
     ['a second date after the range', 'NOVEMBER 3-6, 2026 (hotel check-in 11/2)'],
+    ['a hyphenated numeric date beside a range', 'November 3\u20136, 2026 or 11-09-2026'],
+    ['a hyphenated two-digit-year date beside a range', 'NOVEMBER 3-6, 2026 / 11-09-26'],
+    ['a dotted numeric date beside a range', 'NOVEMBER 3-6, 2026 and 09.11.2026'],
+    ['a slashed date beside a numeric range', '11/3/2026 - 11/6/2026 and 11-09-2026'],
+    ['a named date beside an ISO date', 'November 6, 2026 and 2026-11-09'],
     ['an end date with no year', 'NOVEMBER 3, 2026 - NOVEMBER 6'],
     ['no date at all', 'RED ROCK RESORT & SPA, LAS VEGAS, NV'],
     ['blank text', '   '],
@@ -60,8 +65,29 @@ describe('invoiceDatesStatedInNote', () => {
     ['Invoice Date - 2026-11-06', ['2026-11-06']],
     ['Invoice date: 11/6/2026\nUse Nov 6, 2026 as the invoice date', ['2026-11-06']],
     ['Invoice date: 11/6/2026\nInvoice date: 11/9/2026', ['2026-11-06', '2026-11-09']],
+    ['Invoice date: 11/06/2026; invoice date: 11/09/2026', ['2026-11-06', '2026-11-09']],
+    ['Invoice date: 11/06/2026 invoice date: 11/09/2026', ['2026-11-06', '2026-11-09']],
   ])('reads %s', (text, expected) => {
-    expect(invoiceDatesStatedInNote(text)).toEqual(expected);
+    expect(invoiceDatesStatedInNote(text)).toEqual({ dates: expected, unclear: [] });
+  });
+
+  it.each([
+    ['a numeric range', 'Invoice date: 11/06/2026\u201311/09/2026'],
+    ['a spaced range', 'Invoice date: 11/06/2026 - 11/09/2026'],
+    ['a named range', 'Invoice date: Nov 6, 2026 to Nov 9, 2026'],
+    ['a range of days', 'Invoice date: Nov 6-9, 2026'],
+    ['a range used as the date', 'Use 11/06/2026\u201311/09/2026 as the invoice date'],
+    ['a second date beside the first', 'Invoice date: 11/06/2026 or 11-09-2026'],
+    ['a date with no year', 'Invoice date: Nov 6'],
+    ['a day with no readable month', 'Invoice date: 11/6'],
+  ])('flags %s as unclear', (_name, text) => {
+    const stated = invoiceDatesStatedInNote(text);
+    expect(stated.dates).toEqual([]);
+    expect(stated.unclear).toHaveLength(1);
+  });
+
+  it('still reads a labeled date that is followed by an ordinary comment', () => {
+    expect(invoiceDatesStatedInNote('Invoice date: 11/06/2026 per Tiffany')).toEqual({ dates: ['2026-11-06'], unclear: [] });
   });
 
   it.each([
@@ -69,14 +95,13 @@ describe('invoiceDatesStatedInNote', () => {
     'Event was NOVEMBER 3-6, 2026',
     'Paid 11/6/2026',
     'Invoice date: soon',
-    'Invoice date: Nov 6',
     '',
   ])('finds nothing in %p', (text) => {
-    expect(invoiceDatesStatedInNote(text)).toEqual([]);
+    expect(invoiceDatesStatedInNote(text)).toEqual({ dates: [], unclear: [] });
   });
 
   it('finds nothing in missing text', () => {
-    expect(invoiceDatesStatedInNote(null)).toEqual([]);
-    expect(invoiceDatesStatedInNote(undefined)).toEqual([]);
+    expect(invoiceDatesStatedInNote(null)).toEqual({ dates: [], unclear: [] });
+    expect(invoiceDatesStatedInNote(undefined)).toEqual({ dates: [], unclear: [] });
   });
 });
