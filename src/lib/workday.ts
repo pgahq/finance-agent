@@ -3072,6 +3072,19 @@ export async function getSupplierInvoiceEditability(
   };
 }
 
+/**
+ * The supplier a saved supplier invoice is booked on, read from Workday: its WID, or undefined when the invoice or its
+ * supplier cannot be read. Used for registry rows saved before the booked supplier was recorded.
+ */
+export async function getSupplierInvoiceSupplierWid(
+  context: { workdayConfig: WorkdayConfig },
+  invoiceWorkdayID: string
+): Promise<string | undefined> {
+  if (!WORKDAY_WID_PATTERN.test(invoiceWorkdayID)) return undefined;
+  const data = await getSupplierInvoice(context, invoiceWorkdayID);
+  return extractIdsByType(data?.Supplier_Reference, 'WID')[0];
+}
+
 export interface InboundEmailData {
   emailFrom?: string;
   subject?: string;

@@ -84,6 +84,7 @@ jest.mock('../lib/workday.js', () => ({
   submitSupplierInvoiceUpdate: jest.fn().mockResolvedValue({ success: true, appliedFallbacks: [] }),
   getSupplierAcceptedCurrencies: jest.fn(),
   getSupplierInvoiceEditability: jest.fn(),
+  getSupplierInvoiceSupplierWid: jest.fn().mockResolvedValue('supplier-wid-1'),
   getSupplierInvoiceAdjustmentStatus: jest.fn().mockResolvedValue({ found: false, isCanceled: false }),
   lookupOriginalInvoice: jest.fn().mockResolvedValue({ status: 'not_found' }),
   summarizeSoapError: jest.fn((error: any) => ({ name: error?.name, message: error?.message, statusCode: error?.response?.statusCode })),
@@ -7969,7 +7970,7 @@ describe('create_invoice', () => {
           const modules = creditRequire();
           modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
           modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
-          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', supplierWid: 'another-supplier-wid' }));
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', supplierWid: 'another-supplier-wid', bookedSupplierWid: 'another-supplier-wid' }));
           modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
 
           await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
@@ -7993,6 +7994,48 @@ describe('create_invoice', () => {
 
           expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
           expect(modules.slack.notifyResult.mock.calls[0][3].skipReason).toContain('different supplier');
+        });
+
+        it('reads the supplier of an older row from Workday and does not call a PO-override invoice the credit\'s duplicate', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', supplierWid: 'supplier-wid-1', bookedSupplierWid: null }));
+          modules.workday.getSupplierInvoiceSupplierWid.mockResolvedValue('club-pro-wid');
+          modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.getSupplierInvoiceSupplierWid).toHaveBeenCalledWith(expect.anything(), wid);
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.slack.notifyResult.mock.calls[0][3].skipReason).toContain('different supplier');
+          expect(modules.slack.notifyResult.mock.calls[0][3].skipReason).not.toMatch(/cancel that invoice/i);
+        });
+
+        it('sends an older row whose Workday supplier cannot be read to review', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', bookedSupplierWid: null }));
+          modules.workday.getSupplierInvoiceSupplierWid.mockRejectedValue(new Error('Workday unavailable'));
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.slack.notifyResult.mock.calls[0][3]).toMatchObject({ skipped: true, needsManualReview: true });
+        });
+
+        it('still asks AP to cancel an older regular invoice booked on the same supplier as the credit', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', bookedSupplierWid: null }));
+          modules.workday.getSupplierInvoiceSupplierWid.mockResolvedValue('supplier-wid-1');
+          modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.slack.notifyResult.mock.calls[0][3].skipReason).toMatch(/cancel that invoice/i);
         });
 
         it('sends AP to review when the saved row has a supplier and this run books on the default supplier', async () => {
@@ -8950,6 +8993,39 @@ describe('create_invoice', () => {
         expect.anything(),
         expect.objectContaining({ supplierWid: 'supplier-wid-1' })
       );
+    });
+
+    it('records the supplier a resend update was booked on, including a PO supplier and a retry on the default supplier', async () => {
+      for (const [appliedFallbacks, expected] of [
+        [[], 'club-pro-wid'],
+        [[{ field: 'supplier', label: 'default supplier' }], ''],
+      ] as const) {
+        const { processor, workday, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
+        enableClustering(loadEnv);
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedPurchaseOrderNumber: 'PO-414373' });
+        workday.loadPurchaseOrder.mockResolvedValue({
+          documentNumber: 'PO-414373',
+          supplier: { workdayId: 'club-pro-wid', descriptor: 'CLUB PRO GOLF GROUP LLC' },
+          lines: [{ lineOrder: 1, purchaseOrderLineId: 'ITEM_ORDER_LINE-3-29143', purchaseOrderDocumentNumber: 'PO-414373', description: 'Cart' }],
+        });
+        registry.getConversationSupplierInvoice.mockResolvedValue(registeredInvoice());
+        workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+        workday.submitSupplierInvoiceUpdate.mockResolvedValue({ ...(await workday.submitSupplierInvoiceUpdate()), appliedFallbacks });
+
+        await processor({
+          data: [{
+            conversationId: '1234567890',
+            clustered: true,
+            attachments: [{ ...attachmentRequest('new-invoices/req-2/v2.pdf', 'v2.pdf'), receivedAt: 200 }],
+          }],
+        } as any);
+
+        expect(registry.upsertConversationSupplierInvoice).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ bookedSupplierWid: expected })
+        );
+      }
     });
 
     it('keeps the registered real supplier when a resend only resolves to the default supplier', async () => {

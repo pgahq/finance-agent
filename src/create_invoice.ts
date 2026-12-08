@@ -179,6 +179,7 @@ import {
   getSupplierAcceptedCurrencies,
   getSupplierInvoiceAdjustmentStatus,
   getSupplierInvoiceEditability,
+  getSupplierInvoiceSupplierWid,
   isPurchaseOrderClosedForInvoicing,
   isPurchaseOrderLineFallback,
   loadPurchaseOrder,
@@ -986,6 +987,8 @@ async function resolveCreditMemoOriginal(options: {
 }
 
 /** Whether the document the registry holds for this credit memo is still live, and what to tell AP when it is. */
+const isSupplierFallback = (fallback: { field?: string }) => fallback.field === 'supplier';
+
 async function priorCreditMemoDocument(
   context: ProcessingContext,
   existing: ConversationSupplierInvoice
@@ -2279,7 +2282,19 @@ async function processInvoiceCluster(
         }, conversationId, intercomAppId));
       };
 
-      if (existing && creditDocument && differentSupplierRow(existing)) {
+      // A row saved before the booked supplier was recorded is read from the Workday invoice; a supplier that cannot be
+      // read counts as different, so AP is asked to look and no document is called a duplicate of this one.
+      const savedDocumentSupplier = async (row: ConversationSupplierInvoice): Promise<string | null | undefined> => {
+        if (row.bookedSupplierWid != null || row.documentKind !== 'invoice') return rowBookedSupplier(row);
+        try {
+          const wid = await getSupplierInvoiceSupplierWid(context, row.workdayInvoiceWid);
+          return wid === undefined ? undefined : isRealSupplier(wid) ? wid : null;
+        } catch (error) {
+          debug('Could not read the supplier of the saved invoice:', summarizeSoapError(error));
+          return undefined;
+        }
+      };
+      if (existing && creditDocument && await savedDocumentSupplier(existing) !== (bookedSupplierWID ?? null)) {
         // Another supplier's document under the same number: neither side may be treated as the other's duplicate or
         // replacement, and AP is not told to cancel either one.
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
@@ -2425,7 +2440,9 @@ async function processInvoiceCluster(
             workdayInvoiceWid: existing.workdayInvoiceWid,
             workdayInvoiceNumber: existing.workdayInvoiceNumber,
             lastProcessedReceivedAt: clusterReceivedAt ?? existing.lastProcessedReceivedAt,
-            bookedSupplierWid: isRealSupplier(updateSupplierWID) ? updateSupplierWID : existing.bookedSupplierWid ?? null,
+            bookedSupplierWid: updateOutcome.appliedFallbacks.some(isSupplierFallback)
+              ? ''
+              : isRealSupplier(updateSupplierWID) ? updateSupplierWID : existing.bookedSupplierWid ?? null,
           });
         } catch (error) {
           debug('Failed to update conversation invoice registry after update:', error);
@@ -2577,7 +2594,7 @@ async function processInvoiceCluster(
             conversationId,
             supplierInvoiceNumber: registryNumber,
             supplierWid: resolvedSupplierWID ?? null,
-            bookedSupplierWid: createOutcome.appliedFallbacks.some((fallback) => fallback.field === 'supplier') ? '' : bookedSupplierWID ?? '',
+            bookedSupplierWid: createOutcome.appliedFallbacks.some(isSupplierFallback) ? '' : bookedSupplierWID ?? '',
             workdayInvoiceWid: createOutcome.invoiceWID,
             workdayInvoiceNumber: createOutcome.invoiceNumber ?? null,
             lastProcessedReceivedAt: clusterReceivedAt ?? null,
