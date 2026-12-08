@@ -624,6 +624,49 @@ describe('create_invoice', () => {
         expect(reimbursementPacket.decideReimbursement.mock.calls[0][2]).not.toHaveProperty('claimCount');
       });
 
+      describe('the identity of a grouped packet', () => {
+        const hashOfPacket = async (files: Array<[string, string]>, formFileName: string | null) => {
+          const { processor, registry, reimbursementPacket, loadEnv, s3 } = setup();
+          loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+          reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement', formFileName });
+          s3.getBinaryFromS3.mockImplementation(async (_config: unknown, key: string) => Buffer.from(`bytes:${key}`));
+          await processor({
+            data: [{
+              conversationId: '1234567890',
+              clustered: true,
+              emailContext: reimbursementRequest.emailContext,
+              attachments: files.map(([key, name]) => ({ ...attachmentRequest(key, name), emailContext: reimbursementRequest.emailContext })),
+            }],
+          } as any);
+          return registry.reserveGeneratedInvoiceNumber.mock.calls[0][1].documentHash as string;
+        };
+
+        it('uses the form file, so a backup that changed between resends is still the same packet', async () => {
+          const first = await hashOfPacket([['k/folio-a.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']], '2-form.pdf');
+          const resent = await hashOfPacket([['k/folio-b.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']], '2-form.pdf');
+          expect(resent).toBe(first);
+        });
+
+        it('does not tie two different forms that share the first attachment', async () => {
+          const first = await hashOfPacket([['k/folio.pdf', 'folio.pdf'], ['k/form-a.pdf', 'form.pdf']], '2-form.pdf');
+          const other = await hashOfPacket([['k/folio.pdf', 'folio.pdf'], ['k/form-b.pdf', 'form.pdf']], '2-form.pdf');
+          expect(other).not.toBe(first);
+        });
+
+        it.each([
+          ['names no file', null],
+          ['names a file that is not in the packet', '9-missing.pdf'],
+        ])('uses the whole attachment set when the read %s, so only an identical packet matches', async (_name, formFileName) => {
+          const first = await hashOfPacket([['k/folio.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']], formFileName);
+          const identical = await hashOfPacket([['k/folio.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']], formFileName);
+          const changedBackup = await hashOfPacket([['k/folio-b.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']], formFileName);
+          const sharedFirstFile = await hashOfPacket([['k/folio.pdf', 'folio.pdf'], ['k/form-b.pdf', 'form.pdf']], formFileName);
+          expect(identical).toBe(first);
+          expect(changedBackup).not.toBe(first);
+          expect(sharedFirstFile).not.toBe(first);
+        });
+      });
+
       const slackReason = (slack: { notifyResult: { mock: { calls: unknown[][] } } }) =>
         (slack.notifyResult.mock.calls.find((call) => call[1] === 'success')?.[3] as { reimbursementManualEntry?: { reason: string } } | undefined)?.reimbursementManualEntry?.reason;
 

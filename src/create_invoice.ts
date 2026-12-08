@@ -81,6 +81,7 @@ import {
   reimbursementCodingNote,
   reimbursementNote,
   reimbursementEventDay,
+  reimbursementFormFileIndex,
   invoiceDateWasReplaced,
   reimbursementSlackLines,
 } from './lib/reimbursement_packet.js';
@@ -1120,9 +1121,10 @@ async function processInvoiceCluster(
     // otherwise use Default OCR Company.
     const stubInvoice: WorkdayInvoice = {};
     // A reimbursement packet pays the person the form names, so the folio inside it is never read as a supplier invoice.
+    const reimbursementRead = await readReimbursementPacket(processedAttachments, emailContext, abortSignal);
     const reimbursementDecision = await decideReimbursement(
       context.dbConnection,
-      await readReimbursementPacket(processedAttachments, emailContext, abortSignal),
+      reimbursementRead,
       { defaultSupplierWid: DEFAULT_SUPPLIER_WID, emailContext, conversationCreatedAt, ...(clusterCount != null ? { claimCount: clusterCount } : {}) }
     );
     if (reimbursementDecision.outcome === 'manual_entry') {
@@ -1265,7 +1267,16 @@ async function processInvoiceCluster(
     // A number the agent made up is reserved per source document within the conversation, early in the run so a
     // sibling invoice that generates the same number sees it: the first takes the supplier plus invoice date, a
     // sibling takes the supplier plus service date, then -2, -3 ... A re-trigger of the same document keeps its number.
-    const generatedNumberDocumentHash = createHash('sha256').update(buffer).digest('hex');
+    // A reimbursement packet is identified by its form, not by whichever attachment happens to come first (a folio or a
+    // backup that changed between resends). When the reads cannot pin the form to one file, the whole attachment set is
+    // the identity, so only an identical packet matches.
+    const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+    const reimbursementFormIndex = reimbursement && loaded.length > 1 ? reimbursementFormFileIndex(reimbursementRead, processedAttachments) : undefined;
+    const generatedNumberDocumentHash = !reimbursement || loaded.length === 1
+      ? sha256(buffer)
+      : reimbursementFormIndex !== undefined
+        ? sha256(loaded[reimbursementFormIndex].buffer)
+        : sha256(Buffer.from(loaded.map((file) => sha256(file.buffer)).sort().join(':')));
     const needsGeneratedNumberReservation = Boolean(
       composedSuppliersInvoiceNumber.generated && composedSuppliersInvoiceNumber.number && conversationId && !registryNumber
     );

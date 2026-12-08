@@ -745,12 +745,30 @@ async function readGatedPacket(
     ...(eventDatesState(first) !== eventDatesState(second) ? { eventDatesText: null } : {}),
     payeeSupplierId: mergedPayeeSupplierId(first, second),
     formCoding: mergedFormCoding(first, second),
+    formFileName: agreedFormFileName(first, second),
     ...(foundByOneRead ? { payeeSupplierIdFromOneRead: true } : {}),
   };
   if (!amountAgreed) return confirmFormTotal(agreed, second, fileList, parts, abortSignal, startedAt);
   const agreedLabel = payableTotalLabel(first.formAmountLabel);
   const sameLabel = agreedLabel !== undefined && agreedLabel.toLowerCase() === payableTotalLabel(second.formAmountLabel)?.toLowerCase();
   return sameLabel ? agreed : { ...agreed, formAmountLabel: null };
+}
+
+/** The file both reads named as the form, or null when they named different files or either was unsure. */
+function agreedFormFileName(first: ReimbursementPacket, second: ReimbursementPacket): string | null {
+  const firstName = first.formFileName?.trim();
+  return firstName && firstName === second.formFileName?.trim() ? firstName : null;
+}
+
+/**
+ * The index of the one attachment both reads named as the reimbursement form, or undefined when the form cannot be
+ * pinned to exactly one file (an unnamed form, a name that matches no attachment or several of them).
+ */
+export function reimbursementFormFileIndex(read: Pick<ReimbursementPacket, 'formFileName'> | undefined, attachments: Array<{ fileName: string }>): number | undefined {
+  const name = read?.formFileName?.trim();
+  if (!name) return undefined;
+  const matches = attachments.flatMap((attachment, index) => (attachment.fileName === name ? [index] : []));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function cents(amount: number): number {

@@ -157,6 +157,8 @@ export async function ensureConcurrentIndex(
   table = 'conversation_generated_invoice_numbers'
 ): Promise<void> {
   let client: PoolClient | undefined;
+  // A session that may still hold the lock is closed instead of returned to the pool, which would keep the lock.
+  let discardClient = false;
   try {
     client = await db.connect();
     const lock = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [INDEX_REPAIR_LOCK_KEY]);
@@ -172,12 +174,18 @@ export async function ensureConcurrentIndex(
       if (invalid.rows.length) await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
       await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ON ${table} ${index.columns}`);
     } finally {
-      await client.query('SELECT pg_advisory_unlock($1)', [INDEX_REPAIR_LOCK_KEY]).catch((error: unknown) => debug('Could not release the index lock', { error }));
+      try {
+        const unlock = await client.query('SELECT pg_advisory_unlock($1) AS unlocked', [INDEX_REPAIR_LOCK_KEY]);
+        if (unlock.rows[0]?.unlocked !== true) discardClient = true;
+      } catch (error) {
+        discardClient = true;
+        debug('Could not release the index lock; closing its connection', { error });
+      }
     }
   } catch (error) {
     debug('Could not build index; the lookup will scan until a later start builds it', { index: index.name, error });
   } finally {
-    client?.release();
+    client?.release(discardClient || undefined);
   }
 }
 

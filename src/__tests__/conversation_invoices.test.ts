@@ -619,7 +619,7 @@ describe('the cross-conversation lookup indexes', () => {
         }
         if (sql.includes('pg_advisory_unlock')) {
           state.locked = false;
-          return { rows: [] };
+          return { rows: [{ unlocked: true }] };
         }
         if (sql.includes('pg_index')) return { rows: state.index === 'invalid' ? [{ '?column?': 1 }] : [] };
         if (sql.startsWith('DROP INDEX')) {
@@ -695,6 +695,38 @@ describe('the cross-conversation lookup indexes', () => {
     await expect(ensureConcurrentIndex(db as never, indexes[0])).resolves.toBeUndefined();
     expect(statements.some((sql) => sql.includes('pg_advisory_unlock'))).toBe(true);
     expect(release).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the unlock errors', async () => { throw new Error('connection terminated'); }],
+    ['the unlock reports the lock was not held', async () => ({ rows: [{ unlocked: false }] })],
+    ['the unlock cannot be confirmed', async () => ({ rows: [] })],
+  ])('closes the connection instead of pooling it when %s', async (_name, unlock) => {
+    const release = jest.fn();
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => {
+          if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+          if (sql.includes('pg_advisory_unlock')) return unlock();
+          return { rows: [] };
+        }),
+        release,
+      })),
+    };
+    await expect(ensureConcurrentIndex(db as never, indexes[0])).resolves.toBeUndefined();
+    expect(release).toHaveBeenCalledWith(true);
+  });
+
+  it('returns the connection to the pool as usual when the unlock succeeds', async () => {
+    const release = jest.fn();
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => (sql.includes('pg_try_advisory_lock') ? { rows: [{ locked: true }] } : { rows: [{ unlocked: true }] })),
+        release,
+      })),
+    };
+    await ensureConcurrentIndex(db as never, indexes[0]);
+    expect(release).toHaveBeenCalledWith(undefined);
   });
 
   it('never stops startup when no connection can be had', async () => {

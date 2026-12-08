@@ -31,6 +31,7 @@ import {
   parseFormAmountToPay,
   readReimbursementPacket,
   reimbursementEventDay,
+  reimbursementFormFileIndex,
   reimbursementCodingLine,
   reimbursementCodingNote,
   reimbursementDescription,
@@ -68,6 +69,7 @@ const packet = (overrides: Partial<ReimbursementPacket> = {}): ReimbursementPack
   expenseKind: 'hotel',
   purpose: '2026 Sample Marathon Team',
   formCoding: null,
+  formFileName: null,
   evidence: ['Expense Reimbursement Form', 'Amount to Pay $1,000.00'],
   ...overrides,
 });
@@ -292,6 +294,16 @@ describe('readReimbursementPacket', () => {
     const read = await readReimbursementPacket(attachments, { subject: 'Hotel reimbursement' } as never);
     expect(read?.formAmountToPay).toBe('$1,000.00');
     expect(aiResponse.mock.calls[0][0].messages[0].content[0].text).toContain('Subject: Hotel reimbursement');
+  });
+
+  it('keeps the form file both reads named, and drops it when they name different files or one is unsure', async () => {
+    const readWith = async (first: string | null, second: string | null) => {
+      aiResponse.mockResolvedValueOnce(packet({ formFileName: first })).mockResolvedValueOnce(packet({ formFileName: second }));
+      return readReimbursementPacket(attachments, { subject: 'Hotel reimbursement' } as never);
+    };
+    expect((await readWith('2-form.pdf', '2-form.pdf'))?.formFileName).toBe('2-form.pdf');
+    expect((await readWith('2-form.pdf', '1-folio.pdf'))?.formFileName).toBeNull();
+    expect((await readWith('2-form.pdf', null))?.formFileName).toBeNull();
   });
 
   it('shows the model only the message that carried the attachment, not the rest of the conversation', async () => {
@@ -1889,5 +1901,29 @@ describe('a form whose date is blank but prints the event dates', () => {
       expect(reimbursementNote(fromForm)).not.toContain('Invoice date:');
       expect(reimbursementSlackLines(fromForm).join('\n')).not.toContain('Invoice date');
     });
+  });
+});
+
+describe('reimbursementFormFileIndex', () => {
+  const files = [{ fileName: '1-folio.pdf' }, { fileName: '2-form.pdf' }, { fileName: '3-form.pdf' }];
+
+  it('returns the one attachment the reads named', () => {
+    expect(reimbursementFormFileIndex({ formFileName: '2-form.pdf' }, files)).toBe(1);
+  });
+
+  it.each([
+    ['no name', null],
+    ['a name that matches no attachment', '9-form.pdf'],
+    ['a blank name', '  '],
+  ])('returns nothing for %s', (_name, formFileName) => {
+    expect(reimbursementFormFileIndex({ formFileName }, files)).toBeUndefined();
+  });
+
+  it('returns nothing when two attachments share the name', () => {
+    expect(reimbursementFormFileIndex({ formFileName: 'form.pdf' }, [{ fileName: 'form.pdf' }, { fileName: 'form.pdf' }])).toBeUndefined();
+  });
+
+  it('returns nothing without a read', () => {
+    expect(reimbursementFormFileIndex(undefined, files)).toBeUndefined();
   });
 });
