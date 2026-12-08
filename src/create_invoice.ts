@@ -1298,12 +1298,15 @@ async function processInvoiceCluster(
     );
     // The same document may already have a live invoice under another supplier (a re-trigger often resolves the
     // default supplier to a real one). Look before reserving, so a skipped run leaves no empty reservation behind.
+    // A grouped reimbursement booked before the form hash existed was keyed on its first attachment, so that hash is
+    // looked up too, and a live draft under it goes to AP the same way.
+    const legacyDocumentHashes = reimbursement && loaded.length > 1 && sha256(buffer) !== generatedNumberDocumentHash ? [sha256(buffer)] : [];
     const earlierInvoicesForDocument = needsGeneratedNumberReservation && conversationId
-      ? await findGeneratedInvoicesForDocument(context.dbConnection, {
+      ? (await Promise.all([generatedNumberDocumentHash, ...legacyDocumentHashes].map((documentHash) => findGeneratedInvoicesForDocument(context.dbConnection, {
         conversationId,
         supplierWid: submitSupplierWID ?? '',
-        documentHash: generatedNumberDocumentHash,
-      })
+        documentHash,
+      })))).flat()
       : [];
     let liveEarlierInvoice: { assignedNumber: string; workdayInvoiceWid: string; otherSupplier: boolean } | undefined;
     for (const earlier of earlierInvoicesForDocument) {

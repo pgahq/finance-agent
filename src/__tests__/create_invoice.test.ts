@@ -653,6 +653,42 @@ describe('create_invoice', () => {
           expect(other).not.toBe(first);
         });
 
+        describe('a draft booked before the form hash existed', () => {
+          const sha = (text: string) => require('node:crypto').createHash('sha256').update(Buffer.from(text)).digest('hex');
+          const runWithLegacyRow = async (legacyKey: string) => {
+            const mocks = setup();
+            mocks.loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+            mocks.reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement', formFileName: '2-form.pdf' });
+            mocks.s3.getBinaryFromS3.mockImplementation(async (_config: unknown, key: string) => Buffer.from(`bytes:${key}`));
+            const legacyHash = sha(`bytes:${legacyKey}`);
+            mocks.registry.findGeneratedInvoicesForDocument.mockImplementation(async (_db: unknown, params: { documentHash: string }) =>
+              params.documentHash === legacyHash ? [{ supplierWid: 'folio-supplier', assignedNumber: 'HOTE110626', workdayInvoiceWid: 'wid-folio-draft' }] : []);
+            mocks.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+            await mocks.processor({
+              data: [{
+                conversationId: '1234567890',
+                clustered: true,
+                emailContext: reimbursementRequest.emailContext,
+                attachments: [['k/folio.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']].map(([key, name]) => ({ ...attachmentRequest(key, name), emailContext: reimbursementRequest.emailContext })),
+              }],
+            } as any);
+            return mocks;
+          };
+
+          it('sends a live draft keyed on the first attachment, under another supplier, to AP', async () => {
+            const { workday, registry, slack } = await runWithLegacyRow('k/folio.pdf');
+            expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+            expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+            expect(slack.notifyResult).toHaveBeenCalledWith('create_invoice', 'success', expect.any(Number),
+              expect.objectContaining({ skipped: true, invoiceWID: 'wid-folio-draft' }));
+          });
+
+          it('books when no earlier draft is keyed on the first attachment', async () => {
+            const { workday } = await runWithLegacyRow('k/other.pdf');
+            expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          });
+        });
+
         describe('a date from an AP note', () => {
           const noteReimbursement = { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'ap_note' };
           const run = async (formFileName: string | null, files: Array<[string, string]>) => {
