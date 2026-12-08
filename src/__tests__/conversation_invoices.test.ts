@@ -611,8 +611,8 @@ describe('findGeneratedHoldersOfDocuments', () => {
       { assigned_number: 'MORG111026-2', workday_invoice_wid: null, amount_due: '250.00' },
     ]);
     await expect(findGeneratedHoldersOfDocuments({ query } as never, { conversationId: 'c1', supplierWid: 'wid-payee', documentHashes: ['old'] })).resolves.toEqual([
-      { assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-1', sameDocument: true },
-      { assignedNumber: 'MORG111026-2', workdayInvoiceWid: null, sameDocument: true },
+      { assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-1', sharedFirstAttachment: true },
+      { assignedNumber: 'MORG111026-2', workdayInvoiceWid: null, sharedFirstAttachment: true },
     ]);
     expect(query.mock.calls[0][0]).toContain('supplier_wid = $2 AND document_hash = ANY($3::text[])');
     expect(query.mock.calls[0][1]).toEqual(['c1', 'wid-payee', ['old']]);

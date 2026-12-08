@@ -1335,7 +1335,7 @@ async function processInvoiceCluster(
         ),
       }).number
       : undefined;
-    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing'; sameFile?: boolean };
+    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing'; sameFile?: boolean; sharedFirstAttachment?: boolean };
     const findLikelyCopy = async (): Promise<LikelyCopy | undefined> => {
       if (!reimbursement || !needsGeneratedNumberReservation || liveEarlierInvoice || !conversationId) return undefined;
       const supplierWid = submitSupplierWID ?? '';
@@ -1361,16 +1361,17 @@ async function processInvoiceCluster(
       let missing: LikelyCopy | undefined;
       for (const holder of holders) {
         const sameFile = 'sameDocument' in holder && holder.sameDocument ? { sameFile: true } : {};
+        const shared = 'sharedFirstAttachment' in holder ? { sharedFirstAttachment: true } : {};
         if (!holder.workdayInvoiceWid) {
-          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed', ...sameFile };
+          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed', ...sameFile, ...shared };
           continue;
         }
         // An earlier invoice AP canceled is not a duplicate; every holder is checked so it cannot hide a live one.
         const editability = await getSupplierInvoiceEditability(context, holder.workdayInvoiceWid);
         if (!editability.found) {
-          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing', ...sameFile };
+          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing', ...sameFile, ...shared };
         } else if (!(editability.isCanceled || editability.status === 'Canceled')) {
-          return { assignedNumber: holder.assignedNumber, status: 'confirmed', ...sameFile };
+          return { assignedNumber: holder.assignedNumber, status: 'confirmed', ...sameFile, ...shared };
         }
       }
       return missing ?? unconfirmed;
@@ -1386,7 +1387,9 @@ async function processInvoiceCluster(
         attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
         ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
         reimbursementManualEntry: {
-          reason: copy.sameFile
+          reason: copy.sharedFirstAttachment
+            ? `this packet's first attachment matches the one behind a claim ${held}, booked before packets were identified by their form. The forms may be different, so no second invoice was created. Compare the two forms and enter this one by hand if it is a separate claim`
+            : copy.sameFile
             ? `this packet is the same file as a claim ${held} (the file is identical, so no second invoice was created even though the amount read or the date may differ). Check that claim before entering this one`
             : `this packet looks like another copy of a claim ${held} (same payee and the same amount, or an amount that could not be compared), so no second invoice was created. Check that claim before entering this one`,
           payeeName: reimbursement?.payee.nameOnForm,

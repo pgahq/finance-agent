@@ -190,19 +190,20 @@ export async function findGeneratedInvoicesForDocument(
 /**
  * Reservations of this conversation and supplier held under any of `documentHashes`, whether or not a Workday invoice
  * is recorded for them. Used for the hash a grouped reimbursement was keyed on before its form hash existed: the
- * first attachment alone cannot prove a different form, so such a row is held for AP whatever amount was read.
+ * first attachment alone cannot prove the same form, so such a row is held for AP whatever amount was read and
+ * flagged `sharedFirstAttachment` (a match on the backup, not proof that the forms are identical).
  */
 export async function findGeneratedHoldersOfDocuments(
   db: DatabaseConnection,
   params: { conversationId: string; supplierWid: string; documentHashes: string[] }
-): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null; sameDocument: true }>> {
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null; sharedFirstAttachment: true }>> {
   if (params.documentHashes.length === 0) return [];
   const rows = (await db.query(
     `SELECT assigned_number, workday_invoice_wid FROM conversation_generated_invoice_numbers
       WHERE conversation_id = $1 AND supplier_wid = $2 AND document_hash = ANY($3::text[])`,
     [params.conversationId, params.supplierWid, params.documentHashes]
   )) as GeneratedInvoiceNumberRow[];
-  return rows.map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sameDocument: true as const }));
+  return rows.map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sharedFirstAttachment: true as const }));
 }
 
 /**

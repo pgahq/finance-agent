@@ -684,14 +684,14 @@ describe('create_invoice', () => {
               expect.objectContaining({ skipped: true, invoiceWID: 'wid-folio-draft' }));
           });
 
-          it('holds a retry for AP when the same payee already has a draft keyed on the first attachment, whatever amount was read', async () => {
+          it('holds a retry for AP, asking AP to compare the forms, when the same payee already has a draft keyed on the first attachment (two different forms can share that backup), whatever amount was read', async () => {
             const mocks = setup();
             mocks.loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
             mocks.reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement', formFileName: '2-form.pdf' });
             mocks.s3.getBinaryFromS3.mockImplementation(async (_config: unknown, key: string) => Buffer.from(`bytes:${key}`));
             const legacyHash = sha('bytes:k/folio.pdf');
             mocks.registry.findGeneratedHoldersOfDocuments.mockImplementation(async (_db: unknown, params: { documentHashes: string[] }) =>
-              params.documentHashes.includes(legacyHash) ? [{ assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-legacy', sameDocument: true }] : []);
+              params.documentHashes.includes(legacyHash) ? [{ assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-legacy', sharedFirstAttachment: true }] : []);
             mocks.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
 
             await mocks.processor({
@@ -706,7 +706,9 @@ describe('create_invoice', () => {
             expect(mocks.registry.findGeneratedHoldersOfDocuments).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ documentHashes: [legacyHash] }));
             expect(mocks.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
             expect(mocks.registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
-            expect(slackReason(mocks.slack)).toContain('is the same file as a claim already invoiced under supplier invoice number MORG111026');
+            expect(slackReason(mocks.slack)).toContain('first attachment matches the one behind a claim already invoiced under supplier invoice number MORG111026');
+            expect(slackReason(mocks.slack)).toContain('The forms may be different');
+            expect(slackReason(mocks.slack)).not.toContain('same file');
           });
 
           it('books when no earlier draft is keyed on the first attachment', async () => {
