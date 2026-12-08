@@ -199,9 +199,10 @@ export async function findLikelyDuplicatesOfGeneratedNumber(
 }
 
 /**
- * Invoices already created for this payee in any conversation that could be the same claim: a row whose base number
- * (the first number tried, kept when the row was suffixed) is one of `numbers`, or whose recorded event last day is
- * `eventLastDay`, or the same document (same bytes) held by another conversation. A form signed and resent in a new
+ * Invoices already created for this payee in any conversation that could be the same claim: a row whose recorded event
+ * last day is `eventLastDay`, a row with no recorded event day whose base number (the first number tried, kept when the
+ * row was suffixed) is one of `numbers` (a row with a known, different event day is another claim even when a signature
+ * date made its number equal), or the same document (same bytes) held by another conversation. A form signed and resent in a new
  * conversation gets a number from its signature date, and a blank form resent after a signed one gets the event-based
  * number, so Workday's exact-number check cannot link either to the other's draft; the event day links them in both
  * orders, and the document hash links identical files whose numbers came from different AP notes. A row with no
@@ -217,7 +218,7 @@ export async function findGeneratedNumberHoldersAcrossConversations(
   const rows = (await db.query(
     `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
       WHERE supplier_wid = $1
-        AND ((document_hash <> $3 AND (base_number = ANY($2::text[]) OR event_last_day = $4))
+        AND ((document_hash <> $3 AND ((event_last_day IS NULL AND base_number = ANY($2::text[])) OR event_last_day = $4))
           OR (document_hash = $3 AND conversation_id <> $5))`,
     [params.supplierWid, numbers, params.documentHash, eventLastDay, params.conversationId]
   )) as GeneratedInvoiceNumberRow[];

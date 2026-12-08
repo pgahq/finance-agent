@@ -1274,14 +1274,16 @@ async function processInvoiceCluster(
       }, conversationId, intercomAppId));
     };
     // Copies of one claim must not check and reserve at the same time, or each sees nothing and both create a draft,
-    // even under different numbers (the event date and the signature date) and in different conversations. Two claims
-    // are held until this run ends (taken over only after the Lambda timeout): one shared by every conversation, on the
-    // payee, amount and event day (a separate event of the same payee and amount does not wait on it; a packet with no
-    // agreed event day shares one key), and one for this conversation on the payee and amount alone, because within a
-    // conversation the amount is what ties a signed copy to a blank one.
+    // even under different numbers (the event date and the signature date) and in different conversations. Three claims
+    // are held until this run ends (taken over only after the Lambda timeout): two shared by every conversation, one on
+    // the payee and the document bytes (the same file whose date came from event dates in one conversation and from an AP
+    // note in another) and one on the payee, amount and event day (a separate event of the same payee and amount does not
+    // wait on it; a packet with no agreed event day shares one key), and one for this conversation on the payee and amount
+    // alone, because within a conversation the amount is what ties a signed copy to a blank one.
     if (reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
       const payeeAndAmount = `${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
       const wanted = [
+        { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: `document:${submitSupplierWID ?? ''}:${generatedNumberDocumentHash}` },
         { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: `${payeeAndAmount}:${eventDay ?? 'unknown'}` },
         { conversationId, supplierInvoiceNumber: `reimbursement:${payeeAndAmount}` },
       ];

@@ -844,6 +844,17 @@ describe('create_invoice', () => {
         });
       });
 
+      it('asks the lookup for the base number and the event day, which the registry applies so a different claim whose signature date equals this event end is not held', async () => {
+        const { processor, registry } = setup();
+
+        await processor({ data: [request] } as any);
+
+        expect(registry.findGeneratedNumberHoldersAcrossConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+          numbers: ['MORG110626'],
+          eventLastDay: '2026-11-06',
+        }));
+      });
+
       it('finds a draft that took a suffix, because the lookup is by the number first tried', async () => {
         const { processor, workday, slack, registry, reimbursementPacket, invoiceEnrichment } = setup();
         reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form', eventLastDay: '2026-11-06' } });
@@ -893,8 +904,9 @@ describe('create_invoice', () => {
           }));
         });
 
-        const runTogether = async (copies: any[], conversations: string[]) => {
-          const { processor, workday, registry, reimbursementPacket, invoiceEnrichment } = setup();
+        const runTogether = async (copies: any[], conversations: string[], sameFile = true) => {
+          const { processor, workday, registry, reimbursementPacket, invoiceEnrichment, s3 } = setup();
+          if (!sameFile) s3.getBinaryFromS3.mockImplementation(async (_config: unknown, key: string) => Buffer.from(`fake-pdf-content:${key}`));
           const later = () => new Promise<void>((resolve) => setImmediate(resolve));
           let decided = 0;
           reimbursementPacket.decideReimbursement.mockImplementation(async () => ({ outcome: 'apply', reimbursement: copies[decided++] }));
@@ -927,7 +939,9 @@ describe('create_invoice', () => {
             return { workdayInvoiceWid: 'wid-created', appliedFallbacks: [] };
           });
 
-          await Promise.all(conversations.map((conversationId) => processor({ data: [{ ...request, conversationId }] } as any)));
+          await Promise.all(conversations.map((conversationId, index) => processor({
+            data: [{ ...request, conversationId, ...(sameFile ? {} : { s3Key: `new-invoices/req-${index}/packet.pdf` }) }],
+          } as any)));
           return { workday, held };
         };
         const blankCopy = { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: 'NOVEMBER 3-6, 2026' };
@@ -945,9 +959,17 @@ describe('create_invoice', () => {
 
         it('creates both drafts when two separate events of one payee and amount run together in two conversations', async () => {
           const laterEvent = { ...reimbursement, invoiceDate: '2026-12-03', invoiceDateSource: 'event_end', eventDatesText: 'DECEMBER 1-3, 2026' };
-          const { workday, held } = await runTogether([blankCopy, laterEvent], ['1234567890', '9876543210']);
+          const { workday, held } = await runTogether([blankCopy, laterEvent], ['1234567890', '9876543210'], false);
 
           expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(2);
+          expect(held.size).toBe(0);
+        });
+
+        it('creates one draft when the same file gets its date from event dates in one conversation and from an AP note in the other, run together', async () => {
+          const fromNote = { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'ap_note' };
+          const { workday, held } = await runTogether([blankCopy, fromNote], ['1234567890', '9876543210']);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
           expect(held.size).toBe(0);
         });
 

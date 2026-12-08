@@ -121,11 +121,34 @@ export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY = `
 
 // The cross-conversation duplicate lookup filters by supplier and then by base number, event day or document hash; the
 // table's own keys all start with the conversation, so these keep that lookup off a full scan as the table grows.
-export const CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES = [
-  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_base ON conversation_generated_invoice_numbers (supplier_wid, base_number);`,
-  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_event_day ON conversation_generated_invoice_numbers (supplier_wid, event_last_day);`,
-  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_document ON conversation_generated_invoice_numbers (supplier_wid, document_hash);`,
+// They are built CONCURRENTLY so invoice writes are never blocked (see ensureConcurrentIndex).
+export const GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES = [
+  { name: 'idx_generated_invoice_numbers_supplier_base', columns: '(supplier_wid, base_number)' },
+  { name: 'idx_generated_invoice_numbers_supplier_event_day', columns: '(supplier_wid, event_last_day)' },
+  { name: 'idx_generated_invoice_numbers_supplier_document', columns: '(supplier_wid, document_hash)' },
 ];
+
+/**
+ * Builds an index without blocking writes. A concurrent build that fails leaves an invalid index that
+ * `IF NOT EXISTS` would then skip forever, so an invalid one is dropped first and rebuilt. The index only speeds up a
+ * lookup, so a failure here is logged and never stops startup.
+ */
+export async function ensureConcurrentIndex(
+  db: Pick<Pool, 'query'>,
+  index: { name: string; columns: string },
+  table = 'conversation_generated_invoice_numbers'
+): Promise<void> {
+  try {
+    const invalid = await db.query(
+      `SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1 AND NOT i.indisvalid`,
+      [index.name]
+    );
+    if (invalid.rows.length) await db.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
+    await db.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ON ${table} ${index.columns}`);
+  } catch (error) {
+    debug('Could not build index; the lookup will scan until a later start builds it', { index: index.name, error });
+  }
+}
 
 export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS contested BOOLEAN NOT NULL DEFAULT FALSE;
@@ -372,8 +395,8 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY);
-      for (const indexSql of CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES) {
-        await pool.query(indexSql);
+      for (const index of GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES) {
+        await ensureConcurrentIndex(pool, index);
       }
       await pool.query(CREATE_INVOICE_CLUSTER_PLANS_TABLE);
 

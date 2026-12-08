@@ -548,7 +548,15 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
     const { db, query } = mockDb([]);
     await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
     const sql = query.mock.calls[0][0];
-    expect(sql).toContain('document_hash <> $3 AND (base_number = ANY($2::text[]) OR event_last_day = $4)');
+    expect(sql).toContain('(event_last_day IS NULL AND base_number = ANY($2::text[])) OR event_last_day = $4');
+  });
+
+  it('uses the base number only for a row with no recorded event day, so a different claim whose signature date equals this event end is not held', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
+    const sql = query.mock.calls[0][0];
+    expect(sql).not.toMatch(/OR base_number/);
+    expect(sql).not.toMatch(/\(base_number = ANY/);
   });
 
   it('matches the same bytes held by another conversation, whatever number AP notes gave them', async () => {
@@ -579,13 +587,37 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
 });
 
 describe('the cross-conversation lookup indexes', () => {
+  const { GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES: indexes, ensureConcurrentIndex } = jest.requireActual('../lib/database.js');
+  const poolWith = (invalid: boolean) => {
+    const query = jest.fn(async (sql: string) => ({ rows: sql.includes('pg_index') && invalid ? [{ '?column?': 1 }] : [] }));
+    return { pool: { query } as never, query };
+  };
+
   it('cover the supplier plus each column the lookup filters on', () => {
-    const { CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES: indexes } = jest.requireActual('../lib/database.js');
-    expect(indexes).toHaveLength(3);
-    expect(indexes.join(' ')).toContain('(supplier_wid, base_number)');
-    expect(indexes.join(' ')).toContain('(supplier_wid, event_last_day)');
-    expect(indexes.join(' ')).toContain('(supplier_wid, document_hash)');
-    for (const sql of indexes) expect(sql).toContain('IF NOT EXISTS');
+    expect(indexes.map((index: { columns: string }) => index.columns)).toEqual([
+      '(supplier_wid, base_number)', '(supplier_wid, event_last_day)', '(supplier_wid, document_hash)',
+    ]);
+  });
+
+  it('are built concurrently, so invoice writes are not blocked', async () => {
+    const { pool, query } = poolWith(false);
+    await ensureConcurrentIndex(pool, indexes[0]);
+    const sql = query.mock.calls.map(([text]) => text).join('\n');
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_generated_invoice_numbers_supplier_base');
+    expect(sql).not.toContain('DROP INDEX');
+  });
+
+  it('drops a half-built index left by a failed concurrent build and builds it again', async () => {
+    const { pool, query } = poolWith(true);
+    await ensureConcurrentIndex(pool, indexes[0]);
+    const statements = query.mock.calls.map(([text]) => text);
+    expect(statements.findIndex((text) => text.includes('DROP INDEX CONCURRENTLY IF EXISTS idx_generated_invoice_numbers_supplier_base')))
+      .toBeLessThan(statements.findIndex((text) => text.includes('CREATE INDEX CONCURRENTLY')));
+  });
+
+  it('never stops startup when a build fails', async () => {
+    const query = jest.fn().mockRejectedValue(new Error('canceled statement'));
+    await expect(ensureConcurrentIndex({ query } as never, indexes[0])).resolves.toBeUndefined();
   });
 });
 
