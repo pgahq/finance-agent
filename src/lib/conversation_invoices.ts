@@ -155,6 +155,7 @@ interface GeneratedInvoiceNumberRow {
   workday_invoice_wid: string | null;
   supplier_wid?: string;
   amount_due?: string | null;
+  same_document?: boolean;
 }
 
 /** A comparable form of the printed amount due ("$1,350.00" and "1350" are the same), or null when unreadable. */
@@ -186,6 +187,107 @@ export async function findGeneratedInvoicesForDocument(
   }));
 }
 
+/**
+ * Reservations of this conversation and supplier held under any of `documentHashes`, whether or not a Workday invoice
+ * is recorded for them. Used for the hash a grouped reimbursement was keyed on before its form hash existed: the
+ * first attachment alone cannot prove the same form, so such a row is held for AP whatever amount was read and
+ * flagged `sharedFirstAttachment` (a match on the backup, not proof that the forms are identical).
+ */
+export async function findGeneratedHoldersOfDocuments(
+  db: DatabaseConnection,
+  params: { conversationId: string; supplierWid: string; documentHashes: string[] }
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null; sharedFirstAttachment: true }>> {
+  if (params.documentHashes.length === 0) return [];
+  const rows = (await db.query(
+    `SELECT assigned_number, workday_invoice_wid FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1 AND supplier_wid = $2 AND document_hash = ANY($3::text[])`,
+    [params.conversationId, params.supplierWid, params.documentHashes]
+  )) as GeneratedInvoiceNumberRow[];
+  return rows.map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sharedFirstAttachment: true as const }));
+}
+
+/**
+ * Other documents of this conversation and supplier that could be the same claim as `documentHash`, for a payment to a
+ * person that must not be made twice. A document counts when its stored amount due equals this one's, whatever its
+ * number (a form signed and resent later has a new date, so a new number, and still the same claim), or when either
+ * amount is unknown and it holds one of the candidate numbers or a -2, -3 suffix of one. Read-only. A re-export of a
+ * form has new bytes and so a new document hash; this is how a reimbursement tells such a copy from a different claim.
+ * Every match is returned, so a canceled invoice cannot hide a live one.
+ */
+export async function findLikelyDuplicatesOfGeneratedNumber(
+  db: DatabaseConnection,
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null }
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null }>> {
+  const candidates = [...new Set(params.candidates.filter(Boolean))];
+  const rows = (await db.query(
+    `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1 AND supplier_wid = $2 AND document_hash <> $3`,
+    [params.conversationId, params.supplierWid, params.documentHash]
+  )) as GeneratedInvoiceNumberRow[];
+  const amountDue = generatedNumberAmountKey(params.amountDue);
+  const holdsCandidate = (assignedNumber: string) => candidates.some((candidate) => assignedNumber === candidate
+    || (assignedNumber.startsWith(`${candidate}-`) && /^\d+$/.test(assignedNumber.slice(candidate.length + 1))));
+  return rows
+    .filter((row) => {
+      const heldAmount = generatedNumberAmountKey(row.amount_due);
+      return amountDue !== null && heldAmount !== null ? amountDue === heldAmount : holdsCandidate(row.assigned_number);
+    })
+    .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null }));
+}
+
+/**
+ * Invoices already created for this payee in any conversation that could be the same claim: a row whose recorded event
+ * last day is `eventLastDay`, a row with no recorded event day whose base number (the first number tried, kept when the
+ * row was suffixed) is one of `numbers` (a row with a known, different event day is another claim even when a signature
+ * date made its number equal), or the same document (same bytes) held by another conversation. A form signed and resent in a new
+ * conversation gets a number from its signature date, and a blank form resent after a signed one gets the event-based
+ * number, so Workday's exact-number check cannot link either to the other's draft; the event day links them in both
+ * orders, and the document hash links identical files whose numbers came from different AP notes. A row with no
+ * recorded Workday invoice counts too, because Workday can accept a draft before the run records it; the caller holds
+ * it as unconfirmed. A match by event day or number needs the same known amount (or an unknown amount on either side);
+ * the same bytes are held whatever amount was read, and are flagged `sameDocument`.
+ */
+export async function findGeneratedNumberHoldersAcrossConversations(
+  db: DatabaseConnection,
+  params: { conversationId: string; supplierWid: string; numbers: string[]; eventLastDay?: string | null; documentHash: string; amountDue?: string | null }
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null; sameDocument: boolean }>> {
+  const numbers = [...new Set(params.numbers.filter(Boolean))];
+  const eventLastDay = params.eventLastDay ?? null;
+  const rows = (await db.query(
+    `SELECT assigned_number, amount_due, workday_invoice_wid, (document_hash = $3) AS same_document FROM conversation_generated_invoice_numbers
+      WHERE supplier_wid = $1
+        AND ((document_hash <> $3 AND ((event_last_day IS NULL AND base_number = ANY($2::text[])) OR event_last_day = $4))
+          OR (document_hash = $3 AND conversation_id <> $5))`,
+    [params.supplierWid, numbers, params.documentHash, eventLastDay, params.conversationId]
+  )) as GeneratedInvoiceNumberRow[];
+  const amountDue = generatedNumberAmountKey(params.amountDue);
+  return rows
+    .filter((row) => {
+      // The same bytes are the same claim whatever amount a later read gave, so only a match by event day or number
+      // needs the amount to rule it out.
+      if (row.same_document === true) return true;
+      const heldAmount = generatedNumberAmountKey(row.amount_due);
+      return amountDue === null || heldAmount === null || amountDue === heldAmount;
+    })
+    .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sameDocument: row.same_document === true }));
+}
+
+/**
+ * Gives back a reservation this document just made, when no invoice was created from it. Used when the document turns
+ * out to be a copy of a claim another run holds, so the number is not left taken by a document that creates nothing.
+ */
+export async function releaseGeneratedInvoiceNumber(
+  db: DatabaseConnection,
+  params: { conversationId: string; supplierWid: string; documentHash: string; assignedNumber: string }
+): Promise<void> {
+  await db.query(
+    `DELETE FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1 AND supplier_wid = $2 AND document_hash = $3 AND assigned_number = $4
+        AND workday_invoice_wid IS NULL`,
+    [params.conversationId, params.supplierWid, params.documentHash, params.assignedNumber]
+  );
+}
+
 // A conversation has a handful of invoices, so this only bounds a runaway loop.
 const MAX_GENERATED_NUMBER_SUFFIX = 50;
 
@@ -200,9 +302,10 @@ const MAX_GENERATED_NUMBER_SUFFIX = 50;
  */
 export async function reserveGeneratedInvoiceNumber(
   db: DatabaseConnection,
-  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null }
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null }
 ): Promise<GeneratedInvoiceNumberReservation> {
   const { conversationId, supplierWid, documentHash } = params;
+  const eventLastDay = params.eventLastDay ?? null;
   const candidates = [...new Set(params.candidates.filter(Boolean))];
   if (!candidates.length) throw new Error('Could not reserve a supplier invoice number: no candidate number was given');
   const amountDue = generatedNumberAmountKey(params.amountDue);
@@ -249,11 +352,11 @@ export async function reserveGeneratedInvoiceNumber(
   ): Promise<{ reserved: true } | { reserved: false; raced?: GeneratedInvoiceNumberReservation }> => {
     const inserted = (await db.query(
       `INSERT INTO conversation_generated_invoice_numbers
-         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due)
-       VALUES ($1, $2, $3, $4, $5, $6)
+         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT DO NOTHING
        RETURNING assigned_number`,
-      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue]
+      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay]
     )) as GeneratedInvoiceNumberRow[];
     if (inserted.length) return { reserved: true };
     const raced = await findByDocument();

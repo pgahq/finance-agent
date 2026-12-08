@@ -1,7 +1,7 @@
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { debug } from '@pga/logger';
 import { ensureCoverageReporting, ensureTouchReporting } from './touch_reporting.js';
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 import { parseRelatedLob, type RelatedLob } from './related_worktags.js';
 
 // Database configuration interface
@@ -124,6 +124,70 @@ export const CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_TABLE = `
 export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS amount_due VARCHAR(32);
 `;
+
+// The last day of the event a reimbursement claims, so the same claim can be found across conversations whichever date
+// (event end or signature) gave each copy its number.
+export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY = `
+  ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS event_last_day VARCHAR(10);
+`;
+
+// The cross-conversation duplicate lookup filters by supplier and then by base number, event day or document hash; the
+// table's own keys all start with the conversation, so these keep that lookup off a full scan as the table grows.
+// They are built CONCURRENTLY so invoice writes are never blocked (see ensureConcurrentIndex).
+export const GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES = [
+  { name: 'idx_generated_invoice_numbers_supplier_base', columns: '(supplier_wid, base_number)' },
+  { name: 'idx_generated_invoice_numbers_supplier_event_day', columns: '(supplier_wid, event_last_day)' },
+  { name: 'idx_generated_invoice_numbers_supplier_document', columns: '(supplier_wid, document_hash)' },
+];
+
+// Held on one connection while an index is checked, dropped and built, so two cold starts never repair the same index
+// at once (one dropping an index the other just rebuilt).
+const INDEX_REPAIR_LOCK_KEY = 7297001;
+
+/**
+ * Builds an index without blocking writes. A concurrent build that fails leaves an invalid index that
+ * `IF NOT EXISTS` would then skip forever, so an invalid one is dropped and rebuilt. The validity check, the drop and
+ * the build run on one connection under a session advisory lock; a start that finds the lock taken skips the index,
+ * because another start is already repairing it. The index only speeds up a lookup, so a failure here is logged and
+ * never stops startup.
+ */
+export async function ensureConcurrentIndex(
+  db: { connect: () => Promise<PoolClient> },
+  index: { name: string; columns: string },
+  table = 'conversation_generated_invoice_numbers'
+): Promise<void> {
+  let client: PoolClient | undefined;
+  // A session that may still hold the lock is closed instead of returned to the pool, which would keep the lock.
+  let discardClient = false;
+  try {
+    client = await db.connect();
+    const lock = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [INDEX_REPAIR_LOCK_KEY]);
+    if (!lock.rows[0]?.locked) {
+      debug('Another start is building indexes; skipping', { index: index.name });
+      return;
+    }
+    try {
+      const invalid = await client.query(
+        `SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1 AND NOT i.indisvalid`,
+        [index.name]
+      );
+      if (invalid.rows.length) await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
+      await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ON ${table} ${index.columns}`);
+    } finally {
+      try {
+        const unlock = await client.query('SELECT pg_advisory_unlock($1) AS unlocked', [INDEX_REPAIR_LOCK_KEY]);
+        if (unlock.rows[0]?.unlocked !== true) discardClient = true;
+      } catch (error) {
+        discardClient = true;
+        debug('Could not release the index lock; closing its connection', { error });
+      }
+    }
+  } catch (error) {
+    debug('Could not build index; the lookup will scan until a later start builds it', { index: index.name, error });
+  } finally {
+    client?.release(discardClient || undefined);
+  }
+}
 
 export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS contested BOOLEAN NOT NULL DEFAULT FALSE;
@@ -371,6 +435,10 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
       await pool.query(CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_TABLE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED);
+      await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY);
+      for (const index of GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES) {
+        await ensureConcurrentIndex(pool, index);
+      }
       await pool.query(CREATE_INVOICE_CLUSTER_PLANS_TABLE);
 
       // Agent invoice scoring: snapshots of each agent write, per-invoice scores, and AP cancel labels

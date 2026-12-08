@@ -1,6 +1,10 @@
 import {
   acquireConversationInvoiceClaim,
   findGeneratedInvoicesForDocument,
+  findGeneratedNumberHoldersAcrossConversations,
+  findGeneratedHoldersOfDocuments,
+  findLikelyDuplicatesOfGeneratedNumber,
+  releaseGeneratedInvoiceNumber,
   generatedNumberAmountKey,
   getConversationSupplierInvoice,
   recordGeneratedInvoiceNumberInvoice,
@@ -168,6 +172,16 @@ describe('reserveGeneratedInvoiceNumber', () => {
   const serviceDateNumber = 'ABCD031126';
   const candidates = [invoiceDateNumber, serviceDateNumber];
   const hash = (letter: string) => letter.repeat(64);
+
+  it('records the event day, and keeps the first number tried as the base when the row is suffixed', async () => {
+    const { db, query } = generatedNumbersDb();
+    await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['MORG110626'], documentHash: hash('a'), eventLastDay: '2026-11-06' });
+    await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['MORG110626'], documentHash: hash('b'), amountDue: '250.00', eventLastDay: '2026-11-06' });
+    const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO conversation_generated_invoice_numbers'));
+    expect(inserts[0][0]).toContain('event_last_day');
+    expect(inserts[0][1]).toEqual(['123', 'supplier-wid', 'MORG110626', 'MORG110626', hash('a'), null, '2026-11-06']);
+    expect(inserts.at(-1)?.[1]).toEqual(['123', 'supplier-wid', 'MORG110626-2', 'MORG110626', hash('b'), '250.00', '2026-11-06']);
+  });
 
   it('returns the number an earlier run gave the same document without inserting', async () => {
     const { db, query, rows } = generatedNumbersDb();
@@ -467,5 +481,286 @@ describe('generated number amount and other-supplier lookups', () => {
     await expect(findGeneratedInvoicesForDocument(db, { conversationId: '123', supplierWid: 'supplier-wid', documentHash: params.documentHash }))
       .resolves.toEqual([{ supplierWid: 'default-supplier', assignedNumber: 'ABCD031126', workdayInvoiceWid: 'invoice-wid' }]);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('supplier_wid <> $3'), ['123', params.documentHash, 'supplier-wid']);
+  });
+});
+
+describe('findLikelyDuplicatesOfGeneratedNumber', () => {
+  const params = { conversationId: '123', supplierWid: 'wid-payee', candidates: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
+  const row = (assigned_number: string, amount_due: string | null, workday_invoice_wid: string | null = 'wid-1') => ({ assigned_number, amount_due, workday_invoice_wid });
+  const found = (held: ReturnType<typeof row>) => ({ assignedNumber: held.assigned_number, workdayInvoiceWid: held.workday_invoice_wid });
+
+  it('reads only other documents of the same conversation and supplier', async () => {
+    const { db, query } = mockDb([]);
+    await findLikelyDuplicatesOfGeneratedNumber(db, params);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('document_hash <> $3'), ['123', 'wid-payee', 'hash-new']);
+  });
+
+  it.each([
+    ['the same number and amount', row('MORG110626', '1000.00')],
+    ['a suffixed number with the same amount', row('MORG110626-2', '1000.00')],
+    ['the same amount under a different number, such as the signed resend of a blank form', row('MORG111026', '$1,000.00')],
+    ['the same number and an amount that was not stored', row('MORG110626', null)],
+    ['a suffix of the number and an amount that was not stored', row('MORG110626-3', null, null)],
+  ])('finds %s', async (_name, held) => {
+    const { db } = mockDb([held]);
+    await expect(findLikelyDuplicatesOfGeneratedNumber(db, params)).resolves.toEqual([found(held)]);
+  });
+
+  it('finds the claim when this packet\'s amount cannot be read, because a resend cannot be ruled out', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00')]);
+    await expect(findLikelyDuplicatesOfGeneratedNumber(db, { ...params, amountDue: null })).resolves.toHaveLength(1);
+  });
+
+  it('returns every match, so a canceled invoice cannot hide a live one', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00', 'wid-canceled'), row('MORG110626-2', '1000.00', 'wid-live')]);
+    await expect(findLikelyDuplicatesOfGeneratedNumber(db, params)).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-canceled' },
+      { assignedNumber: 'MORG110626-2', workdayInvoiceWid: 'wid-live' },
+    ]);
+  });
+
+  it.each([
+    ['a different known amount, which is another claim', [row('MORG110626', '250.00')]],
+    ['a different number with an amount that cannot be compared', [row('MORG110726', null)]],
+    ['a number that only starts the same way, with an amount that cannot be compared', [row('MORG110626X', null), row('MORG110626-A', null)]],
+    ['nothing', []],
+  ])('finds nothing for %s', async (_name, rows) => {
+    const { db } = mockDb(rows);
+    await expect(findLikelyDuplicatesOfGeneratedNumber(db, params)).resolves.toEqual([]);
+  });
+
+  it('checks every candidate number', async () => {
+    const { db } = mockDb([row('MORG110326', null)]);
+    await expect(findLikelyDuplicatesOfGeneratedNumber(db, { ...params, candidates: ['MORG110626', 'MORG110326'] })).resolves.toHaveLength(1);
+  });
+});
+
+describe('findGeneratedNumberHoldersAcrossConversations', () => {
+  const params = { conversationId: '123', supplierWid: 'wid-payee', numbers: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
+  const row = (assigned_number: string, amount_due: string | null, workday_invoice_wid: string | null = 'wid-1') => ({ assigned_number, amount_due, workday_invoice_wid });
+
+  it('reads any conversation, by supplier, and does not require a recorded Workday invoice', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
+    const sql = query.mock.calls[0][0];
+    expect(sql).toContain('supplier_wid = $1');
+    expect(sql).not.toContain('conversation_id = ');
+    expect(sql).not.toContain('workday_invoice_wid IS NOT NULL');
+    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new', '2026-11-06', '123']);
+  });
+
+  it('matches on the base number, so a draft that took a suffix is found, and on the recorded event day, so a signed draft that came first is found', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
+    const sql = query.mock.calls[0][0];
+    expect(sql).toContain('(event_last_day IS NULL AND base_number = ANY($2::text[])) OR event_last_day = $4');
+  });
+
+  it('uses the base number only for a row with no recorded event day, so a different claim whose signature date equals this event end is not held', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
+    const sql = query.mock.calls[0][0];
+    expect(sql).not.toMatch(/OR base_number/);
+    expect(sql).not.toMatch(/\(base_number = ANY/);
+  });
+
+  it('matches the same bytes held by another conversation, whatever number AP notes gave them', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [] });
+    expect(query.mock.calls[0][0]).toContain('document_hash = $3 AND conversation_id <> $5');
+  });
+
+  it('finds a draft with the same amount, or one whose amount was not stored', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00'), row('MORG110626', null, 'wid-2')]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1', sameDocument: false },
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-2', sameDocument: false },
+    ]);
+  });
+
+  it('holds the same bytes whatever amount a later read gave, and flags them', async () => {
+    const { db } = mockDb([{ ...row('MORG110626', '1000.00'), same_document: true }, { ...row('MORG110626-2', '250.00', 'wid-2'), same_document: false }]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, { ...params, amountDue: '$1,100.00' })).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1', sameDocument: true },
+    ]);
+  });
+
+  it('asks the database whether each row is the same document', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, params);
+    expect(query.mock.calls[0][0]).toContain('(document_hash = $3) AS same_document');
+  });
+
+  it('returns a reservation with no Workday invoice recorded, so the caller can hold it as unconfirmed', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00', null)]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: null, sameDocument: false },
+    ]);
+  });
+
+  it('skips a draft for a different known amount, which is another claim', async () => {
+    const { db } = mockDb([row('MORG110626', '250.00')]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([]);
+  });
+});
+
+describe('findGeneratedHoldersOfDocuments', () => {
+  it('returns every reservation of the payee under the given hashes, recorded or not, whatever its amount', async () => {
+    const query = jest.fn().mockResolvedValue([
+      { assigned_number: 'MORG111026', workday_invoice_wid: 'wid-1', amount_due: '1000.00' },
+      { assigned_number: 'MORG111026-2', workday_invoice_wid: null, amount_due: '250.00' },
+    ]);
+    await expect(findGeneratedHoldersOfDocuments({ query } as never, { conversationId: 'c1', supplierWid: 'wid-payee', documentHashes: ['old'] })).resolves.toEqual([
+      { assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-1', sharedFirstAttachment: true },
+      { assignedNumber: 'MORG111026-2', workdayInvoiceWid: null, sharedFirstAttachment: true },
+    ]);
+    expect(query.mock.calls[0][0]).toContain('supplier_wid = $2 AND document_hash = ANY($3::text[])');
+    expect(query.mock.calls[0][1]).toEqual(['c1', 'wid-payee', ['old']]);
+  });
+
+  it('asks nothing when there are no hashes', async () => {
+    const query = jest.fn();
+    await expect(findGeneratedHoldersOfDocuments({ query } as never, { conversationId: 'c1', supplierWid: 'w', documentHashes: [] })).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('the cross-conversation lookup indexes', () => {
+  const { GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES: indexes, ensureConcurrentIndex } = jest.requireActual('../lib/database.js');
+
+  /** A database whose sessions share one advisory lock and one index, with a build that takes a moment. */
+  const fakeDatabase = (indexState: 'valid' | 'invalid' | 'missing') => {
+    const state = { index: indexState, locked: false, statements: [] as string[] };
+    const connect = jest.fn(async () => ({
+      query: jest.fn(async (sql: string) => {
+        state.statements.push(sql);
+        if (sql.includes('pg_try_advisory_lock')) {
+          const granted = !state.locked;
+          state.locked = true;
+          return { rows: [{ locked: granted }] };
+        }
+        if (sql.includes('pg_advisory_unlock')) {
+          state.locked = false;
+          return { rows: [{ unlocked: true }] };
+        }
+        if (sql.includes('pg_index')) return { rows: state.index === 'invalid' ? [{ '?column?': 1 }] : [] };
+        if (sql.startsWith('DROP INDEX')) {
+          state.index = 'missing';
+          return { rows: [] };
+        }
+        if (sql.startsWith('CREATE INDEX')) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          state.index = 'valid';
+        }
+        return { rows: [] };
+      }),
+      release: jest.fn(),
+    }));
+    return { db: { connect } as never, state, connect };
+  };
+  const count = (statements: string[], prefix: string) => statements.filter((sql) => sql.startsWith(prefix)).length;
+
+  it('cover the supplier plus each column the lookup filters on', () => {
+    expect(indexes.map((index: { columns: string }) => index.columns)).toEqual([
+      '(supplier_wid, base_number)', '(supplier_wid, event_last_day)', '(supplier_wid, document_hash)',
+    ]);
+  });
+
+  it('are built concurrently, so invoice writes are not blocked', async () => {
+    const { db, state } = fakeDatabase('missing');
+    await ensureConcurrentIndex(db, indexes[0]);
+    expect(state.statements.join('\n')).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_generated_invoice_numbers_supplier_base');
+    expect(count(state.statements, 'DROP INDEX')).toBe(0);
+    expect(state.index).toBe('valid');
+  });
+
+  it('drops a half-built index left by a failed concurrent build and builds it again', async () => {
+    const { db, state } = fakeDatabase('invalid');
+    await ensureConcurrentIndex(db, indexes[0]);
+    const drop = state.statements.findIndex((sql) => sql.startsWith('DROP INDEX CONCURRENTLY IF EXISTS idx_generated_invoice_numbers_supplier_base'));
+    expect(drop).toBeGreaterThan(-1);
+    expect(drop).toBeLessThan(state.statements.findIndex((sql) => sql.startsWith('CREATE INDEX CONCURRENTLY')));
+    expect(state.index).toBe('valid');
+  });
+
+  it('lets two starts repair the same invalid index without the second dropping what the first rebuilt', async () => {
+    const { db, state } = fakeDatabase('invalid');
+    await Promise.all([ensureConcurrentIndex(db, indexes[0]), ensureConcurrentIndex(db, indexes[0])]);
+    expect(count(state.statements, 'DROP INDEX')).toBe(1);
+    expect(count(state.statements, 'CREATE INDEX')).toBe(1);
+    expect(state.index).toBe('valid');
+    expect(state.locked).toBe(false);
+  });
+
+  it('leaves an index a start already repaired alone when a later start runs', async () => {
+    const { db, state } = fakeDatabase('invalid');
+    await ensureConcurrentIndex(db, indexes[0]);
+    await ensureConcurrentIndex(db, indexes[0]);
+    expect(count(state.statements, 'DROP INDEX')).toBe(1);
+    expect(state.index).toBe('valid');
+  });
+
+  it('gives the lock and the connection back when a build fails, and never stops startup', async () => {
+    const release = jest.fn();
+    const statements: string[] = [];
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => {
+          statements.push(sql);
+          if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+          if (sql.startsWith('CREATE INDEX')) throw new Error('canceled statement');
+          return { rows: [] };
+        }),
+        release,
+      })),
+    };
+    await expect(ensureConcurrentIndex(db as never, indexes[0])).resolves.toBeUndefined();
+    expect(statements.some((sql) => sql.includes('pg_advisory_unlock'))).toBe(true);
+    expect(release).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the unlock errors', async () => { throw new Error('connection terminated'); }],
+    ['the unlock reports the lock was not held', async () => ({ rows: [{ unlocked: false }] })],
+    ['the unlock cannot be confirmed', async () => ({ rows: [] })],
+  ])('closes the connection instead of pooling it when %s', async (_name, unlock) => {
+    const release = jest.fn();
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => {
+          if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+          if (sql.includes('pg_advisory_unlock')) return unlock();
+          return { rows: [] };
+        }),
+        release,
+      })),
+    };
+    await expect(ensureConcurrentIndex(db as never, indexes[0])).resolves.toBeUndefined();
+    expect(release).toHaveBeenCalledWith(true);
+  });
+
+  it('returns the connection to the pool as usual when the unlock succeeds', async () => {
+    const release = jest.fn();
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => (sql.includes('pg_try_advisory_lock') ? { rows: [{ locked: true }] } : { rows: [{ unlocked: true }] })),
+        release,
+      })),
+    };
+    await ensureConcurrentIndex(db as never, indexes[0]);
+    expect(release).toHaveBeenCalledWith(undefined);
+  });
+
+  it('never stops startup when no connection can be had', async () => {
+    await expect(ensureConcurrentIndex({ connect: jest.fn().mockRejectedValue(new Error('too many clients')) } as never, indexes[0])).resolves.toBeUndefined();
+  });
+});
+
+describe('releaseGeneratedInvoiceNumber', () => {
+  it('deletes only this document\'s reservation, and only while no invoice was created from it', async () => {
+    const { db, query } = mockDb([]);
+    await releaseGeneratedInvoiceNumber(db, { conversationId: '123', supplierWid: 'wid-payee', documentHash: 'hash-new', assignedNumber: 'MORG110626-2' });
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM conversation_generated_invoice_numbers'), ['123', 'wid-payee', 'hash-new', 'MORG110626-2']);
+    expect(query.mock.calls[0][0]).toContain('workday_invoice_wid IS NULL');
   });
 });
