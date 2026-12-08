@@ -1,5 +1,5 @@
 import { debug } from '@pga/logger';
-import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceAdjustmentStatus, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, lookupOriginalInvoice, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
+import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceAdjustmentStatus, getSupplierInvoiceEditability, getSupplierInvoiceSupplierWid, getSupplierInvoiceWithAttachments, lookupOriginalInvoice, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
 import { isWorkdayValidationError } from '../lib/invoice_validation_failures.js';
 import { normalizeSupplierInvoiceLineAmounts, resolveHeaderChargeAmounts } from '../lib/invoice_lines.js';
@@ -623,7 +623,7 @@ describe('Workday utilities', () => {
     const invoiceWid = 'a'.repeat(32);
     const wid = (value: string) => ({ ID: [{ $attributes: { type: 'WID' }, $value: value }] });
 
-    function mockWorkday(options: { wql?: unknown[]; invoicePages?: any[]; adjustment?: any; adjustmentError?: unknown }) {
+    function mockWorkday(options: { wql?: unknown[]; invoicePages?: any[]; adjustment?: any; adjustmentError?: unknown; invoiceError?: unknown }) {
       (global.fetch as jest.Mock).mockImplementation((url: unknown) => Promise.resolve({
         ok: true,
         json: jest.fn().mockResolvedValue(String(url).includes('/token')
@@ -634,7 +634,9 @@ describe('Workday utilities', () => {
       const client = {
         setSecurity: jest.fn(),
         setEndpoint: jest.fn(),
-        Get_Supplier_Invoices: jest.fn((_request: any, callback: any) => callback(null, pages.shift() ?? { Response_Data: {} })),
+        Get_Supplier_Invoices: jest.fn((_request: any, callback: any) => (
+          options.invoiceError ? callback(options.invoiceError, null) : callback(null, pages.shift() ?? { Response_Data: {} })
+        )),
         Get_Supplier_Invoice_Adjustments: jest.fn((_request: any, callback: any) => (
           options.adjustmentError ? callback(options.adjustmentError, null) : callback(null, options.adjustment ?? { Response_Data: {} })
         )),
@@ -744,6 +746,25 @@ describe('Workday utilities', () => {
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toContain('socket hang up');
       expect(JSON.stringify(failure) + String((failure as Error).stack)).not.toContain('secret-token-value');
+    });
+
+    describe('getSupplierInvoiceSupplierWid', () => {
+      it('reads the supplier the invoice is booked on', async () => {
+        mockWorkday({ invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Supplier_Reference: wid(supplierWid) })])] });
+        await expect(getSupplierInvoiceSupplierWid(mockContext, invoiceWid)).resolves.toBe(supplierWid);
+      });
+
+      it('never logs the request headers of a failed read', async () => {
+        const { debug } = require('@pga/logger');
+        debug.mockClear();
+        mockWorkday({ invoiceError: Object.assign(new Error('socket hang up'), { request: { headers: { Authorization: 'Bearer secret-token-value' } } }) });
+
+        await expect(getSupplierInvoiceSupplierWid(mockContext, invoiceWid)).rejects.toThrow();
+
+        const logged = JSON.stringify(debug.mock.calls);
+        expect(logged).toContain('socket hang up');
+        expect(logged).not.toContain('secret-token-value');
+      });
     });
 
     it('rejects a malformed adjustment id', async () => {

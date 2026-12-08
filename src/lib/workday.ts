@@ -2640,7 +2640,7 @@ export async function getSupplierInvoiceWithAttachments(
     debug('Requesting Supplier Invoice with attachments from Workday');
     client.Get_Supplier_Invoices(request, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Supplier_Invoices):', err);
+        debug('Error from Workday SOAP (Get_Supplier_Invoices):', summarizeSoapError(err));
         return reject(err);
       }
       debug('Workday SOAP response received');
@@ -2754,7 +2754,7 @@ export async function getSupplierInvoice(
     debug('Requesting Supplier Invoice from Workday');
     client.Get_Supplier_Invoices(request, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Supplier_Invoices):', err);
+        debug('Error from Workday SOAP (Get_Supplier_Invoices):', summarizeSoapError(err));
         return reject(err);
       }
       debug('Workday SOAP response received');
@@ -3170,7 +3170,7 @@ export async function getWorkQueueTagWIDs(
     debug('Requesting work queue tags from Workday');
     client.Get_Supplier_Invoice_Work_Queue_Tags(request, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Supplier_Invoice_Work_Queue_Tags):', err);
+        debug('Error from Workday SOAP (Get_Supplier_Invoice_Work_Queue_Tags):', summarizeSoapError(err));
         return reject(err);
       }
       debug('Workday SOAP response received for work queue tags');
@@ -4041,7 +4041,7 @@ export async function getPurchaseOrder(
 
     client.Get_Purchase_Orders(request, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Purchase_Orders):', err);
+        debug('Error from Workday SOAP (Get_Purchase_Orders):', summarizeSoapError(err));
         return reject(err);
       }
       debug('Get_Purchase_Orders response received');
@@ -4070,7 +4070,7 @@ export async function getAllPaymentTerms(
 
     client.Get_Payment_Terms(request, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Payment_Terms):', err);
+        debug('Error from Workday SOAP (Get_Payment_Terms):', summarizeSoapError(err));
         return reject(err);
       }
       debug('Get_Payment_Terms response received');
