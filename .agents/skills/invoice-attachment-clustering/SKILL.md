@@ -252,6 +252,12 @@ invoice number, and concurrent double-fires.
   `invoice` whose document is now detected as a credit memo (an earlier run
   booked it as a regular invoice) skips with `needsManualReview` while that
   invoice is live; once AP cancels it, a re-trigger books the adjustment. The
+  claim and registry check run for a credit memo even when
+  `INVOICE_ATTACHMENT_CLUSTERING_ENABLED` is off, because a credit is never
+  updated and a second trigger must not book it twice. A skipped resend keeps
+  the row's `document_kind` when it advances the watermark, and a canceled
+  credit adjustment is replaced by another credit adjustment even when the new
+  scan alone is not detected as a credit memo. The
   generated-number liveness checks accept either kind of document.
 - Duplicate supplier invoice numbers: when Workday rejects a supplier invoice
   number already used for that supplier, the create stops and reports the

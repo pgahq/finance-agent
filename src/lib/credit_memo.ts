@@ -6,6 +6,7 @@ import { chargeAmount, type FinalInvoiceLine } from './invoice_lines.js';
  */
 
 const CREDIT_TITLE = /(?<![a-z0-9])credit[\s_.-]*(?:memo(?:randum)?|note)s?(?![a-z0-9])/i;
+const INVOICE_TITLE = /(?<![a-z0-9])invoice(?![a-z0-9])|(?<![a-z0-9])inv[\s_-]?\d/i;
 
 export type CreditMemoBasis = 'title' | 'negative_total';
 
@@ -15,7 +16,7 @@ export interface CreditMemoDetection {
 }
 
 export interface CreditMemoSignals {
-  /** Every document in the invoice's cluster. */
+  /** Every document in the invoice's cluster, the invoice file first and its backup after it. */
   fileNames: string[];
   extractedAmountDue?: string | null;
   /** Lines as submitted, in the sign the document prints them. */
@@ -35,12 +36,15 @@ function lineAmount(line: CreditMemoSignals['lines'][number]): number | undefine
 }
 
 /**
- * A document is a credit memo when every document in its cluster is titled "credit memo" or "credit note", or when
+ * A document is a credit memo when its invoice file is titled "credit memo" or "credit note" and no other file in the
+ * cluster is titled like an invoice (backup such as a W-9 does not count against it), or when
  * the amount due is printed negative and the lines agree (net negative, or no row was read at all). A stray minus on
  * an invoice whose lines are positive stays an invoice.
  */
 export function detectCreditMemo(signals: CreditMemoSignals): CreditMemoDetection {
-  if (signals.fileNames.length > 0 && signals.fileNames.every(name => CREDIT_TITLE.test(name))) {
+  const [invoiceFile, ...otherFiles] = signals.fileNames;
+  if (invoiceFile !== undefined && CREDIT_TITLE.test(invoiceFile)
+    && otherFiles.every(name => CREDIT_TITLE.test(name) || !INVOICE_TITLE.test(name))) {
     return { isCreditMemo: true, basis: 'title' };
   }
   const amountDue = chargeAmount(signals.extractedAmountDue);
@@ -56,16 +60,16 @@ export function detectCreditMemo(signals: CreditMemoSignals): CreditMemoDetectio
  * already in that sign. Every line goes in as an amount-only credit line, never as PO quantity.
  */
 export function toCreditAdjustmentLines(lines: FinalInvoiceLine[]): FinalInvoiceLine[] {
-  const flip = netLineAmount(lines) < 0;
+  const sign = netLineAmount(lines) < 0 ? -1 : 1;
   return lines.map(line => {
-    if (!flip) return { ...line, creditAdjustmentLine: true };
     const amount = lineAmount(line);
     return {
       ...line,
       creditAdjustmentLine: true,
-      quantity: line.quantity != null ? Math.abs(line.quantity) : line.quantity,
-      unitCost: line.unitCost != null ? Math.abs(line.unitCost) : line.unitCost,
-      extendedAmount: amount != null ? Math.round(-amount * 1000) / 1000 + 0 : line.extendedAmount,
+      quantity: sign < 0 && line.quantity != null ? Math.abs(line.quantity) : line.quantity,
+      unitCost: sign < 0 && line.unitCost != null ? Math.abs(line.unitCost) : line.unitCost,
+      // An amount-only line is sent as its extended amount, so a line printed as quantity x price gets it now.
+      extendedAmount: amount != null ? Math.round(sign * amount * 1000) / 1000 + 0 : line.extendedAmount,
     };
   });
 }
@@ -88,7 +92,7 @@ const CODING_CONTEXT = /\b(?:cod(?:e|ed|es|ing)|worktags?|cost\s*cent(?:er|re)|s
 const SENTENCE_BREAK = /(?<=[.!?])\s+|\n+/;
 const INVOICE_REFERENCE_PHRASE = new RegExp(
   '\\b(?:original\\s+invoice|invoice\\s+being\\s+credited|credit(?:s|ed|ing)?(?:\\s+memo)?\\s+(?:(?:was|is|were)\\s+)?(?:for\\s+|against\\s+|on\\s+)?invoice|against\\s+invoice|appl(?:y|ies|ied)\\s+to\\s+invoice|adjust(?:s|ment|ing)?\\s+(?:to\\s+|for\\s+|against\\s+)?invoice)'
-  + '\\s*(?:no\\.?|number|num|#)?\\s*[:#-]?\\s*([A-Z0-9][A-Z0-9\\-_/]{2,29})',
+  + '\\s*(?:no\\.?|number|num|#)?\\s*[:#-]?\\s*([A-Z0-9][A-Z0-9\\-_/.]{2,39})(?![A-Z0-9\\-_/.])',
   'gi'
 );
 
@@ -145,7 +149,8 @@ export type OriginalInvoiceLookup =
   | { status: 'not_found' }
   | { status: 'ambiguous' }
   | { status: 'other_supplier' }
-  | { status: 'error' };
+  | { status: 'error' }
+  | { status: 'incomplete' };
 
 /**
  * Looks each named candidate up and links only when they all point at one live invoice of the same supplier.
@@ -169,6 +174,7 @@ export async function resolveOriginalInvoice(
     else if (result.status === 'ambiguous') problems.push(`${candidate.value} matches more than one invoice in Workday`);
     else if (result.status === 'other_supplier') problems.push(`${candidate.value} is on a different supplier in Workday`);
     else if (result.status === 'error') problems.push(`the Workday lookup for ${candidate.value} failed`);
+    else if (result.status === 'incomplete') problems.push(`the search of this supplier's invoices for ${candidate.value} did not finish, so a second invoice with that number could not be ruled out`);
     else problems.push(`${candidate.value} was not found in Workday for this supplier`);
   }
   if (found.size === 1 && problems.length === 0) return { status: 'linked', original: [...found.values()][0] };

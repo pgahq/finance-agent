@@ -2315,7 +2315,7 @@ function soapFaultMessage(error: unknown): string {
   return 'Workday SOAP error';
 }
 
-function summarizeSoapError(error: unknown): {
+export function summarizeSoapError(error: unknown): {
   name: string;
   message: string;
   statusCode?: number;
@@ -2786,6 +2786,7 @@ export async function getSupplierInvoice(
 const EARLIER_INVOICE_PAGE_SIZE = 100;
 const EARLIER_INVOICE_MAX_PAGES = 10;
 const NOT_A_BILL_STATUS = /cancel|denied|rescind/i;
+const MISSING_REFERENCE_FAULT = /invalid id value|not a valid id value/i;
 
 /**
  * The invoice numbers (SUPIN) of the supplier's invoices in a Get_Supplier_Invoices response whose Control_Amount_Total
@@ -2938,6 +2939,8 @@ export async function lookupOriginalInvoice(
     }
   }
   if (matches.size > 1) return { status: 'ambiguous' };
+  // A match in the pages read does not prove it is the only one when the supplier has more pages than were read.
+  if (totalPages > EARLIER_INVOICE_MAX_PAGES) return { status: 'incomplete' };
   const [match] = [...matches.values()];
   return match ? { status: 'found', original: match } : { status: 'not_found' };
 }
@@ -2991,8 +2994,10 @@ export async function getSupplierInvoiceAdjustmentStatus(
   try {
     adjustment = await readSupplierInvoiceAdjustment(context, workdayID);
   } catch (error) {
-    // A WID that is not an adjustment is a validation fault, not an outage.
-    if (isWorkdayValidationError(error)) return { found: false, isCanceled: false };
+    // Only a fault that says the ID is not an adjustment means it is gone; any other fault is not proof of that.
+    if (isWorkdayValidationError(error) && MISSING_REFERENCE_FAULT.test(summarizeValidationError(error))) {
+      return { found: false, isCanceled: false };
+    }
     throw error;
   }
   if (!adjustment) return { found: false, isCanceled: false };

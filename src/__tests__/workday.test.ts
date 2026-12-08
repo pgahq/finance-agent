@@ -694,6 +694,17 @@ describe('Workday utilities', () => {
         .resolves.toMatchObject({ status: 'found', original: { workdayId: invoiceWid, invoiceNumber: 'SUPIN-400001' } });
     });
 
+    it('does not link a supplier invoice number when the supplier has more pages than were searched', async () => {
+      mockWorkday({
+        invoicePages: Array.from({ length: 10 }, (_, index) => ({
+          Response_Data: { Supplier_Invoice: index === 0 ? [invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210' })] : [] },
+          Response_Results: { Total_Pages: 11 },
+        })),
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toEqual({ status: 'incomplete' });
+    });
+
     it('calls a supplier invoice number ambiguous when two live invoices carry it', async () => {
       mockWorkday({
         invoicePages: [supplierInvoicePage([
@@ -721,6 +732,8 @@ describe('Workday utilities', () => {
     it('treats a validation fault as not found but lets other Workday errors through', async () => {
       mockWorkday({ adjustmentError: { Validation_Fault: { Validation_Error: [{ Message: 'Invalid ID value.', Detail_Message: 'Invalid ID value.', Xpath: '/x' }] } } });
       await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toEqual({ found: false, isCanceled: false });
+      mockWorkday({ adjustmentError: { Validation_Fault: { Validation_Error: [{ Message: 'The supplier is inactive.', Detail_Message: 'The supplier is inactive.', Xpath: '/x' }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toBeDefined();
       mockWorkday({ adjustmentError: new Error('connection reset') });
       await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toThrow('connection reset');
     });
@@ -5949,6 +5962,25 @@ describe('Workday utilities', () => {
         expect(lines[0]).toMatchObject({ Quantity: 0, Unit_Cost: 0, Extended_Amount: 1250 });
         expect(lines[0].Purchase_Order_Line_Reference).toBeUndefined();
         expect(JSON.stringify(data)).toContain('Adjusts SUPIN-400001 (supplier invoice number LNS-90210).');
+      });
+
+      it('sends the extended amount of a credit printed as quantity times price with no line total', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+
+        await bookCredit({
+          finalLines: [{ lineOrder: 1, description: 'Credit for two seats', quantity: 2, unitCost: 25 }] as any,
+          extractedAmountDue: '$50.00',
+          creditAdjustment: { reasonId: 'Credit_Memo' },
+        });
+
+        const lines = ([] as any[]).concat(dataOf(captured[0]).Invoice_Line_Replacement_Data);
+        expect(lines[0]).toMatchObject({ Extended_Amount: 50 });
+        expect(dataOf(captured[0]).Control_Total_Amount).toBe(50);
       });
 
       it('only sends top-level fields the adjustment type in the bundled WSDL defines', async () => {

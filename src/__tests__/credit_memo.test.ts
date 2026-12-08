@@ -17,8 +17,15 @@ describe('detectCreditMemo', () => {
     expect(detectCreditMemo({ fileNames: ['lakeside_credit_note.pdf'], extractedAmountDue: null, lines: [], extractedLineCount: 0 }).isCreditMemo).toBe(true);
   });
 
-  it('requires every document in the cluster to be titled a credit memo', () => {
-    expect(detectCreditMemo({ fileNames: ['Credit Memo.pdf', 'Invoice 9.pdf'], extractedAmountDue: '$10.00', lines: [{ quantity: 1, unitCost: 10, extendedAmount: 10 }], extractedLineCount: 1 }).isCreditMemo).toBe(false);
+  it('does not trust a credit title when another file in the cluster is titled like an invoice', () => {
+    const lines = [{ quantity: 1, unitCost: 10, extendedAmount: 10 }];
+    expect(detectCreditMemo({ fileNames: ['Credit Memo.pdf', 'Invoice 9.pdf'], extractedAmountDue: '$10.00', lines, extractedLineCount: 1 }).isCreditMemo).toBe(false);
+    expect(detectCreditMemo({ fileNames: ['INV-1042.pdf', 'Credit Memo.pdf'], extractedAmountDue: '$10.00', lines, extractedLineCount: 1 }).isCreditMemo).toBe(false);
+  });
+
+  it('keeps a credit title when the rest of the cluster is backup', () => {
+    const lines = [{ quantity: 1, unitCost: 10, extendedAmount: 10 }];
+    expect(detectCreditMemo({ fileNames: ['Credit Memo.pdf', 'W-9.pdf', 'Credit Memo page 2.pdf'], extractedAmountDue: '$10.00', lines, extractedLineCount: 1 }).isCreditMemo).toBe(true);
   });
 
   it('detects a negative amount due whose lines agree', () => {
@@ -51,6 +58,15 @@ describe('toCreditAdjustmentLines', () => {
   it('keeps lines already printed positive', () => {
     const [line] = toCreditAdjustmentLines([{ ...creditLine, unitCost: 1250, extendedAmount: 1250 }]);
     expect(line).toMatchObject({ unitCost: 1250, extendedAmount: 1250, creditAdjustmentLine: true });
+  });
+
+  it('sets the extended amount of a credit printed as quantity times price with no line total', () => {
+    const [positive] = toCreditAdjustmentLines([{ lineOrder: 1, description: 'Credit', quantity: 2, unitCost: 25 }]);
+    expect(positive).toMatchObject({ quantity: 2, unitCost: 25, extendedAmount: 50, creditAdjustmentLine: true });
+    const [negative] = toCreditAdjustmentLines([{ lineOrder: 1, description: 'Credit', quantity: -2, unitCost: 25 }]);
+    expect(negative).toMatchObject({ extendedAmount: 50 });
+    const [priced] = toCreditAdjustmentLines([{ lineOrder: 1, description: 'Credit', quantity: 2, unitCost: -25 }]);
+    expect(priced).toMatchObject({ quantity: 2, unitCost: 25, extendedAmount: 50 });
   });
 
   it('does not produce negative zero', () => {
@@ -86,6 +102,12 @@ describe('findOriginalInvoiceCandidates', () => {
 
   it('never counts a SUPIN in a coding request, even in AP notes', () => {
     expect(findOriginalInvoiceCandidates(['Use the same coding as SUPIN-400003'], [], { anySupin: true })).toEqual([]);
+  });
+
+  it('keeps a period inside a supplier invoice number and rejects a number it cannot read in full', () => {
+    expect(findOriginalInvoiceCandidates(['Original invoice INV-123.4'])).toEqual([{ kind: 'supplier_number', value: 'INV-123.4' }]);
+    expect(findOriginalInvoiceCandidates(['This is the credit for invoice INV-123.'])).toEqual([{ kind: 'supplier_number', value: 'INV-123' }]);
+    expect(findOriginalInvoiceCandidates([`Original invoice ${'A1'.repeat(25)}`])).toEqual([]);
   });
 
   it('drops the credit memo own SUPIN from the candidates', () => {
@@ -140,6 +162,7 @@ describe('resolveOriginalInvoice', () => {
     ['ambiguous', 'matches more than one invoice in Workday'],
     ['other_supplier', 'is on a different supplier in Workday'],
     ['error', 'the Workday lookup for SUPIN-400001 failed'],
+    ['incomplete', 'did not finish, so a second invoice with that number could not be ruled out'],
   ])('leaves the credit unlinked on %s', async (status, reason) => {
     const result = await resolveOriginalInvoice([supin], jest.fn().mockResolvedValue({ status }));
     expect(result).toMatchObject({ status: 'unlinked' });

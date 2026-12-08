@@ -86,6 +86,7 @@ jest.mock('../lib/workday.js', () => ({
   getSupplierInvoiceEditability: jest.fn(),
   getSupplierInvoiceAdjustmentStatus: jest.fn().mockResolvedValue({ found: false, isCanceled: false }),
   lookupOriginalInvoice: jest.fn().mockResolvedValue({ status: 'not_found' }),
+  summarizeSoapError: jest.fn((error: any) => ({ name: error?.name, message: error?.message, statusCode: error?.response?.statusCode })),
   findSupplierInvoiceNumbersByTotal: jest.fn().mockResolvedValue([]),
 }));
 
@@ -7599,6 +7600,63 @@ describe('create_invoice', () => {
       expect(credit.unlinkedReason).toContain('match more than one invoice (SUPIN-400001, SUPIN-400002)');
     });
 
+    it('does not treat a cluster as a credit memo when another file in it is titled like an invoice', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, loadEnv } = creditRequire();
+      loadEnv.mockResolvedValue({ ...creditEnv, INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+
+      await processor({
+        data: [{
+          conversationId: '1234567890',
+          clustered: true,
+          attachments: [
+            attachmentRequest('new-invoices/req-mixed/credit.pdf', 'Credit Memo.pdf'),
+            attachmentRequest('new-invoices/req-mixed/invoice.pdf', 'Invoice.pdf'),
+          ],
+        }],
+      } as any);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment).toBeUndefined();
+    });
+
+    it('books the credit unlinked, and stops waiting, when the original lookup never answers', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      try {
+        const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+        workday.lookupOriginalInvoice.mockReturnValue(new Promise(() => undefined));
+
+        const processing = processor({ data: [creditRequest('credit_memo_CM-20417.pdf', apNote('Adjustment against SUPIN-400001.'))] } as any);
+        await jest.advanceTimersByTimeAsync(30_000);
+        await processing;
+
+        const credit = workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment;
+        expect(credit.original).toBeUndefined();
+        expect(credit.unlinkedReason).toContain('the Workday lookup for SUPIN-400001 failed');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not log the raw error of a failed original lookup', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+      workday.lookupOriginalInvoice.mockRejectedValue(Object.assign(new Error('socket hang up'), {
+        response: { statusCode: 502 },
+        request: { headers: { Authorization: 'Bearer secret-token-value' } },
+      }));
+
+      await processor({ data: [creditRequest('credit_memo_CM-20417.pdf', apNote('Adjustment against SUPIN-400001.'))] } as any);
+
+      const logged = JSON.stringify(require('@pga/logger').debug.mock.calls);
+      expect(logged).toContain('socket hang up');
+      expect(logged).not.toContain('secret-token-value');
+    });
+
     it('detects a credit memo from a negative amount due when the file name does not say so', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
       invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
@@ -7696,6 +7754,92 @@ describe('create_invoice', () => {
         expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
         expect(workday.submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
         expect(slack.notifyResult.mock.calls[0][3]).toMatchObject({ skipped: true, invoiceNumber: 'SUPIN-400010' });
+      });
+
+      it('keeps the credit adjustment kind when a skip advances the watermark, so the next resend still finds it', async () => {
+        const { processor, workday, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
+        loadEnv.mockResolvedValue({ ...creditEnv, INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+        registry.getConversationSupplierInvoice.mockResolvedValue(registered());
+        workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft' });
+
+        await processor({ data: [clusterRequest(200)] } as any);
+
+        expect(registry.upsertConversationSupplierInvoice).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ lastProcessedReceivedAt: 200, documentKind: 'credit_adjustment' }),
+        );
+      });
+
+      it('runs the claim and registry check for a credit even when clustering is off', async () => {
+        const { processor, workday, slack, invoiceEnrichment, invoiceLines, registry } = creditRequire();
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+        registry.getConversationSupplierInvoice.mockResolvedValue(registered());
+        workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft' });
+
+        await processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+        expect(registry.acquireConversationInvoiceClaim).toHaveBeenCalled();
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slack.notifyResult.mock.calls[0][3]).toMatchObject({ skipped: true, invoiceNumber: 'SUPIN-400010' });
+      });
+
+      it('records a credit in the registry when clustering is off, so a second trigger finds it', async () => {
+        const { processor, workday, invoiceEnrichment, invoiceLines, registry } = creditRequire();
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+        registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+        workday.submitNewSupplierInvoice.mockResolvedValue(booked({ unlinkedReason: 'none named' }));
+
+        await processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+        expect(registry.upsertConversationSupplierInvoice).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ workdayInvoiceWid: 'new-adjustment-wid', documentKind: 'credit_adjustment' }),
+        );
+      });
+
+      it('replaces a canceled credit adjustment with another credit adjustment, even when the new scan is not detected as a credit memo', async () => {
+        const { processor, workday, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
+        loadEnv.mockResolvedValue({ ...creditEnv, INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+        registry.getConversationSupplierInvoice.mockResolvedValue(registered({ supplierInvoiceNumber: 'INV-001', lastProcessedReceivedAt: 100 }));
+        workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: true });
+        workday.submitNewSupplierInvoice.mockResolvedValue(booked({ unlinkedReason: 'none named' }));
+
+        await processor({
+          data: [{
+            conversationId: '1234567890',
+            clustered: true,
+            attachments: [{ ...attachmentRequest('new-invoices/req-rescan/scan.pdf', 'scan.pdf'), receivedAt: 300 }],
+          }],
+        } as any);
+
+        expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+        expect(workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment).toMatchObject({ reasonId: 'Credit_Memo' });
+      });
+
+      it('does not replace a canceled credit adjustment with a regular invoice when no reason is configured', async () => {
+        const { processor, workday, slack, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
+        loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+        registry.getConversationSupplierInvoice.mockResolvedValue(registered({ supplierInvoiceNumber: 'INV-001', lastProcessedReceivedAt: 100 }));
+        workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: true });
+
+        await processor({
+          data: [{
+            conversationId: '1234567890',
+            clustered: true,
+            attachments: [{ ...attachmentRequest('new-invoices/req-rescan/scan.pdf', 'scan.pdf'), receivedAt: 300 }],
+          }],
+        } as any);
+
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slack.notifyResult.mock.calls[0][3].creditMemoManualEntry).toBeDefined();
       });
 
       it('does not replace a canceled credit adjustment unless a newer document arrives', async () => {

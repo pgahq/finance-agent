@@ -184,6 +184,7 @@ import {
   loadPurchaseOrder,
   lookupOriginalInvoice,
   markPurchaseOrderLineAvailability,
+  summarizeSoapError,
   purchaseOrderLineFallbackNote,
   submitNewSupplierInvoice,
   submitSupplierInvoiceUpdate,
@@ -939,6 +940,9 @@ async function supplierDocumentIsLive(context: ProcessingContext, workdayId: str
   return adjustment.found && !adjustment.isCanceled;
 }
 
+// A slow search must leave time to book the credit unlinked within the Lambda timeout.
+const ORIGINAL_INVOICE_LOOKUP_TIMEOUT_MS = 20_000;
+
 async function resolveCreditMemoOriginal(options: {
   supplierWID?: string;
   texts: Array<string | null | undefined>;
@@ -958,11 +962,18 @@ async function resolveCreditMemoOriginal(options: {
   }
   // A failed lookup must not stop the credit from being booked: it goes in unlinked and the note says why.
   return resolveOriginalInvoice(candidates, async (candidate) => {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      return await options.lookup(candidate, supplierWID);
+      const timeout = new Promise<OriginalInvoiceLookup>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'error' }), ORIGINAL_INVOICE_LOOKUP_TIMEOUT_MS);
+      });
+      return await Promise.race([options.lookup(candidate, supplierWID), timeout]);
     } catch (error) {
-      debug('Original invoice lookup failed', { candidate, error });
+      // The raw SOAP error can carry request headers, including the bearer token.
+      debug('Original invoice lookup failed', { candidate, error: summarizeSoapError(error) });
       return { status: 'error' };
+    } finally {
+      clearTimeout(timer);
     }
   });
 }
@@ -2131,7 +2142,7 @@ async function processInvoiceCluster(
     }
 
     const creditMemo = detectCreditMemo({
-      fileNames: [fileName],
+      fileNames: loaded.map((file) => file.fileName),
       extractedAmountDue,
       lines: finalLines,
       extractedLineCount: result.extractedInvoiceLines?.length ?? 0,
@@ -2150,7 +2161,9 @@ async function processInvoiceCluster(
       : undefined;
     let replacedInvoice: ConversationSupplierInvoice | undefined;
 
-    if (clusteringEnabled && conversationId && registryNumber) {
+    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is.
+    const registryActive = (clusteringEnabled || creditMemo.isCreditMemo) && conversationId && registryNumber;
+    if (registryActive) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
       if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken))) {
@@ -2206,6 +2219,7 @@ async function processInvoiceCluster(
               workdayInvoiceWid: existing.workdayInvoiceWid,
               workdayInvoiceNumber: existing.workdayInvoiceNumber,
               lastProcessedReceivedAt: clusterReceivedAt,
+              ...(existing.documentKind ? { documentKind: existing.documentKind } : {}),
             });
           } catch (error) {
             debug('Failed to advance conversation invoice registry watermark after skip:', error);
@@ -2383,8 +2397,11 @@ async function processInvoiceCluster(
       }
     }
 
+    // A credit adjustment AP canceled is replaced by another credit adjustment, even when this scan alone would not be
+    // detected as a credit memo; it is never replaced by a regular invoice.
+    const bookAsCredit = creditMemo.isCreditMemo || replacedInvoice?.documentKind === 'credit_adjustment';
     const creditAdjustmentReasonId = process.env.WORKDAY_CREDIT_ADJUSTMENT_REASON_ID?.trim();
-    if (creditMemo.isCreditMemo && !creditAdjustmentReasonId) {
+    if (bookAsCredit && !creditAdjustmentReasonId) {
       debug('Credit memo not booked: WORKDAY_CREDIT_ADJUSTMENT_REASON_ID is not configured');
       await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
         ...sharedSlackDetails,
@@ -2394,7 +2411,7 @@ async function processInvoiceCluster(
       }, conversationId, intercomAppId));
       return;
     }
-    const creditOriginal = creditMemo.isCreditMemo
+    const creditOriginal = bookAsCredit
       ? await resolveCreditMemoOriginal({
         supplierWID: isRealSupplier(submitSupplierWID) ? submitSupplierWID : undefined,
         texts: [
@@ -2414,7 +2431,7 @@ async function processInvoiceCluster(
     const replacedInvoiceLabel = replacedInvoice
       ? replacedInvoice.workdayInvoiceNumber ?? replacedInvoice.workdayInvoiceWid
       : undefined;
-    const trackResends = Boolean(clusteringEnabled && conversationId && registryNumber);
+    const trackResends = Boolean(registryActive);
     const createCurrency = await decideCurrency(submitSupplierWID, false);
     const createOutcome = await submitNewSupplierInvoice(context, {
       supplierWID: submitSupplierWID,
@@ -2450,7 +2467,7 @@ async function processInvoiceCluster(
       ...(poClosedForInvoicing ? { omitPurchaseOrderLineReference: true } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
       ...(reimbursement ? { keepSupplier: true } : {}),
-      ...(creditMemo.isCreditMemo && creditAdjustmentReasonId ? {
+      ...(bookAsCredit && creditAdjustmentReasonId ? {
         creditAdjustment: {
           reasonId: creditAdjustmentReasonId,
           ...(creditOriginal?.status === 'linked' ? { original: creditOriginal.original } : {}),
