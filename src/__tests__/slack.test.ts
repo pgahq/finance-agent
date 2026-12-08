@@ -678,6 +678,44 @@ describe('notifyResult', () => {
     expect(texts).toContain('re-sent documents need manual review.');
   });
 
+  it('says a credit memo was created as a credit adjustment against the original invoice', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      invoiceWID: 'a'.repeat(32),
+      invoiceNumber: 'SUPIN-400010',
+      creditAdjustment: { line: 'Entered as a credit adjustment against SUPIN-400001 (supplier invoice number LNS-90210).' },
+      attachment: { fileName: 'credit_memo.pdf', contentType: 'application/pdf', sizeBytes: 100, includedInline: true },
+    });
+
+    const texts = postedSlackTexts(global.fetch as jest.Mock);
+    expect(texts).toContain('created credit adjustment `SUPIN-400010`');
+    expect(texts).toContain('*Workday Credit Adjustment*');
+    expect(texts).toContain('Entered as a credit adjustment against SUPIN-400001 (supplier invoice number LNS-90210).');
+    expect(texts).not.toContain('*Workday Invoice*');
+  });
+
+  it('says when a credit adjustment was entered without an original invoice', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      invoiceWID: 'a'.repeat(32),
+      invoiceNumber: 'SUPIN-400010',
+      creditAdjustment: { line: 'Entered as a credit adjustment. No original invoice was linked: the credit memo and the conversation do not name an original invoice.' },
+    });
+
+    expect(postedSlackTexts(global.fetch as jest.Mock)).toContain('No original invoice was linked');
+  });
+
+  it('tells AP to enter a credit memo manually when the agent cannot book it', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      creditMemoManualEntry: { reason: 'no adjustment reason is configured for the agent' },
+      attachment: { fileName: 'credit_memo.pdf', contentType: 'application/pdf', sizeBytes: 100, includedInline: true },
+    });
+
+    const texts = postedSlackTexts(global.fetch as jest.Mock);
+    expect(texts).toContain('found a credit memo it cannot book');
+    expect(texts).toContain('Not created: no adjustment reason is configured for the agent.');
+    expect(texts).toContain('enter this one in Workday manually');
+    expect(texts).not.toContain('created `');
+  });
+
   it('keeps resend headlines when Workday returned only a WID', async () => {
     await notifyResult('create_invoice', 'success', 1000, {
       invoiceWID: 'b'.repeat(32),

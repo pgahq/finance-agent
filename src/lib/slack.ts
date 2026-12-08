@@ -200,17 +200,45 @@ function appendReimbursementManualEntryBlock(blocks: SlackBlock[], entry: Record
   return true;
 }
 
+function creditMemoManualEntryReason(details: unknown): string | undefined {
+  const entry = (details as { creditMemoManualEntry?: { reason?: unknown } } | undefined)?.creditMemoManualEntry;
+  return typeof entry?.reason === 'string' && entry.reason.trim() ? entry.reason.trim() : undefined;
+}
+
+function creditAdjustmentLine(details: unknown): string | undefined {
+  const line = (details as { creditAdjustment?: { line?: unknown } } | undefined)?.creditAdjustment?.line;
+  return typeof line === 'string' && line.trim() ? line.trim() : undefined;
+}
+
+function appendCreditMemoManualEntryBlock(blocks: SlackBlock[], reason: string): void {
+  const lines = [
+    `Not created: ${escapeSlackMrkdwn(reason)}.`,
+    'Nothing was written to Workday. A credit memo is entered as a Supplier Invoice Adjustment, never as a regular invoice, so enter this one in Workday manually.',
+  ];
+  blocks.push({
+    type: 'section',
+    text: { type: 'mrkdwn', text: truncateSlackText(`*Credit memo*\n${lines.map((line) => `• ${line}`).join('\n')}`) }
+  });
+}
+
 function appendCreateInvoiceSuccessBlocks(blocks: SlackBlock[], details: Record<string, unknown>): void {
   if (details.reimbursementManualEntry && typeof details.reimbursementManualEntry === 'object'
     && appendReimbursementManualEntryBlock(blocks, details.reimbursementManualEntry as Record<string, unknown>)) {
     return;
   }
+  const manualEntryReason = creditMemoManualEntryReason(details);
+  if (manualEntryReason) {
+    appendCreditMemoManualEntryBlock(blocks, manualEntryReason);
+    return;
+  }
   const changeLines: string[] = [];
   const fallbackLines: string[] = [];
 
+  const creditLine = creditAdjustmentLine(details);
   if (typeof details.invoiceNumber === 'string' && details.invoiceNumber) {
-    changeLines.push(workdayInvoiceChangeLine(details.invoiceNumber, workdayUrlFromDetails(details)));
+    changeLines.push(workdayInvoiceChangeLine(details.invoiceNumber, workdayUrlFromDetails(details), creditLine ? 'Workday Credit Adjustment' : undefined));
   }
+  if (creditLine) changeLines.push(escapeSlackMrkdwn(creditLine));
 
   const supplier = details.supplier as {
     status?: string;
@@ -478,9 +506,9 @@ function workdayUrlFromDetails(details?: unknown): string | undefined {
   return buildWorkdayObjectDeeplink(invoiceWorkdayIdFromDetails(details));
 }
 
-function workdayInvoiceChangeLine(invoiceNumber: string, workdayUrl?: string): string {
-  if (workdayUrl) return `*Workday Invoice* → <${workdayUrl}|${invoiceNumber}>`;
-  return `*Workday Invoice* → \`${invoiceNumber}\``;
+function workdayInvoiceChangeLine(invoiceNumber: string, workdayUrl?: string, label = 'Workday Invoice'): string {
+  if (workdayUrl) return `*${label}* → <${workdayUrl}|${invoiceNumber}>`;
+  return `*${label}* → \`${invoiceNumber}\``;
 }
 
 function appendNotificationLinks(
@@ -747,6 +775,7 @@ export async function notifyResult(
       canceledNotReplaced?: unknown;
       inProgressElsewhere?: unknown;
       reimbursementManualEntry?: unknown;
+      creditMemoManualEntry?: unknown;
     } | undefined
     : undefined;
   // Resend outcomes must stay visible even when Workday returned no invoice number, so fall back to the WID.
@@ -759,6 +788,8 @@ export async function notifyResult(
     ? 'another run is processing it'
     : createDetails?.canceledNotReplaced === true ? 'canceled; not replaced' : 'nothing new';
   const reimbursementManualEntry = Boolean(createDetails?.reimbursementManualEntry);
+  const creditMemoManualEntry = Boolean(creditMemoManualEntryReason(createDetails));
+  const createdLabel = creditAdjustmentLine(createDetails ?? details) ? 'credit adjustment ' : '';
   const invoiceRef = resendInvoiceLabel ? ` for \`${resendInvoiceLabel}\`` : '';
 
   const shadowDetails = lambdaName === 'create_invoice_shadow' && status === 'success'
@@ -777,6 +808,8 @@ export async function notifyResult(
     ? `👀 *${lambdaName}* would create ${shadowInvoiceCount} invoice${shadowInvoiceCount === 1 ? '' : 's'} from ${shadowPdfCount} PDF${shadowPdfCount === 1 ? '' : 's'} (shadow: nothing written) in ${timeText}`
     : reimbursementManualEntry
     ? `⚠️ *${lambdaName}* found a reimbursement packet it cannot book; enter it manually (no invoice created) in ${timeText}`
+    : creditMemoManualEntry
+    ? `⚠️ *${lambdaName}* found a credit memo it cannot book; enter it manually (nothing created) in ${timeText}`
     : needsManualReview
     ? `⚠️ *${lambdaName}* needs manual review${invoiceRef} (resend not applied) in ${timeText}`
     : skippedInvoice
@@ -785,10 +818,10 @@ export async function notifyResult(
         ? `${statusEmoji} *${lambdaName}* updated${resendInvoiceLabel ? ` \`${resendInvoiceLabel}\`` : ' invoice'} in ${timeText}`
         : createdInvoiceNumber
           ? ((details as { amountMismatch?: unknown } | undefined)?.amountMismatch === true
-            ? `⚠️ *${lambdaName}* created \`${createdInvoiceNumber}\` with an amount mismatch (review before approving) in ${timeText}`
+            ? `⚠️ *${lambdaName}* created ${createdLabel}\`${createdInvoiceNumber}\` with an amount mismatch (review before approving) in ${timeText}`
             : multipleInvoicesMessage((details as { multipleInvoices?: unknown } | undefined)?.multipleInvoices)
-              ? `⚠️ *${lambdaName}* created \`${createdInvoiceNumber}\` from a PDF with more than one invoice (enter the rest manually) in ${timeText}`
-              : `${statusEmoji} *${lambdaName}* created \`${createdInvoiceNumber}\` in ${timeText}`)
+              ? `⚠️ *${lambdaName}* created ${createdLabel}\`${createdInvoiceNumber}\` from a PDF with more than one invoice (enter the rest manually) in ${timeText}`
+              : `${statusEmoji} *${lambdaName}* created ${createdLabel}\`${createdInvoiceNumber}\` in ${timeText}`)
           : `${statusEmoji} *${lambdaName}* function ran *${statusText}* in ${timeText}`;
 
   if (context) {

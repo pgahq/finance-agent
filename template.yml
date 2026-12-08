@@ -63,6 +63,13 @@ Parameters:
       invoices whose documents print supplier bank details. Empty disables the tag (set per environment in CircleCI).
       Workday rejects an unknown ID.
     Default: ""
+  CreditAdjustmentReasonId:
+    Type: String
+    Description: >-
+      Adjustment_Reason_ID of the Workday Supplier Invoice Adjustment reason the agent sets on every credit memo it
+      books as an adjustment. Empty means no credit memo is booked: the run posts a manual-entry message to Slack
+      instead. Workday rejects an unknown ID (set per environment in CircleCI).
+    Default: ""
   JevAuditMode:
     Type: String
     Description: >-
@@ -118,6 +125,7 @@ Globals:
         WORKDAY_REFRESH_TOKEN: ssm:/finance-agent/workday-refresh-token
         WORKDAY_AGENT_MODIFIED_TAG_WID: FINAGENT-invoice-modified
         WORKDAY_BANKING_INFO_TAG_REF_ID: !Ref BankingInfoTagRefId
+        WORKDAY_CREDIT_ADJUSTMENT_REASON_ID: !Ref CreditAdjustmentReasonId
         WORKDAY_DEFAULT_SUPPLIER_WID: 29ce29920bac1001634359c103bb0000
         WORKDAY_DEFAULT_COMPANY_NAME: Default OCR Company
         FALLBACK_FUND_ID: !Ref FallbackFundId
