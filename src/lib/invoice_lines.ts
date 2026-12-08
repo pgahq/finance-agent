@@ -152,13 +152,16 @@ export interface FinalInvoiceLine {
   supplierInvoiceSplitLineData?: PurchaseOrderLineSplit[];
   /** The PO service line code matched this row to; the line is never moved to header freight or tax. */
   pinnedPurchaseOrderLineId?: string | null;
+  /** A line of a credit memo booked as a Supplier Invoice Adjustment: sent as an amount-only credit, never as PO quantity. */
+  creditAdjustmentLine?: boolean;
 }
 
 // Extraction sets hasDiscount on merchandise rows that print a discounted net price.
 // Only a row that credits money back is a discount line; a positive row is merchandise
 // and must keep its quantity and PO line link so Workday records the PO as invoiced.
 // A negative line is a credit whatever hasDiscount says: it must not invoice PO line quantity.
-export function isDiscountLine(line: Pick<FinalInvoiceLine, 'hasDiscount' | 'extendedAmount' | 'unitCost'>): boolean {
+export function isDiscountLine(line: Pick<FinalInvoiceLine, 'hasDiscount' | 'extendedAmount' | 'unitCost' | 'creditAdjustmentLine'>): boolean {
+  if (line.creditAdjustmentLine) return true;
   const amount = line.extendedAmount ?? line.unitCost;
   if (amount != null && amount < 0) return true;
   if (line.hasDiscount !== true) return false;

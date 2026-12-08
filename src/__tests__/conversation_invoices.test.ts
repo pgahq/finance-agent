@@ -29,6 +29,7 @@ describe('getConversationSupplierInvoice', () => {
       workday_invoice_wid: 'invoice-wid',
       workday_invoice_number: 'SUPIN-1',
       last_processed_received_at: '1704067200',
+      booked_supplier_wid: 'booked-supplier-wid',
     }]);
 
     await expect(getConversationSupplierInvoice(db, '123', 'INV-100')).resolves.toEqual({
@@ -38,6 +39,8 @@ describe('getConversationSupplierInvoice', () => {
       workdayInvoiceWid: 'invoice-wid',
       workdayInvoiceNumber: 'SUPIN-1',
       lastProcessedReceivedAt: 1704067200,
+      documentKind: 'invoice',
+      bookedSupplierWid: 'booked-supplier-wid',
     });
     expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM conversation_supplier_invoices'), ['123', 'INV-100']);
   });
@@ -58,11 +61,12 @@ describe('upsertConversationSupplierInvoice', () => {
       workdayInvoiceWid: 'invoice-wid',
       workdayInvoiceNumber: 'SUPIN-1',
       lastProcessedReceivedAt: 1704153600,
+      bookedSupplierWid: 'booked-supplier-wid',
     });
 
     expect(query).toHaveBeenCalledWith(
       expect.stringContaining('ON CONFLICT (conversation_id, supplier_invoice_number)'),
-      ['123', 'INV-100', 'supplier-wid', 'invoice-wid', 'SUPIN-1', 1704153600]
+      ['123', 'INV-100', 'supplier-wid', 'invoice-wid', 'SUPIN-1', 1704153600, 'invoice', 'booked-supplier-wid']
     );
     expect(query.mock.calls[0][0]).toContain(
       'last_processed_received_at = GREATEST(conversation_supplier_invoices.last_processed_received_at, EXCLUDED.last_processed_received_at)'

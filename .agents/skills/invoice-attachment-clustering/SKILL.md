@@ -241,6 +241,37 @@ invoice number, and concurrent double-fires.
   number if a sibling clashed with it (`settleGeneratedInvoiceNumber`, best
   effort). A re-trigger of the same document (same SHA-256) reuses its number,
   skipping the create when that invoice is still live in Workday.
+- Credit memos: a credit memo is booked as a Supplier Invoice Adjustment
+  (see `integrations-and-external-contracts`, "Credit memos"), and the registry
+  row records `document_kind = credit_adjustment`. The editability read above
+  cannot see an adjustment, so a credit memo (or a row of that kind) is checked
+  with `getSupplierInvoiceAdjustmentStatus` instead. A live adjustment is never
+  duplicated and never updated: a resend, even with newer documents, skips with
+  a `*Skipped*` note. If AP canceled or deleted it, a newer file in the cluster
+  creates a replacement; a newer message alone does not. A row of kind
+  `invoice` whose document is now detected as a credit memo (an earlier run
+  booked it as a regular invoice) skips with `needsManualReview` while that
+  invoice is live; once AP cancels it, a re-trigger books the adjustment. The
+  claim and registry check run for a credit memo even when
+  `INVOICE_ATTACHMENT_CLUSTERING_ENABLED` is off, because a credit is never
+  updated and a second trigger must not book it twice. A skipped resend keeps
+  the row's `document_kind` when it advances the watermark, and a canceled
+  credit adjustment is replaced by another credit adjustment even when the new
+  scan alone is not detected as a credit memo. With clustering off, a scan that
+  is not a credit memo still takes the claim and reads the registry before it
+  decides (a failed read stops the run; the claim is released at the end); a
+  saved credit adjustment under its number puts it on the credit path, and
+  otherwise the run is a plain per-file invoice that is never updated by a
+  resend. Because the claim key has no supplier, a per-file run (credit or not) that finds the
+  claim held waits (2s polls, up to 120s) rather than skipping, since per-file
+  events are never retried; past that it fails with a Slack error and creates
+  nothing. The created invoice is recorded in the registry (kind `invoice`), so
+  a later run that reads the same document as a credit memo finds it and skips
+  with manual review instead of booking an adjustment beside it. The row key has no supplier either: a credit (or a credit-kind row) that meets a row saved for a different supplier skips with manual review and does not tell AP to cancel either document, and a plain per-file invoice beside another supplier's credit row is booked as usual without overwriting that row. A canceled credit adjustment is
+  replaced only by a file known to be newer than the saved watermark (the
+  per-file request carries `receivedAt`); an unknown date or watermark never
+  revives it. The
+  generated-number liveness checks accept either kind of document.
 - Duplicate supplier invoice numbers: when Workday rejects a supplier invoice
   number already used for that supplier, the create stops and reports the
   original Workday validation message. It does not retry on the fallback
