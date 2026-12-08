@@ -42,6 +42,7 @@ import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, s
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 import { cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundCityTax, cityTaxRefundRows } from './fixtures/city_tax_and_refund.js';
 import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
+import { acmeStagingHeader, acmeStagingRows } from './fixtures/supplier_summary_unitemized.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 
@@ -1892,6 +1893,82 @@ describe('create_invoice', () => {
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('Added "Discount" -$100.00 from the invoice totals as an invoice line');
       expect(notes).not.toContain('Line discount review');
+    });
+  });
+
+  describe('a supplier summary that bills more than the rows itemize (fictional staging invoice)', () => {
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')) || undefined,
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')) || 0,
+        hasDiscount: line.hasDiscount,
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const run = async (overrides: Record<string, unknown> = {}) => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, ...acmeStagingHeader, extractedInvoiceLines: acmeStagingRows, ...overrides });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-acme-staging-summary/invoice.pdf')] } as any);
+      return { ...mocks, submitArgs: mocks.workday.submitNewSupplierInvoice.mock.calls[0][1] };
+    };
+    const submitted = (submitArgs: any) => submitArgs.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount]);
+
+    it('leaves the rate-only row and the unitemized amount off, books the printed discount, and flags both for AP', async () => {
+      const { submitArgs, invoiceLines, slack } = await run();
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].map((line: { description: string }) => line.description)).not.toContain('Project Coordinator');
+      expect(submitted(submitArgs)).toEqual([
+        ['Lead Technician', 4000], ['Audio Engineer', 2800], ['Stagehand', 3000],
+        ['LED Wall Panels', 3000], ['Line Array Speakers', 2000], ['Wireless Microphones', 600],
+        ['Discount', -1500],
+      ]);
+      expect(submitArgs.unitemizedSummaryCents).toBe(140000);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no amount');
+      expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, so $1,400.00 is not itemized on any row.');
+      expect(notes).toContain('Confirm the $1,400.00 with the supplier before approving.');
+      expect(notes).toContain('Added "Discount" -$1,500.00 from the invoice totals as an invoice line.');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('Line total review');
+      const lineReview = slack.notifyResult.mock.calls[0][3].lineReview;
+      expect(lineReview).toEqual(expect.arrayContaining([
+        expect.stringMatching(/^Supplier summary review: The supplier's summary bills/),
+        expect.stringMatching(/^Rate-only rows review: Row "Project Coordinator"/),
+      ]));
+      expect(lineReview.join(' ')).not.toMatch(/Line subtotal review|Line total review/);
+    });
+
+    it('hands submit the unitemized amount so the amount check can point at it', async () => {
+      const { submitArgs } = await run();
+
+      expect(submitArgs.extractedAmountDue).toBe('$16,600.00');
+      expect(submitArgs.unitemizedSummaryCents).toBe(140000);
+    });
+
+    it('keeps today\'s behavior, row and discount included, when no summary categories were read', async () => {
+      const { submitArgs, slack } = await run({ extractedSummaryCategories: null });
+
+      expect(submitArgs.unitemizedSummaryCents).toBeUndefined();
+      expect(submitted(submitArgs).map(([description]: [string]) => description)).not.toContain('Discount');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).not.toContain('Supplier summary review');
+      expect(slack.notifyResult.mock.calls[0][3].lineReview.join(' ')).not.toContain('Supplier summary review');
+    });
+
+    it('does not flag a summary that the rows already itemize', async () => {
+      const { submitArgs } = await run({
+        extractedSummaryCategories: [{ label: 'Labor', amount: '$9,800.00' }, { label: 'Equipment', amount: '$5,600.00' }],
+        extractedAmountDue: '$15,200.00',
+        extractedSummaryCharges: [{ label: 'Discount', amount: '$1,500.00' }],
+      });
+
+      expect(submitArgs.unitemizedSummaryCents).toBeUndefined();
+      expect(submitArgs.buildNotes([])).not.toContain('Supplier summary review');
     });
   });
 

@@ -141,6 +141,18 @@ function escapeSlackMrkdwn(text: string): string {
 
 // Lines quote supplier-controlled invoice descriptions, so each is escaped, capped, and given its
 // own section. The section count is bounded and the last line (the submit-time check) is always kept.
+function appendLineReviewBlock(blocks: SlackBlock[], lineReview: string[]): void {
+  if (lineReview.length === 0) return;
+  // Each note gets its own share of the section, so a long note cannot hide the next one.
+  const shown = lineReview.slice(0, LINE_REVIEW_NOTES_SHOWN);
+  const noteLimit = Math.floor((SLACK_SECTION_TEXT_LIMIT - 20) / shown.length) - 3;
+  const notes = shown.map((note) => `• ${truncateEscapedSlackText(escapeSlackText(note), noteLimit)}`);
+  blocks.push({
+    type: 'section',
+    text: { type: 'mrkdwn', text: truncateSlackText(`*Line review*\n${notes.join('\n')}`) }
+  });
+}
+
 function appendChargeCheckBlock(blocks: SlackBlock[], chargeCheck: string[]): void {
   if (chargeCheck.length === 0) return;
   const shown = chargeCheck.length > CHARGE_CHECK_MAX_SECTIONS
@@ -354,16 +366,7 @@ function appendCreateInvoiceSuccessBlocks(blocks: SlackBlock[], details: Record<
   const lineReview = Array.isArray(details.lineReview)
     ? details.lineReview.filter((note): note is string => typeof note === 'string' && note.length > 0)
     : [];
-  if (lineReview.length && details.skipped !== true) {
-    // Each note gets its own share of the section, so a long note cannot hide the next one.
-    const shown = lineReview.slice(0, LINE_REVIEW_NOTES_SHOWN);
-    const noteLimit = Math.floor((SLACK_SECTION_TEXT_LIMIT - 20) / shown.length) - 3;
-    const notes = shown.map((note) => `• ${truncateEscapedSlackText(escapeSlackText(note), noteLimit)}`);
-    blocks.push({
-      type: 'section',
-      text: { type: 'mrkdwn', text: truncateSlackText(`*Line review*\n${notes.join('\n')}`) }
-    });
-  }
+  if (details.skipped !== true) appendLineReviewBlock(blocks, lineReview);
 
   const deposit = Array.isArray(details.deposit)
     ? details.deposit.filter((line): line is string => typeof line === 'string' && line.length > 0)
@@ -874,6 +877,8 @@ export interface EnrichmentNotification {
   poLineCount?: number;
   /** Duplicate charge lines removed, or lines + freight + tax that do not match the amount due. */
   chargeCheck?: string[];
+  /** Review notes about lines the agent left off or could not itemize; the Workday note carries the same text. */
+  lineReview?: string[];
   suggestedCostCenters?: Array<{ code?: string | null; name: string }>;
   /** One line per budget the invoice was split into from the email's coding. */
   budgetSplit?: string[];
@@ -900,7 +905,7 @@ function dueDateChangeLine(dueDate: string, notApplied?: boolean): string {
 }
 
 export async function notifyEnrichmentResult(notification: EnrichmentNotification): Promise<void> {
-  const { processingTime, invoiceNumber, invoiceWID, canModify, supplier, company, extracted, poLineCount, chargeCheck, suggestedCostCenters, budgetSplit, budgetSplitReview, priorFailures, fallbacks, appliedFallbackLabels } = notification;
+  const { processingTime, invoiceNumber, invoiceWID, canModify, supplier, company, extracted, poLineCount, chargeCheck, lineReview, suggestedCostCenters, budgetSplit, budgetSplitReview, priorFailures, fallbacks, appliedFallbackLabels } = notification;
   const workdayUrl = buildWorkdayObjectDeeplink(invoiceWID);
 
   const timeText = `${(processingTime / 1000).toFixed(2)}s`;
@@ -1035,6 +1040,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
   }
 
   appendChargeCheckBlock(blocks, chargeCheck ?? []);
+  appendLineReviewBlock(blocks, lineReview ?? []);
 
   if (canModify && budgetSplit?.length) {
     blocks.push({

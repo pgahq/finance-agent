@@ -127,6 +127,11 @@ export const InvoiceEnrichmentSchema = z.object({
     amount: z.string().nullable().describe('The amount as printed, keeping a printed minus sign or parentheses. Null when only a rate is printed.'),
   })).nullable().optional().describe('Priced rows in the invoice totals block that are not line items, subtotals, freight, tax, totals, payments, or deposits, such as a decoration fee or a discount. Null when there is none.'),
 
+  extractedSummaryCategories: z.array(z.object({
+    label: z.string().describe('The exact printed label of the category row (e.g. "Equipment", "Labor").'),
+    amount: z.string().describe('The category amount as printed (e.g. "$7,000.00").'),
+  })).nullable().optional().describe('The category rows of a summary block that break the line total down by type (Equipment, Labor, Misc), excluding freight, tax, discounts, and totals. Null when none is printed.'),
+
   extractedLineSubtotal: z.object({
     label: z.string().describe('The exact printed label of the line-table total (e.g. "Total Cost of Contracted Services", "Sub Total").'),
     amount: z.string().describe('The amount as printed (e.g. "$38,255.00").'),

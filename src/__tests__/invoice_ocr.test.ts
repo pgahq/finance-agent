@@ -14,6 +14,7 @@ import { supin472108DeliveryRow, supin472108Header, supin472108PickupRow, supin4
 import { supin474922Header, supin474922Rows } from './fixtures/supin_474922.js';
 import { payrollRechargeHeader, payrollRechargeRows, payrollRechargeSiblingRows } from './fixtures/payroll_recharge.js';
 import { supin477515Rows } from './fixtures/supin_477515.js';
+import { acmeStagingCategories, acmeStagingEquipmentRows, acmeStagingHeader, acmeStagingLaborRows, rateOnlyRow } from './fixtures/supplier_summary_unitemized.js';
 
 jest.mock('@pga/logger', () => ({ debug: jest.fn(), warn: jest.fn() }));
 
@@ -58,7 +59,6 @@ const ocrResult: InvoiceOcrResult = {
     phone: null,
     email: 'kristysawyer@sawyerprivacyconsultants.com',
     taxId: '12-3456789',
-    industry: 'Privacy consulting',
     memo: 'Privacy consulting services for the week of Sept 28',
   },
   printedBillTo: {
@@ -80,6 +80,7 @@ const ocrResult: InvoiceOcrResult = {
   extractedTaxRate: '8.25%',
   extractedOtherCharges: [{ label: 'EnvChg Tax', amount: '$17.00' }],
   extractedSummaryCharges: [{ label: 'Decoration', amount: '$5.00' }, { label: 'Discount 10%', amount: null }],
+  extractedSummaryCategories: [{ label: 'Equipment', amount: '$100.00' }],
   extractedLineSubtotal: null,
   extractedPartialPayment: null,
   extractedPriorPayments: null,
@@ -117,7 +118,6 @@ const ocrResponse: InvoiceOcrResponse = {
     phone: '',
     email: 'kristysawyer@sawyerprivacyconsultants.com',
     taxId: '12-3456789',
-    industry: 'Privacy consulting',
     memo: 'Privacy consulting services for the week of Sept 28',
   },
   printedBillTo: {
@@ -139,6 +139,7 @@ const ocrResponse: InvoiceOcrResponse = {
   extractedTaxRate: '8.25%',
   extractedOtherCharges: [{ label: ' EnvChg Tax ', amount: '$17.00' }, { label: '', amount: '$3.00' }, { label: 'Fuel Surcharge', amount: ' ' }],
   extractedSummaryCharges: [{ label: ' Decoration ', amount: ' $5.00 ' }, { label: '', amount: '$2.00' }, { label: 'Discount 10%', amount: '' }],
+  extractedSummaryCategories: ' Equipment | $100.00 \n\n',
   extractedLineSubtotal: { label: '', amount: '' },
   extractedPartialPayment: { label: '', percent: '', amount: '' },
   extractedPriorPayments: [],
@@ -287,7 +288,15 @@ describe('invoice OCR pass', () => {
 
     expect(jsonSchema.properties.extractedStatementBalances).toMatchObject({ type: 'string' });
     expect(jsonSchema.required).toContain('extractedStatementBalances');
-    expect(Object.keys(jsonSchema.properties.printedSupplier.properties)).toContain('industry');
+    expect(Object.keys(jsonSchema.properties.printedSupplier.properties)).not.toContain('industry');
+  });
+
+  it('reads the summary categories as one string, because industry was dropped from the supplier to make room for them', async () => {
+    const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
+    const jsonSchema: any = await zodSchema(InvoiceOcrSchema).jsonSchema;
+
+    expect(jsonSchema.properties.extractedSummaryCategories).toMatchObject({ type: 'string' });
+    expect(jsonSchema.required).toContain('extractedSummaryCategories');
   });
 
   it('stays within the Anthropic structured-output limits of 16 union-typed and 24 optional parameters', async () => {
@@ -451,6 +460,103 @@ describe('invoice OCR pass', () => {
         extractedLineSubtotal: subtotal,
         extractedPartialPayment: { label: 'Advance Deposit Due', percent: '90%', amount: '$34,429.50' },
         extractedInvoiceLines: rows,
+      });
+
+      it('does not read again when the printed summary bills more than the rows and ties out to the amount due', async () => {
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        mockGetAiResponse.mockResolvedValueOnce({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedInvoiceLines: rows,
+        });
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
+        expect(result?.extractedSecondReadOutcome).toBeUndefined();
+      });
+
+      it('still reads again when the summary ties out but a printed line-table subtotal shows the rows fall short, and asks about rows rather than the amount due', async () => {
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        const response = {
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedLineSubtotal: { label: 'Total Cost of Services', amount: '$15,900.00' },
+          extractedInvoiceLines: rows,
+        };
+        mockGetAiResponse.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
+
+        await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+        expect(mockGetAiResponse.mock.calls[1][0].messages[0].content[0].text).not.toContain('short of the amount due');
+      });
+
+      describe('a printed subtotal with a rate-only row and a summary that ties out', () => {
+        const toRows = (rows: object[]) => rows.map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        const firstRows = toRows([...acmeStagingLaborRows, rateOnlyRow, ...acmeStagingEquipmentRows]);
+        const response = (rows: unknown[]) => ({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedLineSubtotal: { label: 'Total Cost of Services', amount: '$15,900.00' },
+          extractedInvoiceLines: rows,
+        });
+        const missed = (description: string) => toRows([{ ...acmeStagingEquipmentRows[0], description, quantity: 1, unitCost: '$500.00', totalPrice: '$500.00' }])[0];
+
+        it('reads again although the blank rate-only row would make the rows unreadable, and accepts a real missed item', async () => {
+          mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Cable Ramps')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
+        });
+
+        it('keeps a free row with a blank amount out of the second read subtotal sum, so a real missed item still closes the gap', async () => {
+          const freeRow = toRows([{ ...acmeStagingEquipmentRows[0], description: 'Courtesy Cable Cover', quantity: 1, unitCost: '$0.00', totalPrice: '' }])[0];
+          mockGetAiResponse.mockResolvedValueOnce(response([...firstRows, freeRow])).mockResolvedValueOnce(response([...firstRows, freeRow, missed('Cable Ramps')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Cable Ramps', totalPrice: '$500.00' }]);
+        });
+
+        it('accepts a real row that shares a category label but has its own amount', async () => {
+          mockGetAiResponse.mockResolvedValueOnce(response(firstRows)).mockResolvedValueOnce(response([...firstRows, missed('Equipment')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(result?.extractedRowsAddedOnSecondRead).toEqual([{ description: 'Equipment', totalPrice: '$500.00' }]);
+        });
+
+        it('does not accept an added row that repeats a summary category by label and amount', async () => {
+          const withMisc = (rows: unknown[]) => ({ ...response(rows), extractedSummaryCategories: 'Labor | $9,800.00\nEquipment | $7,000.00\nMisc | $500.00' });
+          mockGetAiResponse.mockResolvedValueOnce(withMisc(firstRows)).mockResolvedValueOnce(withMisc([...firstRows, missed('Misc')]));
+
+          const result = await extractInvoiceDocuments([pdf]);
+
+          expect(mockGetAiResponse).toHaveBeenCalledTimes(2);
+          expect(result?.extractedRowsAddedOnSecondRead).toBeUndefined();
+          expect(result?.extractedInvoiceLines).toHaveLength(firstRows.length);
+        });
+      });
+
+      it('does not read again for a row marked N/C when the summary ties out', async () => {
+        const freeRow = { ...acmeStagingEquipmentRows[0], description: 'Courtesy Cable Cover', quantity: 1, unitCost: '', totalPrice: 'N/C' };
+        const rows = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows, freeRow].map(row => ({ ...row, descriptionCells: [] as string[], lineDiscount: '', hasDiscount: false }));
+        mockGetAiResponse.mockResolvedValueOnce({
+          ...ocrResponse,
+          ...acmeStagingHeader,
+          extractedSummaryCategories: acmeStagingCategories.map(category => `${category.label} | ${category.amount}`).join('\n'),
+          extractedInvoiceLines: rows,
+        });
+
+        await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
       });
 
       it('reads the document once more and uses the second read when it matches the printed total', async () => {
@@ -1321,7 +1427,7 @@ describe('invoice OCR pass', () => {
           email: 'kristysawyer@sawyerprivacyconsultants.com',
           taxId: '12-3456789',
           website: null,
-          industry: 'Privacy consulting',
+          industry: null,
           contactPerson: null,
           memo: 'Privacy consulting services for the week of Sept 28',
         },
@@ -1583,6 +1689,52 @@ describe('invoice OCR pass', () => {
       expect(invoiceOcrPrompt).toContain('Do not add a minus sign that is not printed');
       expect(invoiceOcrPrompt).toContain('payments, deposits, applied credits, credit memos, retainers, or refunds');
       expect(InvoiceOcrSchema.shape.extractedSummaryCharges).toBeDefined();
+    });
+  });
+
+  describe('summary category rows', () => {
+    it('keeps labeled categories with an amount in printed order and drops the rest', () => {
+      expect(normalizeInvoiceOcrResult(ocrResponse).extractedSummaryCategories).toEqual([{ label: 'Equipment', amount: '$100.00' }]);
+      expect(normalizeInvoiceOcrResult({ ...ocrResponse, extractedSummaryCategories: '' }).extractedSummaryCategories).toBeNull();
+    });
+
+    it('keeps a totals-block row that repeats a category; the tie-out removes it once the categories are accepted', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $100.00\nLabor | $200.00',
+        extractedSummaryCharges: [{ label: 'equipment', amount: '$100.00' }, { label: 'Decoration', amount: '$5.00' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'equipment', amount: '$100.00' }, { label: 'Decoration', amount: '$5.00' }]);
+      expect(normalized.extractedSummaryCategories).toHaveLength(2);
+    });
+
+    it('drops the whole category set when one row is malformed, because a missing row would change the sum', () => {
+      for (const malformed of ['Equipment | $100.00\nnot a row', 'Equipment | $100.00\n | $5.00', 'Equipment | $100.00\nMisc | ', 'Equipment | $100.00\nA | B | $5.00']) {
+        expect(normalizeInvoiceOcrResult({ ...ocrResponse, extractedSummaryCategories: malformed }).extractedSummaryCategories).toBeNull();
+      }
+    });
+
+    it('keeps every totals charge, including one that repeats a category, for the tie-out and the exact-gap rule to judge', () => {
+      const normalized = normalizeInvoiceOcrResult({
+        ...ocrResponse,
+        extractedSummaryCategories: 'Equipment | $7,000.00\nLabor | $9,800.00',
+        extractedSummaryCharges: [{ label: 'Equipment', amount: '$7,000' }, { label: 'Decoration', amount: '$5.00' }],
+      });
+
+      expect(normalized.extractedSummaryCharges).toEqual([{ label: 'Equipment', amount: '$7,000' }, { label: 'Decoration', amount: '$5.00' }]);
+    });
+
+    it('carries the categories through the merge and leaves them null when no document was read', () => {
+      expect(mergeInvoiceEnrichment(matchingResult, ocrResult).extractedSummaryCategories).toEqual(ocrResult.extractedSummaryCategories);
+      expect(mergeInvoiceEnrichment(matchingResult, undefined).extractedSummaryCategories).toBeNull();
+    });
+
+    it('asks for category rows without computing them, and for an empty amount on a blank extended cell', () => {
+      expect(invoiceOcrPrompt).toContain('Part 5.8: Summary Category Rows');
+      expect(invoiceOcrPrompt).toContain('A category named "Sales" is a category of goods, not sales tax');
+      expect(invoiceOcrPrompt).toContain('**Blank amount cell**');
+      expect(InvoiceOcrSchema.shape.extractedSummaryCategories).toBeDefined();
     });
   });
 

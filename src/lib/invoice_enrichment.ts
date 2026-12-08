@@ -491,6 +491,14 @@ export function formatFreeRowsNotes(note: string | undefined): string {
   return note ? `\n\nFree rows: ${note}` : '';
 }
 
+export function formatRateOnlyRowsNotes(note: string | undefined): string {
+  return note ? `\n\nRate-only rows: ${note}` : '';
+}
+
+export function formatSupplierSummaryNotes(note: string | undefined): string {
+  return note ? `\n\nSupplier summary review: ${note}` : '';
+}
+
 export function formatPositivePoQuantityNotes(note: string | undefined): string {
   return note ? `\n\nPO line quantity: ${note}` : '';
 }

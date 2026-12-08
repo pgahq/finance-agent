@@ -6,8 +6,8 @@ import type { InvoiceEnrichmentResult, InvoiceMatchingResult } from '../prompts/
 import { officeKind, toModelDocument } from './office_to_pdf.js';
 import type { PresignedAttachment } from './types.js';
 import { amountDueGapCents, amountDueShortfallCents, isRetainageHeldLabel, lineSubtotalShortfallCents, NOT_BILLED_WORDS, subtotalFreightCents, sumExtractedLineCents } from './partial_payment.js';
-import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
-import { chargeAmount, formatChargeDollars, normalizeLabel } from './invoice_lines.js';
+import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, planSummaryTieOut, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
+import { chargeAmount, formatChargeDollars, normalizeLabel, removeFreeRows, removeRateOnlyRows } from './invoice_lines.js';
 import { applyStatementCurrentCharges } from './statement_balance.js';
 
 export interface InvoiceAttachmentRole {
@@ -142,7 +142,7 @@ export async function extractInvoiceDocuments(
       const added = rowsAddedBySecondRead(firstRows, retriedRows);
       // A second read replaces the first only when it keeps every first-read row and the rows it adds close the
       // gap to the amount due, or the rows total the printed line total, to the cent, so it can only add rows.
-      if (added && secondReadClosesGap(retryPlan, added, retriedRows)) {
+      if (added && secondReadClosesGap(retryPlan, added, retriedRows, result.extractedSummaryCategories ?? [])) {
         outcome = 'accepted';
         result = {
           ...result,
@@ -247,9 +247,26 @@ interface MissingRowsPlan {
 }
 
 function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined {
-  const lines = result.extractedInvoiceLines ?? [];
+  // A free row and a rate printed with no amount are left off the invoice, so they are left out of the sums here too:
+  // a blank or N/C amount would otherwise make the rows unreadable and hide a real shortfall or the summary tie-out.
+  const printedRows = result.extractedInvoiceLines ?? [];
+  const lines = removeRateOnlyRows(removeFreeRows(printedRows).rows).rows;
   const summed = sumExtractedLineCents(lines);
   if (summed === undefined) return undefined;
+  // A summary that bills more than the rows itemize, and ties out to the amount due, is not a missing row: the amount
+  // due gap it explains is never a reason to read again, so a second read cannot turn it into a billed line. A printed
+  // line-table subtotal that the rows fall short of still is, and only rows that close that subtotal are accepted.
+  const summaryTieOut = planSummaryTieOut({
+    categories: result.extractedSummaryCategories,
+    charges: result.extractedSummaryCharges,
+    amountDue: result.extractedAmountDue,
+    lines,
+    freight: result.extractedFreightAmount ?? undefined,
+    tax: result.extractedTaxAmount ?? undefined,
+    freightCleared: false,
+    taxCleared: false,
+  });
+  const summaryExplainsGap = Boolean(summaryTieOut?.unitemized);
   const printedTaxRows = mergePrintedTaxRows(result.extractedOtherCharges, result.extractedSummaryCharges);
   // A tax the printed rate and the amount due agree on is not a missing row, so it does not call for a second read.
   const rateTax = deriveTaxFromPrintedRate(
@@ -281,7 +298,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
   // Rows, freight, and tax that already reach the amount due leave nothing missing, whatever part of the table a
   // printed subtotal covers (an agreement subtotal can leave a fuel row out).
   if (amountDueGapCents(gapInput) === 0) return undefined;
-  const amountDueShortfall = amountDueShortfallCents(gapInput);
+  const amountDueShortfall = summaryExplainsGap ? undefined : amountDueShortfallCents(gapInput);
   const discountCounted = Boolean(gapInput.creditCents) && (amountDueGapCents({ ...gapInput, creditCents: 0 }) ?? 0) < 0;
   // A subtotal that already contains the freight is compared with the rows without it.
   const subtotalFreight = subtotalFreightCents({
@@ -299,7 +316,7 @@ function missingRowsPlan(result: InvoiceOcrResult): MissingRowsPlan | undefined 
     : lineSubtotalShortfallCents(lines, result.extractedLineSubtotal, subtotalFreight);
   if (amountDueShortfall === undefined && subtotalShortfall === undefined) return undefined;
 
-  const parts = [`A first read returned ${lines.length} rows totaling ${formatChargeDollars(summed / 100)}`];
+  const parts = [`A first read returned ${printedRows.length} rows totaling ${formatChargeDollars(summed / 100)}`];
   if (subtotalShortfall !== undefined && result.extractedLineSubtotal) {
     parts[0] += `, but the document prints ${result.extractedLineSubtotal.amount} as "${result.extractedLineSubtotal.label}"${subtotalFreight > 0 ? `, which includes ${formatChargeDollars(subtotalFreight / 100)} of freight` : ''}.`;
   } else {
@@ -330,15 +347,23 @@ function isNonLineRowLabel(description: string, context?: PayrollTaxContext): bo
 function secondReadClosesGap(
   plan: MissingRowsPlan,
   added: NonNullable<InvoiceOcrResult['extractedInvoiceLines']>,
-  retriedRows: NonNullable<InvoiceOcrResult['extractedInvoiceLines']>
+  retriedRows: NonNullable<InvoiceOcrResult['extractedInvoiceLines']>,
+  categories: Array<{ label: string; amount: string }> = []
 ): boolean {
+  // A row that repeats a summary category, by label and amount together, is the summary, not an itemized row, however
+  // the totals work out. A real row that only shares a category's name has its own amount and stays.
+  const repeatsCategory = (row: { description: string; totalPrice?: string | null }) => categories.some(category => {
+    const amount = chargeAmount(category.amount);
+    return normalizeLabel(category.label) === normalizeLabel(row.description) && amount != null && sumExtractedLineCents([row as never]) === Math.round(amount * 100);
+  });
+  if (added.some(repeatsCategory)) return false;
   if (plan.amountDueShortfall !== undefined) {
     // The instruction names the gap, so a tax, balance, payment, or finance row that equals it must not pass for a
     // missed line.
     if (sumExtractedLineCents(added) === plan.amountDueShortfall && added.every(row => (sumExtractedLineCents([row]) ?? -1) >= 0 && !isNonLineRowLabel(row.description, { lines: retriedRows }))) return true;
   }
   if (plan.subtotalShortfall !== undefined) {
-    const retriedCents = sumExtractedLineCents(retriedRows);
+    const retriedCents = sumExtractedLineCents(removeRateOnlyRows(removeFreeRows(retriedRows).rows).rows);
     return retriedCents !== undefined && retriedCents === plan.subtotalRowsCents && added.every(row => !isRetainageHeldLabel(row.description));
   }
   return false;
@@ -365,6 +390,7 @@ export function mergeInvoiceEnrichment(
       extractedTaxRate: null,
       extractedOtherCharges: null,
       extractedSummaryCharges: null,
+      extractedSummaryCategories: null,
       extractedLineSubtotal: null,
       extractedRowsAddedOnSecondRead: null,
       extractedSecondReadOutcome: null,
@@ -397,7 +423,7 @@ export function mergeInvoiceEnrichment(
         email: printed.email,
         taxId: printed.taxId,
         website: null,
-        industry: printed.industry,
+        industry: null,
         contactPerson: null,
         memo: printed.memo,
       },
@@ -417,6 +443,7 @@ export function mergeInvoiceEnrichment(
     extractedTaxRate: ocr.extractedTaxRate,
     extractedOtherCharges: ocr.extractedOtherCharges,
     extractedSummaryCharges: ocr.extractedSummaryCharges,
+    extractedSummaryCategories: ocr.extractedSummaryCategories,
     extractedLineSubtotal: ocr.extractedLineSubtotal,
     extractedRowsAddedOnSecondRead: ocr.extractedRowsAddedOnSecondRead ?? null,
     extractedSecondReadOutcome: ocr.extractedSecondReadOutcome ?? null,

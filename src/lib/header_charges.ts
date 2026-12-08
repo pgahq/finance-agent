@@ -983,9 +983,26 @@ export interface PrintedSummaryCharge {
   amount: string | null;
 }
 
+/** A category row of the supplier's own summary block (`Equipment $7,000.00`). */
+export interface PrintedSummaryCategory {
+  label: string;
+  amount: string;
+}
+
+/** The part of the supplier's summary that no printed row itemizes. It is flagged for AP, never added as a line. */
+export interface UnitemizedSummary {
+  cents: number;
+  /** Review sentences for the Workday note and Slack. */
+  note: string;
+}
+
 export interface PlacedSummaryCharges {
   /** Invoice lines for the rows that close the gap, in printed order. */
   lines: ExtractedInvoiceLine[];
+  /** Replaces "so lines, freight, and tax equal the amount due" when the lines are not the whole amount due. */
+  equalsClause?: string;
+  /** Set when the supplier's summary bills more than the printed rows itemize. */
+  unitemized?: UnitemizedSummary;
   /** Amount-check sentence naming the rows added as lines. */
   message?: string;
   /** Review sentences for rows that were read but not added. */
@@ -1020,6 +1037,7 @@ const GENERIC_SUMMARY_WORDS = new Set([
   'sub', 'grand', 'invoice', 'order', 'merchandise', 'goods', 'product', 'products', 'item', 'items',
   'line', 'lines', 'net', 'amount', 'the', 'of',
 ]);
+const DEFAULT_EQUALS_CLAUSE = 'so lines, freight, and tax equal the amount due';
 const DISCOUNT_WORDS = new Set([
   'discount', 'discounts', 'disc', 'allowance', 'allowances', 'promo', 'promotion', 'promotional',
   'rebate', 'rebates', 'coupon', 'coupons', 'markdown', 'markdowns',
@@ -1273,7 +1291,7 @@ export function placeSummaryCharges(input: {
           hasDiscount: cents < 0 ? true : null,
         };
       }),
-      message: `Added ${placed.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals as ${placed.length > 1 ? 'invoice lines' : 'an invoice line'} so lines, freight, and tax equal the amount due.`,
+      message: `Added ${placed.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals as ${placed.length > 1 ? 'invoice lines' : 'an invoice line'} ${DEFAULT_EQUALS_CLAUSE}.`,
       ...(notes.length && { reviewNote: notes.join(' ') }),
     };
   }
@@ -1292,6 +1310,137 @@ export function placeSummaryCharges(input: {
   }
   notes.push(...notAddedNotes({ unexplained, withoutAmount, settlements, gap: { gapCents, submittedCents, amountDueCents } }));
   return { lines: [], reviewNote: notes.join(' ') };
+}
+
+const MIN_SUMMARY_CATEGORIES = 2;
+
+// Whitespace, case, currency symbols, commas, and a leading minus or parentheses do not make two printed rows differ.
+function summaryRowKey(label: string, amount: string): string {
+  const credit = /^\s*(?:\$\s*)?[-\u2212(]/.test(amount) || /[-\u2212]\s*$/.test(amount);
+  const value = Number.parseFloat(amount.replace(/[^0-9.]/g, ''));
+  const cents = Number.isFinite(value) ? Math.round(value * 100) : amount.trim();
+  return `${label.toLowerCase().replace(/\s+/g, ' ').trim()}|${credit ? '-' : ''}${cents}`;
+}
+
+function listCategories(categories: Array<{ label: string; cents: number }>): string {
+  const described = categories.map(category => `${printable(category.label)} ${centsDollars(category.cents)}`);
+  return described.length > 1 ? `${described.slice(0, -1).join(', ')} and ${described[described.length - 1]}` : described[0];
+}
+
+/**
+ * Some suppliers print a summary block (`Equipment $7,000.00`, `Labor $9,800.00`) that bills more than the itemized
+ * rows add up to. When the summary categories plus freight, tax, and the printed totals-block rows equal the amount due
+ * to the cent, the difference between the summary and the rows is an amount the supplier never itemized. It is not
+ * added as a line: the review note names it so AP can confirm it with the supplier. Printed totals-block rows (a
+ * discount) are placed as lines, because the summary and the amount due both count them. Returns undefined, so the
+ * exact-gap rule decides, unless the summary ties out and the rows fall short of it.
+ */
+export function planSummaryTieOut(input: {
+  categories?: PrintedSummaryCategory[] | null;
+  charges?: PrintedSummaryCharge[] | null;
+  amountDue?: string | null;
+  lines: ExtractedInvoiceLine[];
+  freight?: string;
+  tax?: string;
+  freightCleared: boolean;
+  taxCleared: boolean;
+}): PlacedSummaryCharges | undefined {
+  if (!input.categories?.length || input.lines.length === 0) return undefined;
+  const amountDue = chargeAmount(input.amountDue);
+  if (amountDue == null) return undefined;
+  const lineAmounts = input.lines.map(line => signedChargeLineAmount(line));
+  if (lineAmounts.some(amount => amount == null)) return undefined;
+  // A row with no printed amount would count as quantity times rate, an amount the supplier never printed, and a
+  // credit row would put the rows on a different basis than the pre-discount category totals.
+  if (input.lines.some(line => !line.totalPrice?.trim()) || lineAmounts.some(amount => (amount ?? 0) < 0)) return undefined;
+  // The categories are printed before discounts. A row that already carries a discount may be part of the totals-block
+  // discount too, so the difference could be that discount and not unitemized goods.
+  // A zero figure ("0.00", "0%", "-") is an empty Discount column, not a discount.
+  const printsLineDiscount = (text?: string | null) => Boolean(text?.trim()) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
+  if (input.lines.some(line => line.hasDiscount === true || printsLineDiscount(line.lineDiscount))) return undefined;
+  // A freight or tax row among the lines would be counted again beside the header amount.
+  if (input.lines.some(line => isFreightOrHandlingLine(line.description) || isTaxChargeDescription(line.description))) return undefined;
+
+  const categories: Array<{ label: string; amount: string; cents: number }> = [];
+  const seenLabels = new Set<string>();
+  for (const category of input.categories) {
+    const tokens = labelTokens(category.label);
+    if (tokens.length === 0) return undefined;
+    if (isSummaryLabel(tokens) || isDiscountLabel(tokens) || isSettlementLabel(tokens)
+      || labelMatchesFreight(category.label) || isShippingAbbreviation(tokens) || isTaxLikeChargeLabel(category.label)) continue;
+    const parsed = parseSummaryAmount(category.amount);
+    if (!parsed || parsed.printedCredit || parsed.cents < 0) return undefined;
+    if (parsed.cents === 0) continue;
+    // A repeated category is more likely a repeated summary block than two categories, and would inflate the sum.
+    const identity = tokens.join(' ');
+    if (seenLabels.has(identity)) return undefined;
+    seenLabels.add(identity);
+    categories.push({ label: category.label, amount: category.amount, cents: parsed.cents });
+  }
+  if (categories.length < MIN_SUMMARY_CATEGORIES) return undefined;
+
+  const lineCentsList = lineAmounts.map(amount => toCents(amount ?? 0));
+  const lineCents = lineCentsList.reduce((total, cents) => total + cents, 0);
+  const freightCents = input.freightCleared ? 0 : toCents(chargeAmount(input.freight) ?? 0);
+  const taxCents = input.taxCleared ? 0 : toCents(chargeAmount(input.tax) ?? 0);
+  // A totals-block row that repeats a category is the same printed row, not a charge on top of it. It is removed here,
+  // once the categories are accepted, so the exact-gap fallback still sees every totals row.
+  const categoryKeys = new Set(categories.map(category => summaryRowKey(category.label, category.amount)));
+  const { candidates, withoutAmount, settlements } = collectSummaryCandidates(
+    (input.charges ?? []).filter(charge => charge.amount == null || !categoryKeys.has(summaryRowKey(charge.label, charge.amount))),
+    input.lines,
+    lineCentsList,
+    freightCents,
+    taxCents
+  );
+  if (withoutAmount.length || settlements.length) return undefined;
+
+  const summaryCents = categories.reduce((total, category) => total + category.cents, 0);
+  const amountDueCents = toCents(amountDue);
+  if (summaryCents + freightCents + taxCents + sumSignedCents(candidates) !== amountDueCents) return undefined;
+  const unitemizedCents = summaryCents - lineCents;
+  if (unitemizedCents <= 0 || lineCents + sumSignedCents(candidates) <= 0) return undefined;
+
+  const tableSums = new Set<number>();
+  const byTable = new Map<number, number>();
+  input.lines.forEach((_, index) => {
+    const table = input.lines[index].tableNumber ?? 0;
+    byTable.set(table, (byTable.get(table) ?? 0) + lineCentsList[index]);
+  });
+  byTable.forEach(cents => tableSums.add(cents));
+  const tied = categories.filter(category => tableSums.has(category.cents));
+  const untied = categories.filter(category => !tableSums.has(category.cents));
+  const tablesKnown = input.lines.every(line => line.tableNumber != null);
+  const naming = tablesKnown && tied.length && untied.length
+    ? ` The rows add up to ${listCategories(tied)} exactly, so the difference is likely in ${untied.map(category => printable(category.label)).join(' and ')}.`
+    : '';
+
+  const unitemized: UnitemizedSummary = {
+    cents: unitemizedCents,
+    note: `The supplier's summary bills ${listCategories(categories)} (${centsDollars(summaryCents)}), but the rows printed on the invoice add up to ${centsDollars(lineCents)}, `
+      + `so ${centsDollars(unitemizedCents)} is not itemized on any row. That amount was not added as a line.${naming}`
+      + ` Confirm the ${centsDollars(unitemizedCents)} with the supplier before approving.`,
+  };
+  // No claim about the totals here: the unitemized amount is not final until Workday builds the request, so the
+  // submit-time amount check alone states the gap.
+  const equalsClause = '';
+  return {
+    lines: candidates.map(candidate => {
+      const cents = signedCents(candidate);
+      return {
+        description: candidate.label,
+        quantity: null,
+        unitCost: null,
+        totalPrice: (cents / 100).toFixed(2),
+        hasDiscount: cents < 0 ? true : null,
+      };
+    }),
+    unitemized,
+    equalsClause,
+    ...(candidates.length && {
+      message: `Added ${candidates.map(candidate => `"${printable(candidate.label)}" ${centsDollars(signedCents(candidate))}`).join(' and ')} from the invoice totals as ${candidates.length > 1 ? 'invoice lines' : 'an invoice line'}.`,
+    }),
+  };
 }
 
 export interface BalanceChargeReading {
@@ -1450,6 +1599,7 @@ export function settlePlacedSummaryLines(
   candidateLines: ExtractedInvoiceLine[]
 ): SettledSummaryLines {
   if (placed.lines.length === 0 || !placed.message) return { lines: finalLines };
+  const equalsClause = placed.equalsClause ?? DEFAULT_EQUALS_CLAUSE;
   const claimed: number[] = [];
   const missing: ExtractedInvoiceLine[] = [];
   for (const line of placed.lines) {
@@ -1496,7 +1646,7 @@ export function settlePlacedSummaryLines(
   const included = submittedCents != null && submittedCents === readCents;
   const described = describeExtractedLines(placed.lines);
   const message = included
-    ? `Added ${described} from the invoice totals so lines, freight, and tax equal the amount due. ${describeExtractedLines(missing)} ${plural ? 'are' : 'is'} included in the submitted lines but not as ${plural ? 'separate lines' : 'a separate line'}.${unlinkedSentence}`
+    ? `Added ${described} from the invoice totals${equalsClause ? ` ${equalsClause}` : ''}. ${describeExtractedLines(missing)} ${plural ? 'are' : 'is'} included in the submitted lines but not as ${plural ? 'separate lines' : 'a separate line'}.${unlinkedSentence}`
     : undefined;
   const missingNote = included
     ? undefined
