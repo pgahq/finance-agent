@@ -22,6 +22,8 @@ import {
   describeGeneratedNumberClash,
   type GeneratedInvoiceNumberClash,
   formatFreeRowsNotes,
+  formatRateOnlyRowsNotes,
+  formatSupplierSummaryNotes,
   formatLinePriceReviewNotes,
   formatLineTotalReviewNotes,
   formatPoLineReviewNotes,
@@ -101,8 +103,10 @@ import {
   resolveHeaderChargeAmounts,
   restoreClearedFreightFromRows,
   freeRowsNote,
+  rateOnlyRowsNote,
   zeroAmountLinesNote,
   removeFreeRows,
+  removeRateOnlyRows,
   removeZeroAmountLines,
   resolveInvoiceLineQuantityDisplayed,
   freightFromRowsMessage,
@@ -110,9 +114,9 @@ import {
   withComposedLineDescriptions,
   type FinalInvoiceLine,
 } from './lib/invoice_lines.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
-import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, planPartialPayment, poTotalReviewNote, secondReadRowsNote } from './lib/partial_payment.js';
+import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, type BalanceInvoiceInput, planPartialPayment, poTotalReviewNote, resolveBalancePoLineTie, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
 import {
   findNotePurchaseOrders,
   findNotePurchaseOrdersForOtherInvoices,
@@ -1250,8 +1254,12 @@ async function processInvoiceCluster(
     debug(`Company resolution: status=${result.companyVerification?.status}, emailCompany=${emailCompany?.referenceId ?? emailCompany?.workdayId ?? 'none'}, poCompany=${poCompanyWID ?? 'none'}, companyWID=${companyWID} (${companyReferenceType})`);
 
     // A row that bills nothing never reaches the PO line match, and does not count as a row dropped from its table.
-    const { rows: extractedRows, removed: freeRows } = removeFreeRows(result.extractedInvoiceLines ?? []);
+    const { rows: pricedRows, removed: freeRows } = removeFreeRows(result.extractedInvoiceLines ?? []);
     if (freeRows.length) debug(`Free rows left off: ${freeRowsNote(freeRows)}`);
+    // A rate printed with no amount is not billed; quantity times rate would invent an amount.
+    const { rows: extractedRows, removed: rateOnlyRows } = removeRateOnlyRows(pricedRows);
+    const rateOnlyRowsReview = rateOnlyRowsNote(rateOnlyRows);
+    if (rateOnlyRowsReview) debug(`Rate-only rows left off: ${rateOnlyRowsReview}`);
     // A row or printed charge that names a PO service line (delivery, pickup, a surcharge) is billed on that line
     // instead of being folded into header freight or tax.
     // Payroll or employment tax is not sales or use tax, so it stays an invoice line instead of joining header tax.
@@ -1461,46 +1469,75 @@ async function processInvoiceCluster(
       otherCharges: taxCharges.message ? undefined : printedTaxRows,
       creditCents,
     }) ?? 0;
-    const subtotalMismatch = repeatedLines.note
+    // A fee or discount printed only in the totals block becomes an invoice line when it exactly explains the gap.
+    // A supplier summary that bills more than the rows itemize leaves that amount off and flags it, and places
+    // the printed totals rows beside it.
+    const summaryChargeInput = {
+      charges: result.extractedSummaryCharges,
+      amountDue: extractedAmountDue,
+      lines: repeatedLines.lines,
+      freight: extractedFreightAmount,
+      tax: extractedTaxAmount,
+      freightCleared,
+      taxCleared,
+    };
+    const hasPrintedSettlements = Boolean(result.extractedPartialPayment || result.extractedPriorPayments?.length || hasPrintedRetainage(result.extractedRetainage));
+    const placedSummaryCharges: PlacedSummaryCharges = depositApplied || chargeWithheld || freightAsLines || extractedLines.length < printedRowCount
+      ? { lines: [] }
+      : (hasPrintedSettlements ? undefined : planSummaryTieOut({ ...summaryChargeInput, categories: result.extractedSummaryCategories }))
+        ?? placeSummaryCharges(summaryChargeInput);
+    const subtotalMismatch = repeatedLines.note || placedSummaryCharges.unitemized
       ? undefined
       : lineSubtotalReviewNote(extractedLines, result.extractedLineSubtotal, amountDueGap, subtotalFreight, result.extractedSecondReadOutcome);
     const lineSubtotalBaseNote = [
       secondReadRowsNote(result.extractedRowsAddedOnSecondRead),
       subtotalMismatch,
     ].filter(Boolean).join(' ') || undefined;
-    // A fee or discount printed only in the totals block becomes an invoice line when it exactly explains the gap.
-    const placedSummaryCharges: PlacedSummaryCharges = depositApplied || chargeWithheld || freightAsLines || extractedLines.length < printedRowCount
-      ? { lines: [] }
-      : placeSummaryCharges({
-        charges: result.extractedSummaryCharges,
-        amountDue: extractedAmountDue,
-        lines: repeatedLines.lines,
-        freight: extractedFreightAmount,
-        tax: extractedTaxAmount,
-        freightCleared,
-        taxCleared,
-      });
     // A remaining-balance invoice prints the full contract but bills only what is still unpaid, so one balance line replaces the lines.
     // It runs after repeated tables and totals charges so their explanations of the gap win.
-    const balancePlan = depositPlan || chargeWithheld || freightAsLines
-      ? undefined
-      : planBalanceInvoice({
-        currency: documentCurrency,
-        priorPayments: result.extractedPriorPayments,
-        retainage: result.extractedRetainage,
-        emailBalanceDue: result.emailBalanceDue,
-        lineSubtotal: result.extractedLineSubtotal,
-        amountDue: extractedAmountDue,
-        freightAmount: extractedFreightAmount,
-        taxAmount: extractedTaxAmount,
-        lines: [...repeatedLines.lines, ...placedSummaryCharges.lines],
-        poLines,
-        summaryCharges: result.extractedSummaryCharges,
-        otherCharges: printedTaxRows,
-        taxLabel: result.extractedTaxLabel,
-        taxCleared,
-        payrollInvoice: payrollTaxCharges.addedLines > 0 || isPayrollRechargeInvoice({ lines: result.extractedInvoiceLines ?? [], poLines }),
-      });
+    const fallbackIds = {
+      fundId: process.env.FALLBACK_FUND_ID,
+      costCenterId: process.env.FALLBACK_COST_CENTER_ID,
+      spendCategoryId: process.env.FALLBACK_SPEND_CATEGORY_ID,
+      lineOfBusinessId: process.env.FALLBACK_LOB_ID,
+    };
+    const relatedLobLookup = (costCenterIds: string[]) =>
+      getCostCenterRelatedLobsByCodes(context.dbConnection, costCenterIds);
+    const balanceInput: BalanceInvoiceInput = {
+      currency: documentCurrency,
+      priorPayments: result.extractedPriorPayments,
+      retainage: result.extractedRetainage,
+      emailBalanceDue: result.emailBalanceDue,
+      lineSubtotal: result.extractedLineSubtotal,
+      amountDue: extractedAmountDue,
+      freightAmount: extractedFreightAmount,
+      taxAmount: extractedTaxAmount,
+      lines: [...repeatedLines.lines, ...placedSummaryCharges.lines],
+      poLines,
+      summaryCharges: result.extractedSummaryCharges,
+      otherCharges: printedTaxRows,
+      taxLabel: result.extractedTaxLabel,
+      taxCleared,
+      payrollInvoice: payrollTaxCharges.addedLines > 0 || isPayrollRechargeInvoice({ lines: result.extractedInvoiceLines ?? [], poLines }),
+    };
+    let balancePlan = depositPlan || chargeWithheld || freightAsLines ? undefined : planBalanceInvoice(balanceInput);
+    // Several PO lines for the balance amount are a tie the amount cannot break; the PO line the printed lines match decides it.
+    balancePlan = await resolveBalancePoLineTie(
+      balancePlan,
+      balanceInput,
+      (printedLines, printedPoLines) => buildFinalInvoiceLines(
+        printedLines,
+        printedPoLines,
+        emailContext?.plainTextBody,
+        fallbackIds,
+        undefined,
+        relatedLobLookup,
+        resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, printedLines),
+        poClosedForInvoicing ? undefined : { invoiceDate: extractedInvoiceDate, servicePeriod: result.extractedServicePeriod },
+        abortSignal
+      ),
+      abortSignal
+    );
     const balanceApplied = Boolean(balancePlan?.applied);
     if (balancePlan) debug(`Balance invoice: ${balancePlan.note}`);
     if (balanceApplied) chargeCheck = [];
@@ -1509,7 +1546,7 @@ async function processInvoiceCluster(
     const billedTaxAmount = balanceTax ? (balanceTax.cleared ? undefined : balanceTax.amount) : extractedTaxAmount;
     const billedTaxCleared = balanceTax ? Boolean(balanceTax.cleared) : taxCleared;
     const summaryCharges: PlacedSummaryCharges = balanceApplied ? { lines: [] } : placedSummaryCharges;
-    const billedPlan = depositPlan ?? balancePlan;
+    let billedPlan = depositPlan ?? balancePlan;
     const billedPlanApplied = depositApplied || balanceApplied;
     const lineSubtotalNote = [
       lineSubtotalBaseNote,
@@ -1526,12 +1563,6 @@ async function processInvoiceCluster(
       ? true
       : resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, candidateLines);
 
-    const fallbackIds = {
-      fundId: process.env.FALLBACK_FUND_ID,
-      costCenterId: process.env.FALLBACK_COST_CENTER_ID,
-      spendCategoryId: process.env.FALLBACK_SPEND_CATEGORY_ID,
-      lineOfBusinessId: process.env.FALLBACK_LOB_ID,
-    };
     const budgetCompanies = usedDefaultCompany ? {} : await budgetCompanyOptions({
       db: context.dbConnection,
       result,
@@ -1559,8 +1590,27 @@ async function processInvoiceCluster(
         ...budgetCompanies,
       });
 
-    const relatedLobLookup = (costCenterIds: string[]) =>
-      getCostCenterRelatedLobsByCodes(context.dbConnection, costCenterIds);
+    if (balancePlan?.applied && balancePlan.lumpSum) {
+      // The work lines are coded as they would have been, so the lump-sum line lands on the PO line they use.
+      balancePlan = await resolveLumpSumPoLine(
+        balancePlan,
+        poLines,
+        (workLines, workPoLines) => buildFinalInvoiceLines(
+          workLines,
+          workPoLines,
+          emailContext?.plainTextBody,
+          fallbackIds,
+          emailWorktags,
+          relatedLobLookup,
+          resolveInvoiceLineQuantityDisplayed(result.invoiceLineQuantityDisplayed, workLines),
+          poClosedForInvoicing ? undefined : { invoiceDate: extractedInvoiceDate, servicePeriod: result.extractedServicePeriod },
+          abortSignal
+        ),
+        documentCurrency
+      );
+      billedPlan = depositPlan ?? balancePlan;
+      debug(`Pay application PO line: ${balancePlan.note}`);
+    }
     const merged = await buildFinalInvoiceLines(
       candidateLines,
       billedPlan?.poLines ?? poLines,
@@ -1740,7 +1790,7 @@ async function processInvoiceCluster(
     debugCodingReference(codingReferenceOutcome);
     // A withheld charge leaves the submitted header unknown, and its own review note already asks AP to check it.
     // Freight sent as lines is not on the header; the submit-time Amount check reconciles that payload instead.
-    const lineTotalReviewNote = chargeWithheld || freightAsLines ? undefined : lineTotalMismatchNote(finalLines, {
+    const lineTotalReviewNote = chargeWithheld || freightAsLines || summaryCharges.unitemized ? undefined : lineTotalMismatchNote(finalLines, {
       amountDue: extractedAmountDue,
       freightAmount: submitFreightAmount,
       taxAmount: submitTaxAmount,
@@ -1754,6 +1804,8 @@ async function processInvoiceCluster(
       breakdown.note && `Breakdown rows review: ${breakdown.note}`,
       repeatedLines.note && `Repeated line review: ${repeatedLines.note}`,
       totalsChargeReview && `Totals charge review: ${totalsChargeReview}`,
+      summaryCharges.unitemized && `Supplier summary review: ${summaryCharges.unitemized.note}`,
+      rateOnlyRowsReview && `Rate-only rows review: ${rateOnlyRowsReview}`,
       linePriceNote && `Line price review: ${linePriceNote}`,
       lineTotalReviewNote && `Line total review: ${lineTotalReviewNote}`,
       poLineNote && `PO line review: ${poLineNote}`,
@@ -1855,7 +1907,7 @@ async function processInvoiceCluster(
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -2178,6 +2230,7 @@ async function processInvoiceCluster(
           extractedTaxAmount: submitTaxAmount,
           freightCleared: submitFreightCleared,
           taxCleared: submitTaxCleared,
+          ...(summaryCharges.unitemized ? { unitemizedSummaryCents: summaryCharges.unitemized.cents } : {}),
           finalLines,
           invoiceLineQuantityDisplayed: invoiceLineQuantityDisplayed ? undefined : false,
           relatedLobByCostCenter,
@@ -2260,6 +2313,7 @@ async function processInvoiceCluster(
       extractedTaxAmount: submitTaxAmount,
       freightCleared: submitFreightCleared,
       taxCleared: submitTaxCleared,
+      ...(summaryCharges.unitemized ? { unitemizedSummaryCents: summaryCharges.unitemized.cents } : {}),
       finalLines,
       invoiceLineQuantityDisplayed: invoiceLineQuantityDisplayed ? undefined : false,
       relatedLobByCostCenter,

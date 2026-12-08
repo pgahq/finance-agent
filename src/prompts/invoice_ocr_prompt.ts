@@ -31,9 +31,10 @@ const ocrInvoiceLine = z.object({
   sectionLabel: printedText(extractedLine.sectionLabel),
 });
 
-// The contact person and website are not used by any matching or note logic, and dropping them keeps the
-// structured-output grammar under Anthropic's size limit now that the service date and tax rate are also extracted.
-const { contactPerson: _contactPerson, website: _website, ...printedSupplierFields } = enrichment.supplier.shape.extractedInformation.shape;
+// The contact person, website, and industry are not used by any note logic (industry was only a matching hint), and
+// dropping them keeps the structured-output grammar under Anthropic's size limit now that the service date, tax
+// rate, and summary categories are also extracted.
+const { contactPerson: _contactPerson, website: _website, industry: _industry, ...printedSupplierFields } = enrichment.supplier.shape.extractedInformation.shape;
 
 export const InvoiceOcrSchema = z.object({
   printedSupplier: z.object({
@@ -61,6 +62,7 @@ export const InvoiceOcrSchema = z.object({
     label: z.string().describe('The exact printed label of the totals-block row (e.g. "Decoration", "Merchandise Discount").'),
     amount: z.string().describe('The amount as printed, keeping a printed minus sign or parentheses (e.g. "$5.00", "-$13.80", "($13.80)"). Empty string when only a rate is printed. Never compute it from a rate.'),
   })).describe('Every priced row in the invoice totals block that is not a line item, subtotal, freight, tax, total, payment, or deposit, such as a decoration fee or a discount. Return an empty array when there is none.'),
+  extractedSummaryCategories: z.string().describe('The category rows of a summary block that break the invoice down by type (for example Equipment, Sales, Labor, Misc), each printed with its own amount, before freight, tax, and discounts: one row per line as "label | amount", exactly as printed (e.g. "Equipment | $7,000.00"). Not a decoration fee or discount, not freight, not tax (a "Sales" category is not sales tax), not a subtotal or total. Never compute an amount. Empty string when the document prints no such category breakdown.'),
   extractedLineSubtotal: z.object({
     label: z.string().describe('The exact printed label of the line-table total (e.g. "Total Cost of Contracted Services", "Sub Total").'),
     amount: z.string().describe('The amount as printed (e.g. "$38,255.00").'),
@@ -118,6 +120,10 @@ export interface InvoiceOcrSummaryCharge {
   /** Null when the row prints only a rate. */
   amount: string | null;
 }
+export interface InvoiceOcrSummaryCategory {
+  label: string;
+  amount: string;
+}
 type InvoiceOcrLine = Omit<NullableText<InvoiceOcrResponse['extractedInvoiceLines'][number]>, 'description' | 'descriptionCells'> & {
   /** True when the row prints a discount (a non-empty lineDiscount), else null. */
   hasDiscount: boolean | null;
@@ -126,7 +132,7 @@ type InvoiceOcrLine = Omit<NullableText<InvoiceOcrResponse['extractedInvoiceLine
 };
 
 // The model response with empty strings and arrays turned back into null, matching InvoiceEnrichmentResult.
-export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNumbersInDocument' | 'printedSupplier' | 'printedBillTo' | 'extractedPaymentTerms' | 'extractedInvoiceLines' | 'extractedOtherCharges' | 'extractedSummaryCharges' | 'extractedLineSubtotal' | 'extractedPartialPayment' | 'extractedPriorPayments' | 'extractedStatementBalances'> & {
+export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNumbersInDocument' | 'printedSupplier' | 'printedBillTo' | 'extractedPaymentTerms' | 'extractedInvoiceLines' | 'extractedOtherCharges' | 'extractedSummaryCharges' | 'extractedSummaryCategories' | 'extractedLineSubtotal' | 'extractedPartialPayment' | 'extractedPriorPayments' | 'extractedStatementBalances'> & {
   /** Every separate invoice number the model saw in the supplier invoice document; null when none. */
   invoiceNumbersInDocument?: string[] | null;
   extractedLineSubtotal: InvoiceOcrLineSubtotal | null;
@@ -144,6 +150,7 @@ export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNu
   extractedRetainage: InvoiceOcrRetainage | null;
   extractedOtherCharges: InvoiceOcrOtherCharge[] | null;
   extractedSummaryCharges: InvoiceOcrSummaryCharge[] | null;
+  extractedSummaryCategories: InvoiceOcrSummaryCategory[] | null;
   printedSupplier: NullableText<InvoiceOcrResponse['printedSupplier']>;
   printedBillTo: NullableText<InvoiceOcrResponse['printedBillTo']>;
   extractedPaymentTerms: { name: string } | null;
@@ -228,16 +235,29 @@ function printsDiscount(lineDiscount: string | null | undefined): boolean {
   return Boolean(text) && !/^[\s$\-\u2212().,0%]*$/.test(text ?? '');
 }
 
+// One malformed row makes the whole category set unusable: a dropped row would change the sum the tie-out checks.
+function parseSummaryCategories(raw: unknown): InvoiceOcrSummaryCategory[] {
+  const rows = (typeof raw === 'string' ? raw : '').split('\n').map(row => row.trim()).filter(Boolean);
+  const categories: InvoiceOcrSummaryCategory[] = [];
+  for (const row of rows) {
+    const fields = row.split('|').map(field => field.trim());
+    if (fields.length !== 2 || !fields[0] || !fields[1]) return [];
+    categories.push({ label: fields[0], amount: fields[1] });
+  }
+  return categories;
+}
+
 export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): InvoiceOcrResult {
   const {
     printedSupplier, printedBillTo, extractedPaymentTerms, extractedInvoiceLines, extractedOtherCharges, extractedSummaryCharges,
-    invoiceNumbersInDocument, extractedLineSubtotal, extractedPartialPayment, extractedPriorPayments, extractedStatementBalances,
+    extractedSummaryCategories, invoiceNumbersInDocument, extractedLineSubtotal, extractedPartialPayment, extractedPriorPayments, extractedStatementBalances,
     ...headerFields
   } = response;
   const paymentTerms = textOrNull(extractedPaymentTerms);
   const otherCharges = (extractedOtherCharges ?? [])
     .filter(charge => charge.label.trim() && charge.amount.trim())
     .map(charge => ({ label: charge.label.trim(), amount: charge.amount.trim() }));
+  const summaryCategories = parseSummaryCategories(extractedSummaryCategories);
   const summaryCharges = (extractedSummaryCharges ?? [])
     .filter(charge => charge.label.trim())
     .map(charge => ({ label: charge.label.trim(), amount: textOrNull(charge.amount)?.trim() ?? null }));
@@ -273,6 +293,7 @@ export function normalizeInvoiceOcrResult(response: InvoiceOcrResponse): Invoice
     extractedDueDate: normalizePrintedDate(headerFields.extractedDueDate),
     extractedOtherCharges: otherCharges.length ? otherCharges : null,
     extractedSummaryCharges: summaryCharges.length ? summaryCharges : null,
+    extractedSummaryCategories: summaryCategories.length ? summaryCategories : null,
     printedSupplier: nullableTextFields(printedSupplier),
     printedBillTo: nullableTextFields(printedBillTo),
     extractedPaymentTerms: paymentTerms ? { name: paymentTerms } : null,
@@ -298,7 +319,6 @@ For any text field that is not printed on the document, return an empty string; 
 Populate \`printedSupplier\` with the supplier (vendor) details printed on the invoice:
 - supplierName, street address, phone, email, tax ID or EIN
 - remitToAddress when a separate remit-to or payment address is printed, starting with the payee company name exactly as printed (for example "SiteOne Landscape Supply, LLC, 24110 Network Place, Chicago, IL 60673-1241")
-- industry only when the document makes the business type clear
 - memo: a few lowercase words saying what the invoice is for (e.g., "elevator phone line service", "office supplies"). No ending period, and do not name PGA, the venue, or the location the service is for. If not clear, or if it would only repeat the supplier name or an identifier, leave the memo empty. Do not prepend account, customer ID, order, job, or service date identifiers — those are applied after extraction. Do not use pipe |, greater-than, less-than, or # labels.
 
 ## Part 2: Bill-to company as printed
@@ -406,7 +426,20 @@ Many invoices print priced rows in the totals block (next to Sub Total and Total
 - A discount printed on a line-table row (a percentage or amount beside that row) belongs to that row (Part 9, Total Price and Line Discount), never here. Only a discount printed on its own in the totals block, tied to no row, is listed here.
 - A row printed in the line table belongs in \`extractedInvoiceLines\`, not here. Do not list a totals-block row that only restates a line already in the line table.
 - For example, an invoice with Merchandise $282.50, Decoration $5.00, Sub Total $287.50, S&H $25.18, and Total $312.68 must return extractedFreightAmount "$25.18" and extractedSummaryCharges [{ label: "Decoration", amount: "$5.00" }].
+- A category breakdown of the summary block (Equipment, Sales, Labor, Misc, each with an amount) is not listed here; it goes in \`extractedSummaryCategories\` (Part 5.8).
 - If there is no such row, return an empty array.
+
+---
+
+## Part 5.8: Summary Category Rows
+
+Some invoices end with a summary block that breaks the invoice down by category before freight, tax, and discounts, for example Equipment $7,000.00, Sales $90.00, Labor $9,800.00, Misc $2,300.00, then Freight, Subtotal, a discount, Tax, and Total. List each category row in \`extractedSummaryCategories\`, one row per line as \`label | amount\` with the exact printed label and printed amount, in document order (for example \`Equipment | $7,000.00\`).
+
+- List only category rows that each print their own amount. A category named "Sales" is a category of goods, not sales tax; sales tax stays in Part 5.6.
+- Do not list freight, shipping, tax, a discount, a fee, a subtotal, the total, the amount due, payments, or a deposit. Those belong in Parts 5, 5.5, 5.6, 5.7, and 4.5.
+- Do not list a section total printed inside the line table (for example "Audio Equipment Total"); only the category rows of the summary block.
+- Copy labels and amounts exactly as printed. A category printed as $0.00 is still listed. Never compute an amount, and never add categories together.
+- If the document prints no category breakdown, return an empty string.
 
 ---
 
@@ -484,6 +517,7 @@ Extract the individual line items from the invoice document. A retainage or rete
    - **Quantity**: The quantity ordered/delivered when \`invoiceLineQuantityDisplayed\` is true and a value is shown. When \`invoiceLineQuantityDisplayed\` is false, leave quantity **null** on every line — do not infer quantity from unit cost and total.
    - **Unit Cost**: The price per unit only when a unit price is printed (a unit-price / rate column or per-unit value). When it is not stated, leave unitCost **null** — do not compute it from quantity and total.
    - **Total Price**: The total/extended price for the line (if stated). When the row prints its amount, its tax, and a row total in separate columns, return the amount BEFORE tax, never the row total that already includes the tax. For example, a row printing \`Amount 100.00\`, \`Tax 8.25\`, and \`Item Total 108.25\` (amount due $108.25) must return totalPrice "100.00" and extractedTaxAmount "8.25". The tax is counted once, as the invoice tax, and is never also part of a line. A payroll \`Taxes\` row that is itself a line item is not this case. When the row prints a discount (a percentage or amount off), \`totalPrice\` is the amount AFTER that row's discount, the amount the row adds to the invoice subtotal, never the list price or a struck-through price before the discount. \`unitCost\` stays the printed unit price. A row that bills nothing after its discount is \`$0.00\`, and it stays a row. Never return the discount as its own negative row. For example, a row printing Qty 10, Unit price $100.00, a list amount of $1,000.00, 20% off, and a discounted amount of $800.00 must return quantity 10, unitCost "$100.00", totalPrice "$800.00", lineDiscount "20%".
+   - **Blank amount cell**: When a table prints an extended or total amount column and a row prints a rate but leaves that cell blank (a labor row with a day rate and no days or amount), return \`totalPrice\` as an empty string. Never compute it from the quantity and rate, and keep the row. A blank quantity cell is null, never 1: return a quantity only when the row prints one (0.5, 1, or 2).
    - **Line Discount**: \`lineDiscount\` is what the row itself prints as a discount, copied as printed: an amount ("-$200.00") or a percentage ("20%"). When the row shows a discount marker with no figure (a struck-through list price, "Promo", "Discounted"), copy the marker text. Return an empty string when the row prints no discount, including when a Discount column is present but prints a zero ("0.00", "$0.00", "0%", "-"). Never compute it from the amounts, and never put a discount printed only in the totals block here.
    - **Section Label**: The heading the row is printed under, such as a date and event name ("Wednesday, November 4, 2026 - Awards Event Enhancements"). Empty string when the row has no heading. It is not part of the description.
    - **Table Number**: Which table on the document the row came from, numbered 1, 2, 3... in document order. Some invoices print the same charges in more than one table, for example an hourly line-item table and a monthly summary or remittance table that restates it. When you extract rows from more than one table, give each table its own number so code can tell a restated table from the original. Rows printed under different date or section headings in the same table share one table number. Use 1 when the document has one line-item table.

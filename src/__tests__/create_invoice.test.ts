@@ -8,6 +8,7 @@ import ExcelJS from 'exceljs';
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
 import { eventFinalBalanceHeader, eventFinalBalancePoLine, eventFinalBalanceRows } from './fixtures/event_final_balance.js';
 import { supin474922Header, supin474922PrintedHeader, supin474922Rows } from './fixtures/supin_474922.js';
+import { payAppNoContractSumHeader, payAppNoContractSumPoLines, payAppNoContractSumRetainage, payAppNoContractSumRows, payAppNoContractSumSinglePoLine } from './fixtures/pay_app_no_contract_sum.js';
 import {
   remainingBalanceAmbiguousPoLines,
   remainingBalanceFinalPaymentPoLine,
@@ -16,6 +17,13 @@ import {
   remainingBalanceShortPoLine,
   remainingBalanceUnlabeledSinglePoLine,
 } from './fixtures/remaining_balance_po_overage.js';
+import {
+  TIED_APRIL_PO_LINE_ID,
+  TIED_JANUARY_PO_LINE_ID,
+  tiedBalanceHeader,
+  tiedBalancePoLines,
+  tiedBalanceRows,
+} from './fixtures/remaining_balance_tied_po_lines.js';
 import {
   DELIVERY_LINE,
   PICKUP_LINE,
@@ -34,6 +42,7 @@ import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, s
 import { supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 import { cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundCityTax, cityTaxRefundRows } from './fixtures/city_tax_and_refund.js';
 import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
+import { acmeStagingHeader, acmeStagingRows } from './fixtures/supplier_summary_unitemized.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 
@@ -1884,6 +1893,82 @@ describe('create_invoice', () => {
       const notes = submitArgs.buildNotes([]);
       expect(notes).toContain('Added "Discount" -$100.00 from the invoice totals as an invoice line');
       expect(notes).not.toContain('Line discount review');
+    });
+  });
+
+  describe('a supplier summary that bills more than the rows itemize (fictional staging invoice)', () => {
+    const mergeAsExtracted = (lines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')) || undefined,
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')) || 0,
+        hasDiscount: line.hasDiscount,
+      })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    });
+    const run = async (overrides: Record<string, unknown> = {}) => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, ...acmeStagingHeader, extractedInvoiceLines: acmeStagingRows, ...overrides });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-acme-staging-summary/invoice.pdf')] } as any);
+      return { ...mocks, submitArgs: mocks.workday.submitNewSupplierInvoice.mock.calls[0][1] };
+    };
+    const submitted = (submitArgs: any) => submitArgs.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount]);
+
+    it('leaves the rate-only row and the unitemized amount off, books the printed discount, and flags both for AP', async () => {
+      const { submitArgs, invoiceLines, slack } = await run();
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].map((line: { description: string }) => line.description)).not.toContain('Project Coordinator');
+      expect(submitted(submitArgs)).toEqual([
+        ['Lead Technician', 4000], ['Audio Engineer', 2800], ['Stagehand', 3000],
+        ['LED Wall Panels', 3000], ['Line Array Speakers', 2000], ['Wireless Microphones', 600],
+        ['Discount', -1500],
+      ]);
+      expect(submitArgs.unitemizedSummaryCents).toBe(140000);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Rate-only rows: Row "Project Coordinator" ($500.00) prints a rate but no amount');
+      expect(notes).toContain('Supplier summary review: The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, so $1,400.00 is not itemized on any row.');
+      expect(notes).toContain('Confirm the $1,400.00 with the supplier before approving.');
+      expect(notes).toContain('Added "Discount" -$1,500.00 from the invoice totals as an invoice line.');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(notes).not.toContain('Line total review');
+      const lineReview = slack.notifyResult.mock.calls[0][3].lineReview;
+      expect(lineReview).toEqual(expect.arrayContaining([
+        expect.stringMatching(/^Supplier summary review: The supplier's summary bills/),
+        expect.stringMatching(/^Rate-only rows review: Row "Project Coordinator"/),
+      ]));
+      expect(lineReview.join(' ')).not.toMatch(/Line subtotal review|Line total review/);
+    });
+
+    it('hands submit the unitemized amount so the amount check can point at it', async () => {
+      const { submitArgs } = await run();
+
+      expect(submitArgs.extractedAmountDue).toBe('$16,600.00');
+      expect(submitArgs.unitemizedSummaryCents).toBe(140000);
+    });
+
+    it('keeps today\'s behavior, row and discount included, when no summary categories were read', async () => {
+      const { submitArgs, slack } = await run({ extractedSummaryCategories: null });
+
+      expect(submitArgs.unitemizedSummaryCents).toBeUndefined();
+      expect(submitted(submitArgs).map(([description]: [string]) => description)).not.toContain('Discount');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).not.toContain('Supplier summary review');
+      expect(slack.notifyResult.mock.calls[0][3].lineReview.join(' ')).not.toContain('Supplier summary review');
+    });
+
+    it('does not flag a summary that the rows already itemize', async () => {
+      const { submitArgs } = await run({
+        extractedSummaryCategories: [{ label: 'Labor', amount: '$9,800.00' }, { label: 'Equipment', amount: '$5,600.00' }],
+        extractedAmountDue: '$15,200.00',
+        extractedSummaryCharges: [{ label: 'Discount', amount: '$1,500.00' }],
+      });
+
+      expect(submitArgs.unitemizedSummaryCents).toBeUndefined();
+      expect(submitArgs.buildNotes([])).not.toContain('Supplier summary review');
     });
   });
 
@@ -4443,6 +4528,95 @@ describe('create_invoice', () => {
     });
   });
 
+  describe('pay application with retainage and no contract sum (SUPIN-479572, fictional fixture)', () => {
+    const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
+    const enrichment = (overrides: Record<string, unknown> = {}) => ({
+      ...baseEnrichmentResult,
+      ...payAppNoContractSumHeader,
+      extractedInvoiceLines: payAppNoContractSumRows,
+      ...overrides,
+    });
+    const po = (lines: any[]) => ({
+      documentNumber: 'PO-900456',
+      company: { workdayId: 'pga-company-wid', descriptor: 'The Professional Golfers Association of America' },
+      lines,
+    });
+    // Codes each row to `poLineIdFor(row)` the way the line merge links rows to PO lines.
+    const run = async (result: Record<string, unknown>, purchaseOrder: any, poLineIdFor: (line: any) => string | null = () => 'POL-SOUTH', emailContext?: Record<string, string>) => {
+      const mocks = freshRequire();
+      mocks.workday.loadPurchaseOrder.mockResolvedValue(purchaseOrder);
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(result);
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation((lines: any[]) => Promise.resolve({
+        lines: lines.map((line, index) => ({
+          lineOrder: index + 1,
+          description: line.description,
+          quantity: line.quantity,
+          unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')),
+          extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+          purchaseOrderLineId: poLineIdFor(line),
+        })),
+        appliedFallbacks,
+      }));
+      await mocks.processor({ data: [{ ...attachmentRequest('new-invoices/req-pay-app-no-sum/Invoice 2210.pdf'), ...(emailContext ? { emailContext } : {}) }] } as any);
+      return mocks;
+    };
+
+    it('codes the work lines first, then books one lump-sum line on the PO line they use', async () => {
+      const { workday, invoiceLines, slack } = await run(enrichment(), po(payAppNoContractSumPoLines));
+
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(2);
+      const [workLines, workPoLines] = invoiceLines.buildFinalInvoiceLines.mock.calls[0];
+      expect(workLines).toHaveLength(3);
+      expect(workPoLines).toHaveLength(2);
+      const [lumpLines, lumpPoLines] = invoiceLines.buildFinalInvoiceLines.mock.calls[1];
+      expect(lumpLines).toEqual([expect.objectContaining({ quantity: 1, totalPrice: '$205,395.07' })]);
+      expect(lumpPoLines).toEqual([expect.objectContaining({ purchaseOrderLineId: 'POL-SOUTH' })]);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 205395.07, purchaseOrderLineId: 'POL-SOUTH' })]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Pay application: The document prints no contract sum or completed-to-date total. Its 3 work lines total $216,205.34, less "5% Retainage" $10,810.27 is $205,395.07');
+      expect(notes).toContain('3. "Services - P3 BASE COURSE W/ GEOGRID" $210,000.00\n"5% Retainage" -$10,810.27\nCurrent payment due $205,395.07');
+      expect(notes).not.toContain('Amount check');
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.balanceInvoice).toEqual(['3 work lines $216,205.34, less $10,810.27 retainage, $205,395.07 current payment due (no contract sum printed). Submitted as one pay-application line, not the printed lines.']);
+      expect(slackDetails.extracted.amountDueNote).toBe('pay application, $216,205.34 work less retainage');
+      expect(slackDetails.amountMismatch).toBeUndefined();
+    });
+
+    it('leaves the PO line to the merge, with a warning, when the work lines are coded to several PO lines', async () => {
+      const { workday, invoiceLines } = await run(enrichment(), po(payAppNoContractSumPoLines), (line) => (line.description.includes('P1') ? 'POL-NORTH' : 'POL-SOUTH'));
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[1][1]).toHaveLength(2);
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain('The work lines were coded to several PO lines, so no single PO line could be picked for the $205,395.07 line and it was left to the line merge; check the PO line coding before approving.');
+    });
+
+    it('does not code the work lines first when the PO has one line', async () => {
+      const { invoiceLines } = await run(enrichment(), po(payAppNoContractSumSinglePoLine));
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(1);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][1]).toEqual([expect.objectContaining({ purchaseOrderLineId: 'POL-ONLY' })]);
+    });
+
+    it('keeps the AP note PO line: the note-named line takes the lump sum without coding the work lines first', async () => {
+      const note = '<p>Use PO-900456 Line 1</p>';
+      const { invoiceLines } = await run(enrichment(), po(payAppNoContractSumPoLines), () => 'POL-SOUTH', { subject: 'Invoice 2210', plainTextBody: 'Invoice attached', conversationParts: note, adminConversationParts: note });
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(1);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][1]).toEqual([expect.objectContaining({ lineOrder: 1, purchaseOrderLineId: 'POL-NORTH' })]);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][2]).toContain('Invoice attached');
+    });
+
+    it('keeps the printed lines, flags the amount, and shows the arithmetic when the figures do not tie to the cent', async () => {
+      const { workday, invoiceLines } = await run(enrichment({ extractedRetainage: { ...payAppNoContractSumRetainage, amount: '-10,810.28' } }), po(payAppNoContractSumPoLines));
+
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(1);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toHaveLength(3);
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain('Pay application: This looks like a construction pay application, but the document prints no contract sum or completed-to-date total to reconcile the figures against, and the 3 printed lines ($216,205.34) less $10,810.28 retainage is $205,395.06');
+      expect(notes).toContain('Line total review: Invoice lines total $216,205.34, but the amount due $205,395.07');
+    });
+  });
+
   describe('remaining-balance invoice, PO line larger than the balance (fictional fixture)', () => {
     const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
     const overageEnrichment = (overrides: Record<string, unknown> = {}) => ({
@@ -4542,6 +4716,85 @@ describe('create_invoice', () => {
       expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toHaveLength(3);
       const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
       expect(notes).toContain("the PO's final-payment line is only $9,000.00, less than the $12,000.00 amount due");
+    });
+  });
+
+  describe('remaining-balance invoice, several PO lines for the amount due (fictional fixture)', () => {
+    const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
+    const tiedEnrichment = () => ({
+      ...baseEnrichmentResult,
+      ...tiedBalanceHeader,
+      extractedInvoiceLines: tiedBalanceRows,
+    });
+    const tiedPo = {
+      documentNumber: 'PO-EXTIE1',
+      company: { workdayId: 'pga-company-wid', descriptor: 'The Professional Golfers Association of America' },
+      lines: tiedBalancePoLines.map((line: any) => ({ ...line, purchaseOrderDocumentNumber: 'PO-EXTIE1' })),
+    };
+    const mergeAsExtracted = (lines: any[], poLines: any[]) => Promise.resolve({
+      lines: lines.map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')),
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+        ...(poLines?.length === 1 ? { purchaseOrderLineId: poLines[0].purchaseOrderLineId } : {}),
+      })),
+      appliedFallbacks,
+    });
+    // The first merge call codes the printed line; the pre-pass reads only its PO line.
+    const codeTo = (purchaseOrderLineId: string | null) => (lines: any[], poLines: any[]) => poLines.length > 1
+      ? Promise.resolve({ lines: lines.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 6200, extendedAmount: 6200, ...(purchaseOrderLineId ? { purchaseOrderLineId } : {}) })), appliedFallbacks })
+      : mergeAsExtracted(lines, poLines);
+    const run = async (codeAs: string | null) => {
+      const mocks = freshRequire();
+      mocks.workday.loadPurchaseOrder.mockResolvedValue(tiedPo);
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(tiedEnrichment());
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(codeTo(codeAs));
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-tied-balance/invoice.pdf')] } as any);
+      return mocks;
+    };
+
+    it('books one amount-due line on the PO line the printed line was coded to, with the subtotal less payments in the note', async () => {
+      const { workday, invoiceLines, slack } = await run(TIED_APRIL_PO_LINE_ID);
+
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(2);
+      const [printed, printedPoLines] = invoiceLines.buildFinalInvoiceLines.mock.calls[0];
+      expect(printed).toEqual(tiedBalanceRows);
+      expect(printedPoLines).toHaveLength(12);
+      const [candidates, poLines, , , , , quantityDisplayed] = invoiceLines.buildFinalInvoiceLines.mock.calls[1];
+      expect(candidates).toEqual([expect.objectContaining({
+        description: 'Example Network Service - April 2026 Installment: $6,200.00 less $1,200.00 Payments/Credits',
+        quantity: 1,
+        totalPrice: '$5,000.00',
+      })]);
+      expect(poLines).toEqual([expect.objectContaining({ purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })]);
+      expect(quantityDisplayed).toBe(true);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 5000, purchaseOrderLineId: TIED_APRIL_PO_LINE_ID })]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('"Subtotal" is $6,200.00, and $1,200.00 was already paid, which leaves the $5,000.00 amount due (1 printed line).');
+      expect(notes).toContain('Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.');
+      expect(notes).not.toContain('check before approving');
+      expect(notes).not.toContain('Line total review');
+      expect(slack.notifyResult.mock.calls[0][3].balanceInvoice).toContain(
+        'Several PO lines are for $5,000.00, so the PO line the printed line was matched to ("APRIL 2026 - Retainer") was picked for the balance line.'
+      );
+    });
+
+    it.each([
+      ['a consumed PO line', TIED_JANUARY_PO_LINE_ID, 'which is already fully invoiced or closed'],
+      ['no PO line', null, 'the printed line matched no PO line'],
+    ])('keeps the printed line and says so when it is coded to %s', async (_name, codeAs, why) => {
+      const { workday, invoiceLines } = await run(codeAs);
+
+      expect(invoiceLines.buildFinalInvoiceLines).toHaveBeenCalledTimes(2);
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[1][0]).toEqual([expect.objectContaining({ totalPrice: '6,200.00' })]);
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain(`several PO lines are for $5,000.00, and`);
+      expect(notes).toContain(why);
+      expect(notes).toContain('Line total review');
     });
   });
 

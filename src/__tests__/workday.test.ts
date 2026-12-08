@@ -7786,6 +7786,39 @@ describe('Workday utilities', () => {
         }]));
       });
 
+      it('keeps the mismatch and points it at the unitemized supplier summary amount when that is the whole difference', async () => {
+        captureCreate();
+
+        const result = await submitNewSupplierInvoiceForTest({
+          extractedAmountDue: '$115.00',
+          extractedFreightAmount: '$15.00',
+          unitemizedSummaryCents: 1500,
+          finalLines: [{ lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 85, extendedAmount: 85 }],
+        });
+
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([{
+          field: 'chargeReconciliation',
+          label: 'Lines $85.00 + freight $15.00 + tax $0.00 = $100.00, but the amount due is $115.00. '
+            + 'The $15.00 difference is the unitemized amount in the supplier\'s summary (see Supplier summary review); confirm it with the supplier before approving.',
+        }]));
+      });
+
+      it('keeps the generic sentence when the unitemized amount is not the difference', async () => {
+        captureCreate();
+
+        const result = await submitNewSupplierInvoiceForTest({
+          extractedAmountDue: '$115.00',
+          extractedFreightAmount: '$15.00',
+          unitemizedSummaryCents: 1000,
+          finalLines: [{ lineOrder: 1, description: 'Widgets', quantity: 1, unitCost: 85, extendedAmount: 85 }],
+        });
+
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([{
+          field: 'chargeReconciliation',
+          label: 'Lines $85.00 + freight $15.00 + tax $0.00 = $100.00, but the amount due is $115.00. Review lines and header charges.',
+        }]));
+      });
+
       it('keeps header-only freight and every line when the totals already reconcile', async () => {
         const getData = captureCreate();
 

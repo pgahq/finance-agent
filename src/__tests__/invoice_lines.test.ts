@@ -20,6 +20,8 @@ import {
   lineTotalMismatchNote,
   normalizeExtractedFreightAndTax,
   removeFreeRows,
+  removeRateOnlyRows,
+  rateOnlyRowsNote,
   removeRepeatedLineTables,
   removeZeroAmountLines,
   zeroAmountLinesNote,
@@ -694,6 +696,24 @@ describe('buildFinalInvoiceLines', () => {
 
     expect(lines[1]).toMatchObject({ hasDiscount: true, extendedAmount: -250 });
     expect(lineTotalMismatchNote(lines, { amountDue: '$1,000.00' })).toBeUndefined();
+  });
+
+  it('keeps a pinned balance line on its PO line when the merge fails or returns no PO line', async () => {
+    const pinned = [{ ...extracted[0], pinnedPurchaseOrderLineId: 'POL-001' }];
+
+    mockGetAiResponse.mockRejectedValue(new Error('merge unavailable'));
+    const failed = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {});
+    expect(failed.lines[0].purchaseOrderLineId).toBe('POL-001');
+
+    mockGetAiResponse.mockResolvedValue({
+      lines: [{
+        lineOrder: 1, description: 'Janitorial', memo: null, quantity: 1, unitCost: 100, extendedAmount: 100,
+        costCenterId: null, fundId: null, spendCategoryId: null, lineOfBusinessId: null, eventId: null,
+        shipToAddressId: null, purchaseOrderLineId: null, hasDiscount: null,
+      }]
+    } as any);
+    const unlinked = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {});
+    expect(unlinked.lines[0].purchaseOrderLineId).toBe('POL-001');
   });
 
   it('rethrows AI errors when the deadline signal has aborted', async () => {
@@ -4191,5 +4211,108 @@ describe('lines that bill nothing', () => {
   it('positive-quantity retry keeps a zero-amount line when no priced line would remain', () => {
     const lines = [line(1, 'Free diagnostics', 0, 0, 0)];
     expect(applyPositivePoQuantityRetry(lines, new Set([1]))).toEqual(lines);
+  });
+});
+
+describe('removeRateOnlyRows', () => {
+  const priced = (description: string, quantity: number, unitCost: string, totalPrice: string, tableNumber = 1) =>
+    ({ description, quantity, unitCost, totalPrice, hasDiscount: false, tableNumber });
+  const labor = [
+    priced('Lead Technician', 5, '$800.00', '$4,000.00'),
+    priced('Audio Engineer', 4, '$700.00', '$2,800.00'),
+    priced('Stagehand', 10, '$300.00', '$3,000.00'),
+  ];
+  const rateOnly = { description: 'Project Coordinator', quantity: null, unitCost: '$500.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
+
+  it('leaves off a row that prints a rate and no amount in a table where the other rows print one', () => {
+    const result = removeRateOnlyRows([...labor, rateOnly]);
+
+    expect(result.rows).toEqual(labor);
+    expect(result.removed).toEqual([rateOnly]);
+    expect(rateOnlyRowsNote(result.removed)).toBe(
+      'Row "Project Coordinator" ($500.00) prints a rate but no amount while the other rows in the table print an amount, so it was left off the invoice lines and adds nothing to the total. '
+      + 'Confirm with the supplier whether it is billed before approving.'
+    );
+  });
+
+  it('keeps a row that prints any quantity, a printed 1 and a fraction included, and leaves off one with a blank quantity cell', () => {
+    const counted = { ...rateOnly, description: 'Consulting', unitCost: '$200.00' };
+
+    for (const quantity of [2, 1, 0.5]) {
+      expect(removeRateOnlyRows([...labor, { ...counted, quantity }])).toEqual({ rows: [...labor, { ...counted, quantity }], removed: [] });
+    }
+    expect(removeRateOnlyRows([...labor, counted]).removed).toEqual([counted]);
+  });
+
+  it('judges each table on its own rows', () => {
+    const otherTable = [{ ...rateOnly, tableNumber: 2 }, priced('Rate card hourly', 1, '$95.00', '', 2)];
+
+    expect(removeRateOnlyRows([...labor, ...otherTable])).toEqual({ rows: [...labor, ...otherTable], removed: [] });
+  });
+
+  it('keeps a row, and does not pool rows, when the table number is unknown', () => {
+    const unknown = <T extends object>(row: T) => ({ ...row, tableNumber: null });
+    const rows = [...labor.map(unknown), unknown(rateOnly)];
+
+    expect(removeRateOnlyRows(rows)).toEqual({ rows, removed: [] });
+    const mixed = [...labor, unknown(rateOnly)];
+    expect(removeRateOnlyRows(mixed)).toEqual({ rows: mixed, removed: [] });
+  });
+
+  it('keeps the row when fewer than three rows print an amount', () => {
+    const rows = [labor[0], labor[1], rateOnly];
+
+    expect(removeRateOnlyRows(rows)).toEqual({ rows, removed: [] });
+  });
+
+  it('keeps the row when too many priced rows leave the amount blank', () => {
+    const rows = [...labor, rateOnly, { ...rateOnly, description: 'Runner' }, { ...rateOnly, description: 'Driver' }];
+
+    expect(removeRateOnlyRows(rows)).toEqual({ rows, removed: [] });
+  });
+
+  it('keeps a table that prints unit prices only', () => {
+    const rows = [1, 2, 3, 4].map(n => ({ description: `Item ${n}`, quantity: n, unitCost: '$10.00', totalPrice: '', hasDiscount: false, tableNumber: 1 }));
+
+    expect(removeRateOnlyRows(rows)).toEqual({ rows, removed: [] });
+  });
+
+  it('keeps freight, tax, discount, and zero-rate rows', () => {
+    const kept = [
+      { ...rateOnly, description: 'Freight' },
+      { ...rateOnly, description: 'Sales Tax' },
+      { ...rateOnly, description: 'Courtesy', hasDiscount: true },
+      { ...rateOnly, description: 'Standby', unitCost: '$0.00' },
+    ];
+
+    expect(removeRateOnlyRows([...labor, ...kept]).removed).toEqual([]);
+  });
+
+  it('lists a few rows and counts the rest', () => {
+    const many = ['A', 'B', 'C', 'D', 'E', 'F', 'G'].map(description => ({ description }));
+
+    expect(rateOnlyRowsNote(many)).toContain('"A", "B", "C", "D", "E", 2 more');
+    expect(rateOnlyRowsNote([])).toBeUndefined();
+  });
+});
+
+describe('chargeReconciliationMessages with an unitemized supplier summary', () => {
+  const unreconciled = { lineTotal: 13900, freight: 400, tax: 900, amountDue: 16600 };
+  const reconciliation = { lines: [], duplicateFreightLines: [], duplicateTaxLines: [], unreconciled };
+
+  it('keeps the mismatch sentence and points at the unitemized amount when it is the whole difference', () => {
+    expect(chargeReconciliationMessages(reconciliation, { unitemizedSummaryCents: 140000 })).toEqual([
+      'Lines $13,900.00 + freight $400.00 + tax $900.00 = $15,200.00, but the amount due is $16,600.00. '
+      + 'The $1,400.00 difference is the unitemized amount in the supplier\'s summary (see Supplier summary review); confirm it with the supplier before approving.',
+    ]);
+  });
+
+  it('keeps the generic sentence when the difference is not the unitemized amount', () => {
+    expect(chargeReconciliationMessages(reconciliation, { unitemizedSummaryCents: 130000 })).toEqual([
+      'Lines $13,900.00 + freight $400.00 + tax $900.00 = $15,200.00, but the amount due is $16,600.00. Review lines and header charges.',
+    ]);
+    expect(chargeReconciliationMessages(reconciliation)).toEqual([
+      'Lines $13,900.00 + freight $400.00 + tax $900.00 = $15,200.00, but the amount due is $16,600.00. Review lines and header charges.',
+    ]);
   });
 });

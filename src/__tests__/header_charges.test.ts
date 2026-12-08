@@ -1,13 +1,15 @@
 import { applyStatementCurrentCharges } from '../lib/statement_balance.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, planSummaryTieOut, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 import { chargeReconciliationMessages, prepareInvoiceCharges, reconcileSubmittedCharges, removeFreeRows, type FinalInvoiceLine } from '../lib/invoice_lines.js';
 import { supin477515Detail, supin477515Header, supin477515Rows, supin477515Tax } from './fixtures/supin_477515.js';
+import { acmeStagingCategories, acmeStagingDiscount, acmeStagingEquipmentRows, acmeStagingHeader, acmeStagingLaborRows } from './fixtures/supplier_summary_unitemized.js';
 import { acmeCityTax, acmeHeader, acmeListRows, acmeListRowsWithAmounts, acmeNetRows } from './fixtures/line_discounts.js';
 import { cityTaxRefundCityTax, cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundRows, cityTaxRefundStateTax } from './fixtures/city_tax_and_refund.js';
+import { payAppNoContractSumHeader, payAppNoContractSumRetainage, payAppNoContractSumRows } from './fixtures/pay_app_no_contract_sum.js';
 import { supin477265CityTax, supin477265FlatFeeDescriptions, supin477265Header, supin477265Rows } from './fixtures/supin_477265.js';
 
 // SUPIN-467011: two lines, Sales Tax $28.26, a printed EnvChg tax row of $17.00, amount due $387.76.
@@ -2082,6 +2084,20 @@ describe('applyPrintedLineDiscounts', () => {
     expect(applyPrintedLineDiscounts(acmeListRows, { ...input, settlementPrinted: true }).lines).toBe(acmeListRows);
   });
 
+  it('does not net the progress percents on pay application rows, with or without the retainage read', () => {
+    const settlementPrinted = hasPrintedSettlement({
+      extractedPartialPayment: null,
+      extractedPriorPayments: null,
+      extractedRetainage: payAppNoContractSumRetainage,
+      emailBalanceDue: null,
+    });
+    expect(settlementPrinted).toBe(true);
+    const input = { amountDue: payAppNoContractSumHeader.extractedAmountDue };
+
+    expect(applyPrintedLineDiscounts(payAppNoContractSumRows, { ...input, settlementPrinted }).lines).toBe(payAppNoContractSumRows);
+    expect(applyPrintedLineDiscounts(payAppNoContractSumRows, input).lines).toBe(payAppNoContractSumRows);
+  });
+
   it('rounds a percentage discount to the cent, half up', () => {
     const rows = [
       { description: 'Widgets', quantity: 3, unitCost: '$3.35', totalPrice: '$10.05', hasDiscount: true, lineDiscount: '10%' },
@@ -2243,5 +2259,120 @@ describe('tieBalanceCharges (fictional final event bill)', () => {
     const payroll = [{ description: 'Wages', quantity: null, unitCost: null, totalPrice: '$4,000.00', hasDiscount: null }, { description: '401K', quantity: null, unitCost: null, totalPrice: '$200.00', hasDiscount: null }];
     const result = tie({ lines: payroll, summaryCharges: null, otherCharges: [{ label: 'Taxes', amount: '$500.00' }], needCents: 50000 });
     expect(result.status).toBe('none');
+  });
+});
+
+describe('planSummaryTieOut (fictional staging invoice with an unitemized summary amount)', () => {
+  const lines = [...acmeStagingLaborRows, ...acmeStagingEquipmentRows];
+  const input = {
+    categories: acmeStagingCategories,
+    charges: [acmeStagingDiscount],
+    amountDue: acmeStagingHeader.extractedAmountDue,
+    lines,
+    freight: acmeStagingHeader.extractedFreightAmount,
+    tax: acmeStagingHeader.extractedTaxAmount,
+    freightCleared: false,
+    taxCleared: false,
+  };
+
+  it('places the printed discount, leaves the unitemized amount off, and names it for AP', () => {
+    const plan = planSummaryTieOut(input);
+
+    expect(plan?.lines).toEqual([{ description: 'Discount', quantity: null, unitCost: null, totalPrice: '-1500.00', hasDiscount: true }]);
+    expect(plan?.unitemized?.cents).toBe(140000);
+    expect(plan?.unitemized?.note).toBe(
+      'The supplier\'s summary bills Labor $9,800.00 and Equipment $7,000.00 ($16,800.00), but the rows printed on the invoice add up to $15,400.00, '
+      + 'so $1,400.00 is not itemized on any row. That amount was not added as a line. '
+      + 'The rows add up to Labor $9,800.00 exactly, so the difference is likely in Equipment. '
+      + 'Confirm the $1,400.00 with the supplier before approving.'
+    );
+    expect(plan?.message).toBe(
+      'Added "Discount" -$1,500.00 from the invoice totals as an invoice line.'
+    );
+  });
+
+  it('flags the unitemized amount without any line when the summary ties out with no totals-block rows', () => {
+    const plan = planSummaryTieOut({ ...input, charges: null, amountDue: '$18,100.00' });
+
+    expect(plan?.lines).toEqual([]);
+    expect(plan?.message).toBeUndefined();
+    expect(plan?.unitemized?.cents).toBe(140000);
+  });
+
+  it('does nothing without categories, with one category, or when the categories do not tie to the amount due', () => {
+    expect(planSummaryTieOut({ ...input, categories: null })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0]] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '$7,100.00' }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, amountDue: '$16,650.00' })).toBeUndefined();
+  });
+
+  it('does nothing when the rows already cover the summary', () => {
+    const covered = [...lines, { description: 'Additional Equipment', quantity: 1, unitCost: '$1,400.00', totalPrice: '$1,400.00', hasDiscount: false, tableNumber: 2 }];
+
+    expect(planSummaryTieOut({ ...input, lines: covered })).toBeUndefined();
+  });
+
+  it('does nothing when a totals-block row has no amount or looks like an applied credit', () => {
+    expect(planSummaryTieOut({ ...input, charges: [acmeStagingDiscount, { label: 'Late Fee', amount: null }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, charges: [acmeStagingDiscount, { label: 'Credit Memo', amount: '$50.00' }] })).toBeUndefined();
+  });
+
+  it('does nothing when a category carries a sign or a percent, or a line has no amount', () => {
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '-$7,000.00' }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '40%' }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Misc', quantity: null, unitCost: null, totalPrice: null }] })).toBeUndefined();
+  });
+
+  it('does nothing when a category is repeated or a freight or tax row is also among the lines', () => {
+    expect(planSummaryTieOut({ ...input, categories: [...acmeStagingCategories, { label: ' equipment ', amount: '$7,000.00' }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Freight', quantity: null, unitCost: null, totalPrice: '$400.00', hasDiscount: false, tableNumber: 2 }] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: [...lines, { description: 'Sales Tax', quantity: null, unitCost: null, totalPrice: '$900.00', hasDiscount: false, tableNumber: 2 }] })).toBeUndefined();
+  });
+
+  it('does nothing when a row prints no extended amount or a credit row is already among the lines', () => {
+    const blank = { description: 'Project Coordinator', quantity: 2, unitCost: '$500.00', totalPrice: '', hasDiscount: false, tableNumber: 1 };
+    const credit = { description: 'Discount', quantity: null, unitCost: null, totalPrice: '-$1,500.00', hasDiscount: true, tableNumber: 1 };
+    expect(planSummaryTieOut({ ...input, lines: [...lines, blank] })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, charges: [], lines: [...lines, credit] })).toBeUndefined();
+  });
+
+  it('skips a zero-valued category instead of rejecting the set, and does not name a category from rows with no table', () => {
+    const plan = planSummaryTieOut({
+      ...input,
+      categories: [...acmeStagingCategories, { label: 'Rentals', amount: '$0.00' }],
+      lines: lines.map(line => ({ ...line, tableNumber: null })),
+    });
+
+    expect(plan?.unitemized?.cents).toBe(140000);
+    expect(plan?.unitemized?.note).not.toContain('exactly');
+  });
+
+  it('does nothing when a row already carries a discount that the totals-block discount may include', () => {
+    const discounted = lines.map((line, index) => (index === 0 ? { ...line, lineDiscount: '10%' } : line));
+    const flagged = lines.map((line, index) => (index === 0 ? { ...line, hasDiscount: true } : line));
+
+    expect(planSummaryTieOut({ ...input, lines: discounted })).toBeUndefined();
+    expect(planSummaryTieOut({ ...input, lines: flagged })).toBeUndefined();
+    for (const zero of ['0%', '$0.00', '-']) {
+      expect(planSummaryTieOut({ ...input, lines: lines.map((line, index) => (index === 0 ? { ...line, lineDiscount: zero } : line)) })?.unitemized?.cents).toBe(140000);
+    }
+  });
+
+  it('removes a totals row that repeats a category only once the categories are accepted', () => {
+    const repeat = { label: ' EQUIPMENT ', amount: '$ 7000' };
+    expect(planSummaryTieOut({ ...input, charges: [acmeStagingDiscount, repeat] })?.lines.map(line => line.description)).toEqual(['Discount']);
+    // An unusable category (here an estimate) leaves the plan undefined, and the totals rows stay untouched for the exact-gap rule.
+    expect(planSummaryTieOut({ ...input, categories: [acmeStagingCategories[0], { label: 'Equipment', amount: '$7,000.00 (estimate)' }], charges: [acmeStagingDiscount, repeat] })).toBeUndefined();
+  });
+
+  it('ignores summary rows that are not categories and does not name a category when no table ties to one', () => {
+    const plan = planSummaryTieOut({
+      ...input,
+      categories: [...acmeStagingCategories, { label: 'Freight', amount: '$400.00' }, { label: 'Sub Total', amount: '$16,800.00' }],
+      lines: lines.map(line => ({ ...line, tableNumber: 1 })),
+    });
+
+    expect(plan?.unitemized?.cents).toBe(140000);
+    expect(plan?.unitemized?.note).not.toContain('exactly');
   });
 });

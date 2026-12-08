@@ -311,6 +311,50 @@ export function removeFreeRows<T extends ExtractedInvoiceLine>(rows: T[]): { row
   return { rows: rows.filter(row => !isFreeRow(row)), removed };
 }
 
+const RATE_ONLY_MIN_EXTENDED_ROWS = 3;
+const RATE_ONLY_MIN_EXTENDED_SHARE = 0.8;
+
+function printsPositiveUnitCost(row: ExtractedInvoiceLine): boolean {
+  return (row.unitCost ? parseExtractedUnitCost(row.unitCost) ?? 0 : 0) > 0;
+}
+
+/**
+ * A rate printed on its own: the row has a unit cost but no extended amount in a table where nearly every other
+ * priced row prints one (`Project Coordinator $500.00/day` with the days and amount cells blank). Quantity
+ * times rate would invent an amount the supplier did not bill, so the row stays off the invoice, unless the row prints a
+ * quantity, which makes quantity times rate the amount the supplier billed.
+ */
+export function removeRateOnlyRows<T extends ExtractedInvoiceLine>(rows: T[]): { rows: T[]; removed: T[] } {
+  const tableOf = (row: T) => row.tableNumber;
+  // A row with no table number cannot be judged against a table, so it stays.
+  // A printed quantity makes quantity times rate the supplier's amount, so only a row with no quantity can be rate-only.
+  const rateOnlyCandidates = rows.filter(row => row.tableNumber != null
+    && row.quantity == null
+    && row.description?.trim()
+    && !row.totalPrice?.trim()
+    && row.hasDiscount !== true
+    && printsPositiveUnitCost(row)
+    && !isFreightOrHandlingLine(row.description)
+    && !isTaxChargeDescription(row.description));
+  if (rateOnlyCandidates.length === 0) return { rows, removed: [] };
+  const removed = rateOnlyCandidates.filter(candidate => {
+    const priced = rows.filter(row => row !== candidate && tableOf(row) === tableOf(candidate) && printsPositiveUnitCost(row));
+    const extended = priced.filter(row => row.totalPrice?.trim());
+    return extended.length >= RATE_ONLY_MIN_EXTENDED_ROWS && extended.length / priced.length >= RATE_ONLY_MIN_EXTENDED_SHARE;
+  });
+  if (removed.length === 0 || removed.length === rows.length) return { rows, removed: [] };
+  return { rows: rows.filter(row => !removed.includes(row)), removed };
+}
+
+/** The AP note for rows left off because the supplier printed a rate and no amount for them. */
+export function rateOnlyRowsNote(rows: Array<{ description: string; unitCost?: string | null }>): string | undefined {
+  if (rows.length === 0) return undefined;
+  const many = rows.length > 1;
+  const described = rows.slice(0, FREE_ROWS_LISTED).map(row => `"${row.description.replace(/\s+/g, ' ').trim()}"${row.unitCost ? ` (${row.unitCost.trim()})` : ''}`);
+  if (rows.length > described.length) described.push(`${rows.length - described.length} more`);
+  return `${many ? 'Rows' : 'Row'} ${described.join(', ')} ${many ? 'print' : 'prints'} a rate but no amount while the other rows in the table print an amount, so ${many ? 'they were' : 'it was'} left off the invoice lines and ${many ? 'add' : 'adds'} nothing to the total. Confirm with the supplier whether ${many ? 'they are' : 'it is'} billed before approving.`;
+}
+
 const FREIGHT_CORE_WORDS = new Set(['freight', 'shipping', 'handling', 'delivery', 'deliveries', 'postage']);
 const FREIGHT_CARRIER_WORDS = new Set(['ups', 'fedex', 'usps', 'dhl']);
 const FREIGHT_ALLOWED_WORDS = new Set([
@@ -634,7 +678,10 @@ function describeRemovedLines(lines: ChargeLine[]): string {
 }
 
 /** Plain sentences for the Workday note and Slack; empty when nothing was removed or flagged. */
-export function chargeReconciliationMessages(reconciliation: SubmittedChargeReconciliation<ChargeLine>): string[] {
+export function chargeReconciliationMessages(
+  reconciliation: SubmittedChargeReconciliation<ChargeLine>,
+  options: { unitemizedSummaryCents?: number } = {}
+): string[] {
   const messages: string[] = [];
   if (reconciliation.freightLineTotal != null) {
     messages.push(reconciliation.freightLineIsGoods
@@ -650,9 +697,15 @@ export function chargeReconciliationMessages(reconciliation: SubmittedChargeReco
   const totals = reconciliation.unreconciled;
   if (totals) {
     const submitted = (toCents(totals.lineTotal) + toCents(totals.freight) + toCents(totals.tax)) / 100;
+    const unitemized = options.unitemizedSummaryCents;
+    const differenceIsUnitemized = unitemized != null && unitemized > 0
+      && toCents(totals.amountDue) - toCents(submitted) === unitemized;
     messages.push(
       `Lines ${formatChargeDollars(totals.lineTotal)} + freight ${formatChargeDollars(totals.freight)} + tax ${formatChargeDollars(totals.tax)} = ${formatChargeDollars(submitted)}, `
-      + `${AMOUNT_MISMATCH_MARKER} ${formatChargeDollars(totals.amountDue)}. Review lines and header charges.`
+      + `${AMOUNT_MISMATCH_MARKER} ${formatChargeDollars(totals.amountDue)}. `
+      + (differenceIsUnitemized
+        ? `The ${formatChargeDollars(unitemized / 100)} difference is the unitemized amount in the supplier's summary (see Supplier summary review); confirm it with the supplier before approving.`
+        : 'Review lines and header charges.')
     );
   }
   return messages;
