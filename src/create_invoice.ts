@@ -1137,6 +1137,23 @@ async function processInvoiceCluster(
       return;
     }
     const reimbursement = reimbursementDecision.outcome === 'apply' ? reimbursementDecision.reimbursement : undefined;
+    const reimbursementFormIndex = reimbursement && loaded.length > 1 ? reimbursementFormFileIndex(reimbursementRead, processedAttachments) : undefined;
+    // With several files and no event day, an AP note's date is all that numbers the packet. The reads may name the form
+    // in one run and not in another, which gives the same packet two document hashes, so nothing would link the copies.
+    if (reimbursement && reimbursement.invoiceDateSource === 'ap_note' && loaded.length > 1 && reimbursementFormIndex === undefined) {
+      const manual = {
+        reason: 'the invoice date comes from an AP note, the packet has several attachments, and the reads could not tell which one is the reimbursement form, so a copy of this packet could not be matched to it',
+        payeeName: reimbursement.payee.nameOnForm,
+        formAmount: reimbursement.amountLabel,
+      };
+      debug('Reimbursement packet not booked', manual);
+      await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+        attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+        ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+        reimbursementManualEntry: manual,
+      }, conversationId, intercomAppId));
+      return;
+    }
     // A PO named in a reimbursement email does not apply: the payment is to a person, not against an order.
     const notePurchaseOrders = reimbursement ? [] : findNotePurchaseOrders(emailContext?.adminConversationParts);
     const emailPurchaseOrders = reimbursement ? {} : findEmailPurchaseOrders(emailContext, fileName, notePurchaseOrders);
@@ -1271,7 +1288,6 @@ async function processInvoiceCluster(
     // backup that changed between resends). When the reads cannot pin the form to one file, the whole attachment set is
     // the identity, so only an identical packet matches.
     const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
-    const reimbursementFormIndex = reimbursement && loaded.length > 1 ? reimbursementFormFileIndex(reimbursementRead, processedAttachments) : undefined;
     const generatedNumberDocumentHash = !reimbursement || loaded.length === 1
       ? sha256(buffer)
       : reimbursementFormIndex !== undefined

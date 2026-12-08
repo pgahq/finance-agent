@@ -653,6 +653,43 @@ describe('create_invoice', () => {
           expect(other).not.toBe(first);
         });
 
+        describe('a date from an AP note', () => {
+          const noteReimbursement = { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'ap_note' };
+          const run = async (formFileName: string | null, files: Array<[string, string]>) => {
+            const mocks = setup();
+            mocks.loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+            mocks.reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement', formFileName });
+            mocks.reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: noteReimbursement });
+            await mocks.processor({
+              data: [{
+                conversationId: '1234567890',
+                clustered: true,
+                emailContext: reimbursementRequest.emailContext,
+                attachments: files.map(([key, name]) => ({ ...attachmentRequest(key, name), emailContext: reimbursementRequest.emailContext })),
+              }],
+            } as any);
+            return mocks;
+          };
+          const packetFiles: Array<[string, string]> = [['k/folio.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']];
+
+          it('holds a packet of several attachments for AP when the reads cannot name the form', async () => {
+            const { workday, registry, slack } = await run(null, packetFiles);
+            expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+            expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+            expect(slackReason(slack)).toContain('could not tell which one is the reimbursement form');
+          });
+
+          it('books it when the reads name the form', async () => {
+            const { workday } = await run('2-form.pdf', packetFiles);
+            expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          });
+
+          it('books a single attachment whatever the reads name', async () => {
+            const { workday } = await run(null, [['k/form.pdf', 'form.pdf']]);
+            expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          });
+        });
+
         it.each([
           ['names no file', null],
           ['names a file that is not in the packet', '9-missing.pdf'],
