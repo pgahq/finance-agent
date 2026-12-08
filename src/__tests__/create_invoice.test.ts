@@ -711,6 +711,28 @@ describe('create_invoice', () => {
             expect(slackReason(mocks.slack)).not.toContain('same file');
           });
 
+          it('names the exact-form draft, not the shared-backup one, when both are live', async () => {
+            const mocks = setup();
+            mocks.loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+            mocks.reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement', formFileName: '2-form.pdf' });
+            mocks.registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-exact', sameDocument: true }]);
+            mocks.registry.findGeneratedHoldersOfDocuments.mockResolvedValue([{ assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-shared', sharedFirstAttachment: true }]);
+            mocks.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+            await mocks.processor({
+              data: [{
+                conversationId: '1234567890',
+                clustered: true,
+                emailContext: reimbursementRequest.emailContext,
+                attachments: [['k/folio.pdf', 'folio.pdf'], ['k/form.pdf', 'form.pdf']].map(([key, name]) => ({ ...attachmentRequest(key, name), emailContext: reimbursementRequest.emailContext })),
+              }],
+            } as any);
+
+            expect(mocks.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+            expect(slackReason(mocks.slack)).toContain('is the same file as a claim already invoiced under supplier invoice number MORG110626');
+            expect(slackReason(mocks.slack)).not.toContain('MORG111026');
+          });
+
           it('books when no earlier draft is keyed on the first attachment', async () => {
             const { workday } = await runWithLegacyRow('k/other.pdf');
             expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);

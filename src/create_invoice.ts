@@ -1347,7 +1347,6 @@ async function processInvoiceCluster(
           documentHash: generatedNumberDocumentHash,
           amountDue: result.extractedAmountDue,
         }),
-        ...await findGeneratedHoldersOfDocuments(context.dbConnection, { conversationId, supplierWid, documentHashes: legacyDocumentHashes }),
         ...await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
           conversationId,
           supplierWid,
@@ -1356,6 +1355,9 @@ async function processInvoiceCluster(
           documentHash: generatedNumberDocumentHash,
           amountDue: result.extractedAmountDue,
         }),
+        // Last, so a holder that shares only the first attachment never hides an exact-form match from AP: the first
+        // confirmed holder in this list is the one the message names.
+        ...await findGeneratedHoldersOfDocuments(context.dbConnection, { conversationId, supplierWid, documentHashes: legacyDocumentHashes }),
       ];
       let unconfirmed: LikelyCopy | undefined;
       let missing: LikelyCopy | undefined;
