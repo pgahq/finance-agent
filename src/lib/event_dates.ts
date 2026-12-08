@@ -106,7 +106,7 @@ const USE_AS_INVOICE_DATE = /\buse\s+(.{1,30}?)\s+as\s+the\s+invoice\s+date\b/gi
 const STATEMENT_LIMIT = 100;
 const SNIPPET_LIMIT = 40;
 // What a statement that is meant as a date starts with, so a note that only mentions the label adds nothing.
-const DATE_LIKE_START = new RegExp(String.raw`^(?:${MONTH}\s+\d|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH}\b|\d{1,2}[/.-]\d|\d{4}-\d)`, 'i');
+const DATE_LIKE_START = new RegExp(String.raw`^(?:${MONTH}\s+\d|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH}\b|(?:\d{1,2}|\?{1,2})[/.-](?=[\d?])|\d{4}-\d)`, 'i');
 const RANGE_CONTINUATION = new RegExp(String.raw`^\s*(?:[-\u2013\u2014\u2212]|to\b|through\b|thru\b|until\b)\s*\d`, 'i');
 
 export interface NoteInvoiceDates {

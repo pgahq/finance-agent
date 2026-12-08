@@ -1,6 +1,7 @@
 import {
   acquireConversationInvoiceClaim,
   findGeneratedInvoicesForDocument,
+  findGeneratedNumberHoldersAcrossConversations,
   findLikelyDuplicatesOfGeneratedNumber,
   releaseGeneratedInvoiceNumber,
   generatedNumberAmountKey,
@@ -516,6 +517,40 @@ describe('findLikelyDuplicatesOfGeneratedNumber', () => {
   it('checks every candidate number', async () => {
     const { db } = mockDb([row('MORG110326', null)]);
     await expect(findLikelyDuplicatesOfGeneratedNumber(db, { ...params, candidates: ['MORG110626', 'MORG110326'] })).resolves.toHaveLength(1);
+  });
+});
+
+describe('findGeneratedNumberHoldersAcrossConversations', () => {
+  const params = { supplierWid: 'wid-payee', numbers: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
+  const row = (assigned_number: string, amount_due: string | null, workday_invoice_wid: string | null = 'wid-1') => ({ assigned_number, amount_due, workday_invoice_wid });
+
+  it('reads any conversation, other documents only, and only rows with a recorded Workday invoice', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, params);
+    const sql = query.mock.calls[0][0];
+    expect(sql).not.toContain('conversation_id');
+    expect(sql).toContain('workday_invoice_wid IS NOT NULL');
+    expect(sql).toContain('document_hash <> $3');
+    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new']);
+  });
+
+  it('finds a draft with the same amount, or one whose amount was not stored', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00'), row('MORG110626', null, 'wid-2')]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1' },
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-2' },
+    ]);
+  });
+
+  it('skips a draft for a different known amount, which is another claim', async () => {
+    const { db } = mockDb([row('MORG110626', '250.00')]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([]);
+  });
+
+  it('queries nothing without a number', async () => {
+    const { db, query } = mockDb([]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [] })).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 });
 

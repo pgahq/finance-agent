@@ -199,6 +199,32 @@ export async function findLikelyDuplicatesOfGeneratedNumber(
 }
 
 /**
+ * Invoices already created for this payee under one of `numbers`, in any conversation. A form signed and resent in a
+ * new conversation gets a number from its signature date, so Workday's exact-number check cannot link it to the draft
+ * the blank copy made under the event-based number; this finds that draft. Only rows with a recorded Workday invoice
+ * and the same known amount (or an unknown amount on either side) count.
+ */
+export async function findGeneratedNumberHoldersAcrossConversations(
+  db: DatabaseConnection,
+  params: { supplierWid: string; numbers: string[]; documentHash: string; amountDue?: string | null }
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null }>> {
+  const numbers = [...new Set(params.numbers.filter(Boolean))];
+  if (!numbers.length) return [];
+  const rows = (await db.query(
+    `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
+      WHERE supplier_wid = $1 AND assigned_number = ANY($2::text[]) AND document_hash <> $3 AND workday_invoice_wid IS NOT NULL`,
+    [params.supplierWid, numbers, params.documentHash]
+  )) as GeneratedInvoiceNumberRow[];
+  const amountDue = generatedNumberAmountKey(params.amountDue);
+  return rows
+    .filter((row) => {
+      const heldAmount = generatedNumberAmountKey(row.amount_due);
+      return amountDue === null || heldAmount === null || amountDue === heldAmount;
+    })
+    .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null }));
+}
+
+/**
  * Gives back a reservation this document just made, when no invoice was created from it. Used when the document turns
  * out to be a copy of a claim another run holds, so the number is not left taken by a document that creates nothing.
  */

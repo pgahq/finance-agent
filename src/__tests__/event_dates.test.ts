@@ -80,6 +80,9 @@ describe('invoiceDatesStatedInNote', () => {
     ['a second date beside the first', 'Invoice date: 11/06/2026 or 11-09-2026'],
     ['a date with no year', 'Invoice date: Nov 6'],
     ['a day with no readable month', 'Invoice date: 11/6'],
+    ['a day marked with a question mark', 'Invoice date: 11/?/2026'],
+    ['a month marked with a question mark', 'Invoice date: ?/6/2026'],
+    ['a date used as the invoice date, with a missing day', 'Use 11/?/2026 as the invoice date'],
   ])('flags %s as unclear', (_name, text) => {
     const stated = invoiceDatesStatedInNote(text);
     expect(stated.dates).toEqual([]);
@@ -92,6 +95,7 @@ describe('invoiceDatesStatedInNote', () => {
 
   it.each([
     'The invoice date is blank on the form.',
+    'The invoice date? Not sure yet.',
     'Event was NOVEMBER 3-6, 2026',
     'Paid 11/6/2026',
     'Invoice date: soon',

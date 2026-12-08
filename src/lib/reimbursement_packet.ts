@@ -111,6 +111,11 @@ export interface AppliedReimbursement {
   invoiceDateSource: 'form' | 'ap_note' | 'event_end';
   /** The event dates as printed, kept (cleaned) when the invoice date came from them, so the note can quote them. */
   eventDatesText?: string;
+  /**
+   * The last day of the event, kept when the form's own date was used and the form also prints readable event dates.
+   * The same claim first sent blank was numbered from this day, so it is the number to look for before creating a draft.
+   */
+  eventLastDay?: string;
   description: string;
 }
 
@@ -906,7 +911,7 @@ function eventDateNearConversation(eventDate: string, conversationCreatedAt: str
 }
 
 type InvoiceDateResult =
-  | { date: string; source: AppliedReimbursement['invoiceDateSource']; eventDatesText?: string }
+  | { date: string; source: AppliedReimbursement['invoiceDateSource']; eventDatesText?: string; eventLastDay?: string }
   | { failure: string };
 
 type NoteDate = { date?: string; failure?: string };
@@ -940,7 +945,10 @@ function resolveInvoiceDate(
   claimCount: number | undefined
 ): InvoiceDateResult {
   const formDate = formDateOf(packet);
-  if (formDate) return { date: formDate, source: 'form' };
+  if (formDate) {
+    const eventLastDay = eventLastDayOf(packet.eventDatesText);
+    return { date: formDate, source: 'form', ...(eventLastDay && eventLastDay !== formDate ? { eventLastDay } : {}) };
+  }
   if (!isBlank(packet.formDate)) {
     return { failure: 'the reimbursement form prints no readable date, so the invoice would have no number to stop a duplicate' };
   }
@@ -1017,6 +1025,7 @@ export async function decideReimbursement(
       invoiceDate: resolvedDate.date,
       invoiceDateSource: resolvedDate.source,
       ...(resolvedDate.eventDatesText ? { eventDatesText: resolvedDate.eventDatesText } : {}),
+      ...(resolvedDate.eventLastDay ? { eventLastDay: resolvedDate.eventLastDay } : {}),
       description: reimbursementDescription(packet),
     },
   };

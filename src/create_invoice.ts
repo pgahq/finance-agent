@@ -61,6 +61,7 @@ import {
   releaseConversationInvoiceClaim,
   reserveGeneratedInvoiceNumber,
   findLikelyDuplicatesOfGeneratedNumber,
+  findGeneratedNumberHoldersAcrossConversations,
   releaseGeneratedInvoiceNumber,
   settleGeneratedInvoiceNumber,
   upsertConversationSupplierInvoice,
@@ -1198,34 +1199,63 @@ async function processInvoiceCluster(
     // resend of a blank form has a new date and so a new number. Another document of the same payee with the same
     // amount (or an amount that cannot be compared and a clashing number) is treated as a resend and left to AP.
     const reservationCandidates = [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number));
-    const findLikelyCopy = async (): Promise<{ assignedNumber: string; confirmed: boolean } | undefined> => {
+    // The number a copy of this claim would have had if it had been sent with the form's date blank.
+    const eventBasedNumber = reimbursement?.eventLastDay
+      ? describeSuppliersInvoiceNumber({
+        invoiceNumber: result.extractedSuppliersInvoiceNumber,
+        accountNumber: result.extractedAccountNumber,
+        invoiceDate: reimbursement.eventLastDay,
+        supplierName: supplierNameForInvoiceNumber(
+          result.supplier.extractedInformation?.supplierName,
+          result.supplier.resolvedSupplier?.supplierName,
+        ),
+      }).number
+      : undefined;
+    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing' };
+    const findLikelyCopy = async (): Promise<LikelyCopy | undefined> => {
       if (!reimbursement || !needsGeneratedNumberReservation || liveEarlierInvoice || !conversationId) return undefined;
-      const holders = await findLikelyDuplicatesOfGeneratedNumber(context.dbConnection, {
-        conversationId,
-        supplierWid: submitSupplierWID ?? '',
-        candidates: reservationCandidates,
-        documentHash: generatedNumberDocumentHash,
-        amountDue: result.extractedAmountDue,
-      });
-      let unconfirmed: { assignedNumber: string; confirmed: boolean } | undefined;
+      const supplierWid = submitSupplierWID ?? '';
+      const holders = [
+        ...await findLikelyDuplicatesOfGeneratedNumber(context.dbConnection, {
+          conversationId,
+          supplierWid,
+          candidates: reservationCandidates,
+          documentHash: generatedNumberDocumentHash,
+          amountDue: result.extractedAmountDue,
+        }),
+        ...(eventBasedNumber
+          ? await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
+            supplierWid,
+            numbers: [eventBasedNumber],
+            documentHash: generatedNumberDocumentHash,
+            amountDue: result.extractedAmountDue,
+          })
+          : []),
+      ];
+      let unconfirmed: LikelyCopy | undefined;
+      let missing: LikelyCopy | undefined;
       for (const holder of holders) {
         if (!holder.workdayInvoiceWid) {
-          unconfirmed ??= { assignedNumber: holder.assignedNumber, confirmed: false };
+          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed' };
           continue;
         }
         // An earlier invoice AP canceled is not a duplicate; every holder is checked so it cannot hide a live one.
         const editability = await getSupplierInvoiceEditability(context, holder.workdayInvoiceWid);
-        if (!(editability.found && (editability.isCanceled || editability.status === 'Canceled'))) {
-          return { assignedNumber: holder.assignedNumber, confirmed: true };
+        if (!editability.found) {
+          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing' };
+        } else if (!(editability.isCanceled || editability.status === 'Canceled')) {
+          return { assignedNumber: holder.assignedNumber, status: 'confirmed' };
         }
       }
-      return unconfirmed;
+      return missing ?? unconfirmed;
     };
-    const stopAsLikelyCopy = async (copy: { assignedNumber: string; confirmed: boolean }) => {
-      debug('Reimbursement packet looks like a copy of a claim already in this conversation; not booked', { conversationId, suppliersInvoiceNumber: copy.assignedNumber, confirmed: copy.confirmed });
-      const held = copy.confirmed
-        ? `already invoiced in this conversation under supplier invoice number ${copy.assignedNumber}`
-        : `held by another run in this conversation under supplier invoice number ${copy.assignedNumber}, with no Workday invoice recorded for it yet (that run may still be working or may have failed)`;
+    const stopAsLikelyCopy = async (copy: LikelyCopy) => {
+      debug('Reimbursement packet looks like a copy of a claim already in this conversation; not booked', { conversationId, suppliersInvoiceNumber: copy.assignedNumber, status: copy.status });
+      const held = copy.status === 'confirmed'
+        ? `already invoiced under supplier invoice number ${copy.assignedNumber}`
+        : copy.status === 'missing'
+          ? `recorded under supplier invoice number ${copy.assignedNumber} with a Workday invoice that Workday did not return when looked up (it may have been deleted, or the lookup may have failed)`
+          : `held by another run in this conversation under supplier invoice number ${copy.assignedNumber}, with no Workday invoice recorded for it yet (that run may still be working or may have failed)`;
       await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
         attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
         ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
@@ -1236,6 +1266,26 @@ async function processInvoiceCluster(
         },
       }, conversationId, intercomAppId));
     };
+    // Copies of one claim must not check and reserve at the same time, or each sees nothing and both create a draft,
+    // even under different numbers (the event date and the signature date). The claim is keyed on the payee and amount,
+    // is held until this run ends, and is taken over only after the Lambda timeout.
+    if (reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
+      const claimToken = randomUUID();
+      const claimKey = `reimbursement-claim:${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
+      if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, claimKey, claimToken))) {
+        debug('Another run holds the claim for this payee and amount in this conversation; skipping', { conversationId, claimKey });
+        run.invoiceClaimContended = true;
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+          ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+          skipped: true,
+          inProgressElsewhere: true,
+          skipReason: 'Another run is already processing a reimbursement for this payee and amount in this conversation; skipped to avoid a duplicate. Re-trigger the conversation to check it again.',
+        }, conversationId, intercomAppId));
+        return;
+      }
+      run.invoiceClaim = { conversationId, supplierInvoiceNumber: claimKey, claimToken };
+    }
     const likelyCopy = await findLikelyCopy();
     if (likelyCopy) {
       await stopAsLikelyCopy(likelyCopy);

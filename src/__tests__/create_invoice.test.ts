@@ -191,6 +191,7 @@ jest.mock('../lib/conversation_invoices.js', () => ({
   recordGeneratedInvoiceNumberInvoice: jest.fn().mockResolvedValue(undefined),
   findGeneratedInvoicesForDocument: jest.fn().mockResolvedValue([]),
   findLikelyDuplicatesOfGeneratedNumber: jest.fn().mockResolvedValue([]),
+  findGeneratedNumberHoldersAcrossConversations: jest.fn().mockResolvedValue([]),
   releaseGeneratedInvoiceNumber: jest.fn().mockResolvedValue(undefined),
   generatedNumberAmountKey: jest.requireActual('../lib/conversation_invoices.js').generatedNumberAmountKey,
 }));
@@ -641,7 +642,7 @@ describe('create_invoice', () => {
           expect.any(Number),
           expect.objectContaining({
             reimbursementManualEntry: expect.objectContaining({
-              reason: expect.stringContaining('looks like another copy of a claim already invoiced in this conversation under supplier invoice number MORG110626'),
+              reason: expect.stringContaining('looks like another copy of a claim already invoiced under supplier invoice number MORG110626'),
               payeeName: reimbursement.payee.nameOnForm,
               formAmount: '$1,000.00',
             }),
@@ -697,7 +698,7 @@ describe('create_invoice', () => {
         await processor({ data: [request] } as any);
 
         expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
-        expect(slackReason(slack)).toContain('already invoiced in this conversation under supplier invoice number MORG110626-2');
+        expect(slackReason(slack)).toContain('already invoiced under supplier invoice number MORG110626-2');
       });
 
       it('gives its own reservation back and stops when a copy that ran at the same time took the number first', async () => {
@@ -723,6 +724,165 @@ describe('create_invoice', () => {
         }));
         expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
         expect(slackReason(slack)).toContain('MORG110626');
+      });
+
+      it('keeps the hold, and says so, when the stored Workday invoice no longer resolves', async () => {
+        const { processor, workday, slack, registry } = setup();
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-gone' }]);
+        workday.getSupplierInvoiceEditability.mockResolvedValue({ found: false, editable: false });
+
+        await processor({ data: [request] } as any);
+
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slackReason(slack)).toContain('with a Workday invoice that Workday did not return when looked up');
+        expect(slackReason(slack)).not.toContain('already invoiced');
+      });
+
+      it('prefers a live holder over one Workday did not return', async () => {
+        const { processor, workday, slack, registry } = setup();
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([
+          { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-gone' },
+          { assignedNumber: 'MORG110626-2', workdayInvoiceWid: 'wid-live' },
+        ]);
+        workday.getSupplierInvoiceEditability.mockImplementation(async (_context: unknown, wid: string) =>
+          wid === 'wid-gone' ? { found: false, editable: false } : { found: true, editable: true, status: 'Draft' });
+
+        await processor({ data: [request] } as any);
+
+        expect(slackReason(slack)).toContain('already invoiced under supplier invoice number MORG110626-2');
+      });
+
+      describe('a signed copy of a claim first sent blank in another conversation', () => {
+        const signedReimbursement = { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form', eventLastDay: '2026-11-06' };
+        const signedSetup = () => {
+          const mocks = setup();
+          mocks.reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: signedReimbursement });
+          mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-10' });
+          return mocks;
+        };
+
+        it('looks for the event-based number across conversations and stops on a live draft under it', async () => {
+          const { processor, workday, slack, registry } = signedSetup();
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-other-conversation' }]);
+          workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.findGeneratedNumberHoldersAcrossConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+            numbers: ['MORG110626'],
+            amountDue: '$1,000.00',
+          }));
+          expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(slackReason(slack)).toContain('already invoiced under supplier invoice number MORG110626');
+        });
+
+        it('books the signed copy when no draft exists under the event-based number', async () => {
+          const { processor, workday } = signedSetup();
+
+          await processor({ data: [request] } as any);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+        });
+
+        it('books the signed copy when the draft under the event-based number was canceled', async () => {
+          const { processor, workday, registry } = signedSetup();
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-old' }]);
+          workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: false, isCanceled: true, status: 'Canceled' });
+
+          await processor({ data: [request] } as any);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not look across conversations for a form whose date is already the event end', async () => {
+          const { processor, registry } = setup();
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.findGeneratedNumberHoldersAcrossConversations).not.toHaveBeenCalled();
+        });
+      });
+
+      describe('copies of one claim running at the same time', () => {
+        it('claims the payee and amount before checking, and gives the claim back when the run ends', async () => {
+          const { processor, registry } = setup();
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.acquireConversationInvoiceClaim).toHaveBeenCalledWith(
+            expect.anything(),
+            '1234567890',
+            expect.stringMatching(/^reimbursement-claim:.*:/),
+            expect.any(String),
+          );
+          expect(registry.releaseConversationInvoiceClaim).toHaveBeenCalledWith(
+            expect.anything(),
+            '1234567890',
+            expect.stringMatching(/^reimbursement-claim:/),
+            registry.acquireConversationInvoiceClaim.mock.calls[0][3],
+          );
+        });
+
+        it('skips, checks nothing and submits nothing when another run holds the claim', async () => {
+          const { processor, workday, slack, registry } = setup();
+          registry.acquireConversationInvoiceClaim.mockResolvedValue(false);
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.findLikelyDuplicatesOfGeneratedNumber).not.toHaveBeenCalled();
+          expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(registry.releaseConversationInvoiceClaim).not.toHaveBeenCalled();
+          expect(slack.notifyResult).toHaveBeenCalledWith('create_invoice', 'success', expect.any(Number), expect.objectContaining({
+            skipped: true,
+            inProgressElsewhere: true,
+          }));
+        });
+
+        it('creates one draft when a blank copy and a signed copy, which get different numbers, run together', async () => {
+          const { processor, workday, registry, reimbursementPacket, invoiceEnrichment } = setup();
+          const later = () => new Promise<void>((resolve) => setImmediate(resolve));
+          const copies = [
+            { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: 'NOVEMBER 3-6, 2026' },
+            { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form', eventLastDay: '2026-11-06' },
+          ];
+          let decided = 0;
+          reimbursementPacket.decideReimbursement.mockImplementation(async () => ({ outcome: 'apply', reimbursement: copies[decided++] }));
+          invoiceEnrichment.enrichInvoiceFromAttachments.mockImplementation(async (...args: any[]) => ({
+            ...payeeEnrichment,
+            extractedInvoiceDate: args.find((arg) => arg && typeof arg === 'object' && 'invoiceDateSource' in arg)?.invoiceDate ?? '2026-11-06',
+          }));
+
+          const held = new Set<string>();
+          const rows: Array<{ assignedNumber: string; workdayInvoiceWid: string | null }> = [];
+          registry.acquireConversationInvoiceClaim.mockImplementation(async (_db: unknown, _conversation: string, key: string) => {
+            if (held.has(key)) return false;
+            held.add(key);
+            return true;
+          });
+          registry.releaseConversationInvoiceClaim.mockImplementation(async (_db: unknown, _conversation: string, key: string) => {
+            held.delete(key);
+          });
+          registry.findLikelyDuplicatesOfGeneratedNumber.mockImplementation(async (_db: unknown, params: { candidates: string[] }) => {
+            const seen = rows.filter((row) => !params.candidates.includes(row.assignedNumber));
+            await later();
+            return seen;
+          });
+          registry.reserveGeneratedInvoiceNumber.mockImplementation(async (_db: unknown, params: { candidates: string[] }) => {
+            rows.push({ assignedNumber: params.candidates[0], workdayInvoiceWid: null });
+            return { assignedNumber: params.candidates[0], reused: false, workdayInvoiceWid: null, suffixed: false };
+          });
+          workday.submitNewSupplierInvoice.mockImplementation(async () => {
+            await later();
+            return { workdayInvoiceWid: 'wid-created', appliedFallbacks: [] };
+          });
+
+          await Promise.all([processor({ data: [request] } as any), processor({ data: [request] } as any)]);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          expect(held.size).toBe(0);
+        });
       });
 
       it('keeps the suffixed number when the clash is with a claim for a different amount', async () => {
