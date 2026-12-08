@@ -6963,7 +6963,7 @@ describe('create_invoice', () => {
       expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(2);
       expect(workday.submitNewSupplierInvoice.mock.calls.map((call: any[]) => call[1].attachments[0].fileName))
         .toEqual(['invoice.pdf', 'support.pdf']);
-      expect(registry.getConversationSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.acquireConversationInvoiceClaim).not.toHaveBeenCalled();
     });
 
     it('parses unclustered attachments and enriches the whole cluster', async () => {
@@ -7442,7 +7442,7 @@ describe('create_invoice', () => {
 
       expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
       expect(clustering.parseAndClusterInvoiceAttachments).not.toHaveBeenCalled();
-      expect(registry.getConversationSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.acquireConversationInvoiceClaim).not.toHaveBeenCalled();
       expect(registry.upsertConversationSupplierInvoice).not.toHaveBeenCalled();
     });
   });
@@ -7840,6 +7840,86 @@ describe('create_invoice', () => {
 
         expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
         expect(slack.notifyResult.mock.calls[0][3].creditMemoManualEntry).toBeDefined();
+      });
+
+      it('keeps a credit title when the original invoice rides along as supporting backup', async () => {
+        const { processor, workday, invoiceEnrichment, invoiceLines, loadEnv } = freshRequire();
+        loadEnv.mockResolvedValue({ ...creditEnv, INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true' });
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+        invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+
+        await processor({
+          data: [{
+            conversationId: '1234567890',
+            clustered: true,
+            attachments: [
+              { ...attachmentRequest('new-invoices/req-backup/credit.pdf', 'Credit Memo.pdf'), kind: 'invoice' },
+              { ...attachmentRequest('new-invoices/req-backup/original.pdf', 'Original Invoice.pdf'), kind: 'supporting', supportingKind: 'other' },
+            ],
+          }],
+        } as any);
+
+        expect(workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment).toMatchObject({ reasonId: 'Credit_Memo' });
+      });
+
+      describe('on the per-file request shape (clustering off)', () => {
+        const perFileRequest = (receivedAt?: number) => ({
+          ...attachmentRequest('new-invoices/req-credit/credit.pdf', 'credit_memo_CM-20417.pdf'),
+          conversationId: '1234567890',
+          ...(receivedAt != null ? { receivedAt } : {}),
+        });
+
+        async function run(row: Record<string, unknown>, receivedAt?: number) {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered(row));
+          modules.workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: true });
+          modules.workday.submitNewSupplierInvoice.mockResolvedValue(booked({ unlinkedReason: 'none named' }));
+          await modules.processor({ data: [perFileRequest(receivedAt)] } as any);
+          return modules;
+        }
+
+        it('does not revive a canceled credit with the same old file', async () => {
+          const { workday } = await run({ lastProcessedReceivedAt: 100 }, 100);
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        });
+
+        it('does not revive a canceled credit when the file date or the saved date is unknown', async () => {
+          expect((await run({ lastProcessedReceivedAt: 100 })).workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect((await run({ lastProcessedReceivedAt: null }, 300)).workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        });
+
+        it('replaces a canceled credit when the file is known to be newer', async () => {
+          const { workday } = await run({ lastProcessedReceivedAt: 100 }, 300);
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          expect(workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment).toMatchObject({ reasonId: 'Credit_Memo' });
+        });
+
+        it('does not book a regular invoice beside a saved credit adjustment when the scan fails credit detection', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ supplierInvoiceNumber: 'INV-001', lastProcessedReceivedAt: 100 }));
+          modules.workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft' });
+
+          await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890', receivedAt: 200 }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.registry.acquireConversationInvoiceClaim).toHaveBeenCalled();
+        });
+
+        it('does not replace a canceled credit adjustment with a regular invoice when the scan fails credit detection and nothing is newer', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ supplierInvoiceNumber: 'INV-001', lastProcessedReceivedAt: 100 }));
+          modules.workday.getSupplierInvoiceAdjustmentStatus.mockResolvedValue({ found: true, isCanceled: true });
+
+          await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890', receivedAt: 100 }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        });
       });
 
       it('does not replace a canceled credit adjustment unless a newer document arrives', async () => {

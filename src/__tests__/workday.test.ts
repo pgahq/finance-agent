@@ -738,6 +738,14 @@ describe('Workday utilities', () => {
       await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toThrow('connection reset');
     });
 
+    it('rejects with a summary that carries no request headers', async () => {
+      mockWorkday({ adjustmentError: Object.assign(new Error('socket hang up'), { request: { headers: { Authorization: 'Bearer secret-token-value' } } }) });
+      const failure = await getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('socket hang up');
+      expect(JSON.stringify(failure) + String((failure as Error).stack)).not.toContain('secret-token-value');
+    });
+
     it('rejects a malformed adjustment id', async () => {
       await expect(getSupplierInvoiceAdjustmentStatus(mockContext, 'not-a-wid')).rejects.toThrow('Invalid adjustment Workday ID');
     });

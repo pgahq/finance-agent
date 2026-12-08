@@ -104,6 +104,20 @@ describe('findOriginalInvoiceCandidates', () => {
     expect(findOriginalInvoiceCandidates(['Use the same coding as SUPIN-400003'], [], { anySupin: true })).toEqual([]);
   });
 
+  it('does not name an original from a remark about another request or from an offer', () => {
+    expect(findOriginalInvoiceCandidates(['SUPIN-400002 is unrelated to this request.'], [], { anySupin: true })).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['We can apply this credit to SUPIN-400002.'])).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['We could apply it against SUPIN-400002.'], [], { anySupin: true })).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['Happy to apply it to invoice 88466 or the next one.'])).toEqual([]);
+  });
+
+  it('counts an AP line that is only the SUPIN, and prose that names it as the original', () => {
+    expect(findOriginalInvoiceCandidates(['Please book this.\nSUPIN-400001'], [], { anySupin: true })).toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+    expect(findOriginalInvoiceCandidates(['SUPIN-400001.'], [], { anySupin: true })).toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+    expect(findOriginalInvoiceCandidates(['Adjustment against SUPIN-400001.'])).toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+    expect(findOriginalInvoiceCandidates(['SUPIN-400001'])).toEqual([]);
+  });
+
   it('keeps a period inside a supplier invoice number and rejects a number it cannot read in full', () => {
     expect(findOriginalInvoiceCandidates(['Original invoice INV-123.4'])).toEqual([{ kind: 'supplier_number', value: 'INV-123.4' }]);
     expect(findOriginalInvoiceCandidates(['This is the credit for invoice INV-123.'])).toEqual([{ kind: 'supplier_number', value: 'INV-123' }]);

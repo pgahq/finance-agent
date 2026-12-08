@@ -257,7 +257,12 @@ invoice number, and concurrent double-fires.
   updated and a second trigger must not book it twice. A skipped resend keeps
   the row's `document_kind` when it advances the watermark, and a canceled
   credit adjustment is replaced by another credit adjustment even when the new
-  scan alone is not detected as a credit memo. The
+  scan alone is not detected as a credit memo. With clustering off, a scan that
+  is not a credit memo still reads the registry once; a saved credit adjustment
+  under its number puts it on the credit path. A canceled credit adjustment is
+  replaced only by a file known to be newer than the saved watermark (the
+  per-file request carries `receivedAt`); an unknown date or watermark never
+  revives it. The
   generated-number liveness checks accept either kind of document.
 - Duplicate supplier invoice numbers: when Workday rejects a supplier invoice
   number already used for that supplier, the create stops and reports the

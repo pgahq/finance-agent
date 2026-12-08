@@ -476,6 +476,8 @@ export interface CreateInvoiceRequest {
   attachments?: CreateInvoiceAttachment[];
   clustered?: boolean;
   shadow?: boolean;
+  /** When the single attachment of a per-file request arrived (the per-file trigger sends it). */
+  receivedAt?: number;
   emailContext?: InvoiceData['emailContext'];
   conversationId?: string;
   intercomAppId?: string;
@@ -611,6 +613,7 @@ async function processNewInvoice(
     contentType,
     attachments,
     clustered,
+    receivedAt: requestReceivedAt,
     emailContext,
     conversationId,
     intercomAppId,
@@ -806,6 +809,7 @@ async function processNewInvoice(
       s3Key,
       fileName,
       contentType,
+      ...(requestReceivedAt != null ? { receivedAt: requestReceivedAt } : {}),
       ...(emailContext ? { emailContext } : {}),
     }],
     unrelated: [],
@@ -2141,8 +2145,10 @@ async function processInvoiceCluster(
       return;
     }
 
+    // Backup the classifier marked as supporting (for example the original invoice a credit memo refers to) supplies no
+    // amounts, so its name cannot veto a credit title.
     const creditMemo = detectCreditMemo({
-      fileNames: loaded.map((file) => file.fileName),
+      fileNames: loaded.filter((file, index) => index === 0 || file.kind !== 'supporting').map((file) => file.fileName),
       extractedAmountDue,
       lines: finalLines,
       extractedLineCount: result.extractedInvoiceLines?.length ?? 0,
@@ -2161,8 +2167,18 @@ async function processInvoiceCluster(
       : undefined;
     let replacedInvoice: ConversationSupplierInvoice | undefined;
 
-    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is.
-    const registryActive = (clusteringEnabled || creditMemo.isCreditMemo) && conversationId && registryNumber;
+    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is. A scan
+    // that does not read as a credit memo still takes the guard when the registry holds a credit adjustment under its number.
+    let savedCreditAdjustment = false;
+    if (!clusteringEnabled && !creditMemo.isCreditMemo && conversationId && registryNumber) {
+      try {
+        savedCreditAdjustment = (await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber))
+          ?.documentKind === 'credit_adjustment';
+      } catch (error) {
+        debug('Could not read the conversation invoice registry for a saved credit adjustment:', error);
+      }
+    }
+    const registryActive = (clusteringEnabled || creditMemo.isCreditMemo || savedCreditAdjustment) && conversationId && registryNumber;
     if (registryActive) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
@@ -2246,7 +2262,8 @@ async function processInvoiceCluster(
         }
         // A canceled regular invoice is the old booking of this credit memo, which AP cancels so it can be re-entered as an
         // adjustment; a canceled adjustment is AP's decision, so only a newer document brings it back.
-        if (existing.documentKind === 'credit_adjustment' && !hasNewerFile) {
+        const knownNewerFile = watermark != null && clusterFilesReceivedAt != null && clusterFilesReceivedAt > watermark;
+        if (existing.documentKind === 'credit_adjustment' && !knownNewerFile) {
           await skipResend(
             `Credit adjustment ${invoiceLabel} was canceled and no newer document for it arrived, so no replacement was created.`,
             { canceledNotReplaced: true },

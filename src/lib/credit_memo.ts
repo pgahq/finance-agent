@@ -87,7 +87,11 @@ export interface OriginalInvoiceLink {
 }
 
 const SUPIN_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
-const SUPIN_CONTEXT = /\b(?:adjust(?:ment|ments|ing)?|against|credit(?:s|ed|ing)?|original|appl(?:y|ies|ied|ying))\b/i;
+// Wording that names the original: "original invoice", "against SUPIN-1", "credit for SUPIN-1", "adjusts SUPIN-1". "Apply this
+// credit to SUPIN-1" is not here: the supplier may be offering a place to use the credit, not naming the original.
+const SUPIN_NAMES_ORIGINAL = /\b(?:original(?:\s+invoice)?|invoice\s+being\s+credited|against|credit(?:s|ed|ing)?(?:\s+memo)?\s+(?:(?:was|is|were)\s+)?(?:for|on)|(?:adjust(?:s|ment|ing)?|appl(?:y|ies|ied|ying))\s+(?:to|for|against))\b/i;
+const OFFER_CONTEXT = /\b(?:can|could|would|may|might|offer(?:s|ed|ing)?|option|instead|alternatively|rather|happy|unless|if)\b/i;
+const BARE_SUPIN = /^\W*SUPIN[-\s]?\d{4,}\W*$/i;
 const CODING_CONTEXT = /\b(?:cod(?:e|ed|es|ing)|worktags?|cost\s*cent(?:er|re)|spend\s*categor(?:y|ies)|line\s*of\s*business)\b/i;
 const SENTENCE_BREAK = /(?<=[.!?])\s+|\n+/;
 const INVOICE_REFERENCE_PHRASE = new RegExp(
@@ -106,9 +110,10 @@ function sameToken(a: string, b: string): boolean {
 
 /**
  * The original invoice a credit memo says it applies to, read from the document's own text and from the AP note and
- * email. A SUPIN counts only in a sentence about the credit or adjustment (not a "same coding as SUPIN-1" request).
- * `exclude` holds the credit memo's own numbers. `anySupin` is for AP's internal notes: a SUPIN there counts without
- * a credit word around it ("SUPIN-1" alone), because AP wrote it for a reason; a coding request still does not.
+ * email. A SUPIN counts only in a sentence that names it as the original ("against SUPIN-1", "credit for SUPIN-1"), not
+ * a coding request ("same coding as SUPIN-1"), an offer ("we can apply it to SUPIN-1"), or a remark about another
+ * request. `exclude` holds the credit memo's own numbers. `anySupin` is for AP's internal notes: a line that is only
+ * the SUPIN ("SUPIN-1") counts, because AP wrote it for that reason; a SUPIN inside other prose needs the wording above.
  */
 export function findOriginalInvoiceCandidates(
   texts: Array<string | null | undefined>,
@@ -123,12 +128,15 @@ export function findOriginalInvoiceCandidates(
     if (!text) continue;
     for (const sentence of text.split(SENTENCE_BREAK)) {
       if (!sentence.trim()) continue;
-      if ((options.anySupin || SUPIN_CONTEXT.test(sentence)) && !CODING_CONTEXT.test(sentence)) {
+      const offer = OFFER_CONTEXT.test(sentence);
+      const bareId = options.anySupin === true && BARE_SUPIN.test(sentence);
+      if ((bareId || (SUPIN_NAMES_ORIGINAL.test(sentence) && !offer)) && !CODING_CONTEXT.test(sentence)) {
         for (const match of sentence.matchAll(SUPIN_PATTERN)) {
           const value = normalizeSupin(match[1]);
           if (!exclude.some(own => sameToken(own, value))) add({ kind: 'supin', value });
         }
       }
+      if (offer) continue;
       for (const match of sentence.matchAll(INVOICE_REFERENCE_PHRASE)) {
         const value = match[1].replace(/[-_/.]+$/, '');
         if (!/\d/.test(value) || /^SUPIN/i.test(value)) continue;

@@ -2945,6 +2945,13 @@ export async function lookupOriginalInvoice(
   return match ? { status: 'found', original: match } : { status: 'not_found' };
 }
 
+class AdjustmentReadError extends Error {
+  constructor(message: string, readonly missingReference: boolean) {
+    super(message);
+    this.name = 'AdjustmentReadError';
+  }
+}
+
 async function readSupplierInvoiceAdjustment(
   context: { workdayConfig: WorkdayConfig },
   workdayID: string
@@ -2960,8 +2967,13 @@ async function readSupplierInvoiceAdjustment(
       },
     }, (err: any, result: any) => {
       if (err) {
-        debug('Error from Workday SOAP (Get_Supplier_Invoice_Adjustments):', summarizeSoapError(err));
-        return reject(err);
+        const summary = summarizeSoapError(err);
+        debug('Error from Workday SOAP (Get_Supplier_Invoice_Adjustments):', summary);
+        // The raw SOAP error can carry the bearer token in its request headers, so callers get a summary only.
+        return reject(new AdjustmentReadError(
+          summary.message,
+          isWorkdayValidationError(err) && MISSING_REFERENCE_FAULT.test(summarizeValidationError(err))
+        ));
       }
       resolve(result);
     });
@@ -2995,7 +3007,7 @@ export async function getSupplierInvoiceAdjustmentStatus(
     adjustment = await readSupplierInvoiceAdjustment(context, workdayID);
   } catch (error) {
     // Only a fault that says the ID is not an adjustment means it is gone; any other fault is not proof of that.
-    if (isWorkdayValidationError(error) && MISSING_REFERENCE_FAULT.test(summarizeValidationError(error))) {
+    if (error instanceof AdjustmentReadError && error.missingReference) {
       return { found: false, isCanceled: false };
     }
     throw error;
