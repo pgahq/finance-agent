@@ -252,19 +252,23 @@ function closedPurchaseOrderSupplierClause(decision: PurchaseOrderSupplierDecisi
     : `its supplier (${decision.descriptor}) does not look like the company the invoice names`;
 }
 
-/** Where the invoice was submitted when a closed PO's unrelated supplier was not used. */
-function invoiceSupplierPlacement(decision: PurchaseOrderSupplierDecision): string {
+/**
+ * What is known about the invoice's own supplier when a closed PO's unrelated supplier was not used. It describes the
+ * lookup, never the write: a resend can keep the supplier already saved on the invoice, and a supplier retry is
+ * listed separately under the fallbacks, so the draft's Supplier field is the record of where it landed.
+ */
+function invoiceSupplierDetail(decision: PurchaseOrderSupplierDecision): string {
+  const name = decision.invoiceSupplierName;
   return decision.invoiceSupplierResolved
-    ? `created under ${decision.invoiceSupplierName ?? 'the supplier the invoice names'}`
-    : 'created under the default supplier because the supplier the invoice names could not be matched in Workday'
-      + (decision.invoiceSupplierName ? ` (${decision.invoiceSupplierName})` : '');
+    ? (name ? `The invoice names ${name}.` : '')
+    : `The supplier the invoice names${name ? ` (${name})` : ''} could not be matched in Workday, so the default supplier applies unless a resend already has a supplier saved.`;
 }
 
 /** Workday note for a supplier taken from the PO; empty when the invoice already resolved to that supplier. */
 export function formatPurchaseOrderSupplierNotes(decision: PurchaseOrderSupplierDecision | undefined): string {
   if (!decision || decision.relation === 'same') return '';
   if (decision.submitWithInvoiceSupplier) {
-    return `\n\nSupplier from invoice: ${invoiceSupplierPlacement(decision)}. ${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}, so the invoice was not moved to the PO's supplier and is not linked to PO lines. Coding was copied from the PO; confirm it.`;
+    return `\n\nSupplier from invoice: ${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}, so the invoice was not moved to the PO's supplier and is not linked to PO lines. ${[invoiceSupplierDetail(decision), 'Check the Supplier on the draft.'].filter(Boolean).join(' ')} Coding was copied from the PO; confirm it.`;
   }
   const set = `\n\nSupplier from PO: Set to ${decision.descriptor}, the supplier on ${decision.purchaseOrderNumber}.`;
   if (!decision.invoiceSupplierName) return set;
@@ -276,7 +280,7 @@ export function formatPurchaseOrderSupplierNotes(decision: PurchaseOrderSupplier
 /** Slack review line when the PO's supplier does not look like the company the invoice names. */
 export function purchaseOrderSupplierReviewLine(decision: PurchaseOrderSupplierDecision | undefined): string | undefined {
   if (decision?.submitWithInvoiceSupplier) {
-    return `${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}; invoice ${invoiceSupplierPlacement(decision)}, not linked to the PO. Coding copied from the PO; confirm it.`;
+    return `${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}; the invoice was not moved to the PO's supplier and is not linked to the PO. ${[invoiceSupplierDetail(decision), 'Check the Supplier on the draft.'].filter(Boolean).join(' ')} Coding copied from the PO; confirm it.`;
   }
   if (decision?.relation !== 'unrelated' || !decision.invoiceSupplierName) return undefined;
   return `Supplier set from ${decision.purchaseOrderNumber} (${decision.descriptor}); the invoice names ${decision.invoiceSupplierName}, which does not look like the same company. Confirm the PO number.`;

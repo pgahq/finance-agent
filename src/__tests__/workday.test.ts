@@ -6347,7 +6347,7 @@ describe('Workday utilities', () => {
         expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
       });
 
-      it('retries without an event that only a PO split carries when the cache knows it is an event', async () => {
+      it('retries without an event that only a PO split carries when the cache knows its WID', async () => {
         const mockClient = mockSoapClient();
         const captured: any[] = [];
         mockClient.Submit_Supplier_Invoice
@@ -6361,11 +6361,14 @@ describe('Workday utilities', () => {
           });
         const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
         classifyWorkdayValidationField.mockClear();
-        const splitEvent = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' }] };
+        const splitEvent = { ID: [
+          { $attributes: { type: 'WID' }, $value: 'wid-fictional-split-event' },
+          { $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' },
+        ] };
         const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
 
         const result = await submitNewSupplierInvoiceForTest({
-          resolveOrgWorktagKinds: async () => new Map([['event-fictional_split', 'event' as const]]),
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-split-event', 'event' as const]]),
           finalLines: [{
             lineOrder: 1,
             description: 'Staging',
@@ -6379,7 +6382,28 @@ describe('Workday utilities', () => {
         expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
         expect(JSON.stringify(captured[0])).toContain('EVENT-Fictional_Split');
         expect(JSON.stringify(captured[1])).not.toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-split-event');
         expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('leaves a split event that carries only a reference ID, unknown to the cache, to the existing fault handling', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('EVENT-Fictional_Split'), null);
+        });
+        const splitEvent = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map(),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitEvent] }],
+          }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('EVENT-Fictional_Split'))).toBe(true);
       });
 
       it('does not drop the event for an invalid ID value that names a different value', async () => {

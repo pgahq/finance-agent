@@ -262,6 +262,9 @@ describe('closed purchase order with an unrelated supplier', () => {
     expect(formatPurchaseOrderSupplierNotes(decision)).toContain('PO-414373 is Closed or Pending Close');
     expect(formatPurchaseOrderSupplierNotes(decision)).toContain('not linked to PO lines');
     expect(formatPurchaseOrderSupplierNotes(decision)).not.toContain('Supplier from PO:');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('Check the Supplier on the draft.');
+    expect(formatPurchaseOrderSupplierNotes(decision)).not.toContain('created under');
+    expect(purchaseOrderSupplierReviewLine(decision)).not.toContain('created under');
     expect(purchaseOrderSupplierReviewLine(decision)).toContain('PO-414373');
   });
 
