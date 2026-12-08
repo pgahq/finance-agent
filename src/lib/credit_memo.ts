@@ -87,7 +87,7 @@ const SUPIN_CONTEXT = /\b(?:adjust(?:ment|ments|ing)?|against|credit(?:s|ed|ing)
 const CODING_CONTEXT = /\b(?:cod(?:e|ed|es|ing)|worktags?|cost\s*cent(?:er|re)|spend\s*categor(?:y|ies)|line\s*of\s*business)\b/i;
 const SENTENCE_BREAK = /(?<=[.!?])\s+|\n+/;
 const INVOICE_REFERENCE_PHRASE = new RegExp(
-  '\\b(?:original\\s+invoice|invoice\\s+being\\s+credited|credit(?:s|ed|ing)?\\s+(?:for\\s+|against\\s+|on\\s+)?invoice|against\\s+invoice|appl(?:y|ies|ied)\\s+to\\s+invoice|adjust(?:s|ment|ing)?\\s+(?:to\\s+|for\\s+|against\\s+)?invoice)'
+  '\\b(?:original\\s+invoice|invoice\\s+being\\s+credited|credit(?:s|ed|ing)?(?:\\s+memo)?\\s+(?:(?:was|is|were)\\s+)?(?:for\\s+|against\\s+|on\\s+)?invoice|against\\s+invoice|appl(?:y|ies|ied)\\s+to\\s+invoice|adjust(?:s|ment|ing)?\\s+(?:to\\s+|for\\s+|against\\s+)?invoice)'
   + '\\s*(?:no\\.?|number|num|#)?\\s*[:#-]?\\s*([A-Z0-9][A-Z0-9\\-_/]{2,29})',
   'gi'
 );
@@ -103,9 +103,14 @@ function sameToken(a: string, b: string): boolean {
 /**
  * The original invoice a credit memo says it applies to, read from the document's own text and from the AP note and
  * email. A SUPIN counts only in a sentence about the credit or adjustment (not a "same coding as SUPIN-1" request).
- * `exclude` holds the credit memo's own numbers.
+ * `exclude` holds the credit memo's own numbers. `anySupin` is for AP's internal notes: a SUPIN there counts without
+ * a credit word around it ("SUPIN-1" alone), because AP wrote it for a reason; a coding request still does not.
  */
-export function findOriginalInvoiceCandidates(texts: Array<string | null | undefined>, exclude: string[] = []): OriginalInvoiceCandidate[] {
+export function findOriginalInvoiceCandidates(
+  texts: Array<string | null | undefined>,
+  exclude: string[] = [],
+  options: { anySupin?: boolean } = {}
+): OriginalInvoiceCandidate[] {
   const found: OriginalInvoiceCandidate[] = [];
   const add = (candidate: OriginalInvoiceCandidate) => {
     if (!found.some(existing => existing.kind === candidate.kind && sameToken(existing.value, candidate.value))) found.push(candidate);
@@ -114,8 +119,11 @@ export function findOriginalInvoiceCandidates(texts: Array<string | null | undef
     if (!text) continue;
     for (const sentence of text.split(SENTENCE_BREAK)) {
       if (!sentence.trim()) continue;
-      if (SUPIN_CONTEXT.test(sentence) && !CODING_CONTEXT.test(sentence)) {
-        for (const match of sentence.matchAll(SUPIN_PATTERN)) add({ kind: 'supin', value: normalizeSupin(match[1]) });
+      if ((options.anySupin || SUPIN_CONTEXT.test(sentence)) && !CODING_CONTEXT.test(sentence)) {
+        for (const match of sentence.matchAll(SUPIN_PATTERN)) {
+          const value = normalizeSupin(match[1]);
+          if (!exclude.some(own => sameToken(own, value))) add({ kind: 'supin', value });
+        }
       }
       for (const match of sentence.matchAll(INVOICE_REFERENCE_PHRASE)) {
         const value = match[1].replace(/[-_/.]+$/, '');

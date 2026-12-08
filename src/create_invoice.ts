@@ -942,10 +942,15 @@ async function supplierDocumentIsLive(context: ProcessingContext, workdayId: str
 async function resolveCreditMemoOriginal(options: {
   supplierWID?: string;
   texts: Array<string | null | undefined>;
+  /** AP's internal notes: a SUPIN in them counts as named even without a credit word beside it. */
+  apNotes?: string;
   ownNumbers: string[];
   lookup: (candidate: OriginalInvoiceCandidate, supplierWID: string) => Promise<OriginalInvoiceLookup>;
 }) {
   const candidates = findOriginalInvoiceCandidates(options.texts, options.ownNumbers);
+  for (const candidate of findOriginalInvoiceCandidates([options.apNotes], options.ownNumbers, { anySupin: true })) {
+    if (!candidates.some((existing) => existing.kind === candidate.kind && existing.value.toLowerCase() === candidate.value.toLowerCase())) candidates.push(candidate);
+  }
   if (candidates.length === 0) return resolveOriginalInvoice(candidates, async () => ({ status: 'not_found' }));
   const { supplierWID } = options;
   if (!supplierWID) {
@@ -2395,10 +2400,12 @@ async function processInvoiceCluster(
         texts: [
           htmlToText(rawEmailContext?.adminConversationParts ?? ''),
           rawEmailContext?.plainTextBody,
+          htmlToText(rawEmailContext?.conversationParts ?? ''),
           result.supplier.extractedInformation?.memo,
           ...finalLines.map((line) => line.description),
         ],
-        ownNumbers: [extractedSuppliersInvoiceNumber, registryNumber].filter((value): value is string => Boolean(value)),
+        apNotes: htmlToText(rawEmailContext?.adminConversationParts ?? ''),
+        ownNumbers: [extractedSuppliersInvoiceNumber, registryNumber, replacedInvoice?.workdayInvoiceNumber].filter((value): value is string => Boolean(value)),
         lookup: (candidate, supplierWID) => lookupOriginalInvoice(context, { supplierWID, candidate }),
       })
       : undefined;

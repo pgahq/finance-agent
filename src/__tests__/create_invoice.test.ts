@@ -7554,6 +7554,51 @@ describe('create_invoice', () => {
       expect(credit.unlinkedReason).toContain('the Workday lookup for SUPIN-400001 failed');
     });
 
+    it('reads the supplier statement and an AP note, and links only when they agree on one invoice', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+      workday.lookupOriginalInvoice.mockResolvedValue({ status: 'found', original: creditMemoOriginal });
+      const thread = {
+        subject: 'Credit memo',
+        plainTextBody: 'Credit memo attached',
+        conversationParts: '<p>Hello, this credit was for invoice LNS-90210, but that was paid. We can apply it to invoice LNS-90999.</p>',
+        adminConversationParts: '<p>SUPIN-400001</p>',
+      };
+
+      await processor({ data: [creditRequest('credit_memo_CM-20417.pdf', thread)] } as any);
+
+      expect(workday.lookupOriginalInvoice.mock.calls.map((call: any[]) => call[1].candidate)).toEqual([
+        { kind: 'supplier_number', value: 'LNS-90210' },
+        { kind: 'supin', value: 'SUPIN-400001' },
+      ]);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment.original).toEqual(creditMemoOriginal);
+    });
+
+    it('leaves the credit unlinked when the AP note names a different invoice than the supplier statement', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+      workday.lookupOriginalInvoice.mockImplementation(async (_context: unknown, options: { candidate: { value: string } }) => ({
+        status: 'found',
+        original: options.candidate.value === 'SUPIN-400002'
+          ? { workdayId: 'e'.repeat(32), invoiceNumber: 'SUPIN-400002', suppliersInvoiceNumber: 'LNS-90999' }
+          : creditMemoOriginal,
+      }));
+      const thread = {
+        subject: 'Credit memo',
+        plainTextBody: 'Credit memo attached',
+        conversationParts: '<p>This credit was for invoice LNS-90210.</p>',
+        adminConversationParts: '<p>SUPIN-400002</p>',
+      };
+
+      await processor({ data: [creditRequest('credit_memo_CM-20417.pdf', thread)] } as any);
+
+      const credit = workday.submitNewSupplierInvoice.mock.calls[0][1].creditAdjustment;
+      expect(credit.original).toBeUndefined();
+      expect(credit.unlinkedReason).toContain('match more than one invoice (SUPIN-400001, SUPIN-400002)');
+    });
+
     it('detects a credit memo from a negative amount due when the file name does not say so', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines } = creditRequire();
       invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());

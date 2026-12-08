@@ -74,6 +74,24 @@ describe('findOriginalInvoiceCandidates', () => {
       .toEqual([{ kind: 'supplier_number', value: 'LNS-90210' }]);
   });
 
+  it('reads the supplier statement that a credit was for an invoice, but not an offer to apply it elsewhere', () => {
+    const thread = 'Hello, this credit was for invoice LNS-90210, but that was paid. We can apply it to invoice LNS-90999 or to the December invoice.';
+    expect(findOriginalInvoiceCandidates([thread], ['CM-20417'])).toEqual([{ kind: 'supplier_number', value: 'LNS-90210' }]);
+  });
+
+  it('counts a SUPIN with no credit word beside it only in AP notes', () => {
+    expect(findOriginalInvoiceCandidates(['SUPIN-400003'])).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['SUPIN-400003'], [], { anySupin: true })).toEqual([{ kind: 'supin', value: 'SUPIN-400003' }]);
+  });
+
+  it('never counts a SUPIN in a coding request, even in AP notes', () => {
+    expect(findOriginalInvoiceCandidates(['Use the same coding as SUPIN-400003'], [], { anySupin: true })).toEqual([]);
+  });
+
+  it('drops the credit memo own SUPIN from the candidates', () => {
+    expect(findOriginalInvoiceCandidates(['Adjustment against SUPIN-400003'], ['SUPIN-400003'])).toEqual([]);
+  });
+
   it('drops the credit memo own number and values without a digit', () => {
     expect(findOriginalInvoiceCandidates(['Original invoice CM-20417', 'Applies to invoice number pending'], ['CM-20417'])).toEqual([]);
   });
