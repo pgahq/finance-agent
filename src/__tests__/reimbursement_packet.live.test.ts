@@ -5,7 +5,9 @@
 // RUNS (default 3) sets how many times each packet is read. Each packet must come out the same every time, and the
 // two reads must agree, because a disagreement sends a real packet to manual entry.
 import { readReimbursementPacket, type ReimbursementRead } from '../lib/reimbursement_packet.js';
+import { eventLastDayOf } from '../lib/event_dates.js';
 import { parseCanonicalChargeAmount } from '../lib/invoice_lines.js';
+import { normalizePrintedDate } from '../prompts/invoice_ocr_prompt.js';
 import {
   folioTotal,
   gridExpenseFormPdf,
@@ -104,6 +106,31 @@ live('reimbursement packet read on fictional packets (live)', () => {
       } else {
         expect(cents(packet?.formAmountToPay)).toBe(expected);
       }
+    }
+  }, 600000);
+
+  // The template's DATE cells are often blank while the Business Purpose block prints the event. The form date must
+  // come back empty (never the event date), the event dates must come back as printed, and both reads must agree on the
+  // last day, because that day becomes the invoice date and the duplicate-stopping invoice number.
+  it('reads the event dates, and no form date, from a grid expense form with blank DATE cells', async () => {
+    const sample = gridForm({ date: '', eventDates: 'NOVEMBER 3-6, 2026 - SAMPLE RESORT & SPA, LAS VEGAS, NV' });
+    const pdf = await gridExpenseFormPdf(sample, folio());
+    for (let run = 0; run < RUNS; run++) {
+      const packet = await read(pdf, 'expense report.pdf', { subject: 'Expense report' });
+      expect(packet?.kind).toBe('reimbursement');
+      expect(packet?.unconfirmed).toBeUndefined();
+      expect(packet?.formDate?.trim() ?? '').toBe('');
+      expect(eventLastDayOf(packet?.eventDatesText)).toBe('2026-11-06');
+    }
+  }, 600000);
+
+  it('does not take the event dates or a folio date as the form date when the form prints its own date', async () => {
+    const sample = gridForm({ date: '11/12/2026', eventDates: 'NOVEMBER 3-6, 2026' });
+    const pdf = await gridExpenseFormPdf(sample, folio());
+    for (let run = 0; run < RUNS; run++) {
+      const packet = await read(pdf, 'expense report.pdf', { subject: 'Expense report' });
+      expect(packet?.unconfirmed).toBeUndefined();
+      expect(normalizePrintedDate(packet?.formDate, { dottedDates: true })).toBe('2026-11-12');
     }
   }, 600000);
 

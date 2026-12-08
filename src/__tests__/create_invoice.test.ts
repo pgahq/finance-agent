@@ -461,6 +461,7 @@ describe('create_invoice', () => {
       amount: 1000,
       amountLabel: '$1,000.00',
       invoiceDate: '2026-11-02',
+      invoiceDateSource: 'form',
       description: 'Hotel reimbursement - 2026 Sample Marathon Team',
     };
     const payeeEnrichment = {
@@ -530,6 +531,53 @@ describe('create_invoice', () => {
           reimbursement: expect.arrayContaining([expect.stringContaining('Payee: MORGAN T ELLERY (S-000123)')]),
         }),
       );
+    });
+
+    it('numbers a blank-dated form from the last day of the event, says so in the notes, and passes the conversation date', async () => {
+      const { processor, workday, slack, invoiceEnrichment, invoiceLines, reimbursementPacket } = freshRequire();
+      const eventReimbursement = { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: 'NOVEMBER 3-6, 2026' };
+      reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement' });
+      reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: eventReimbursement });
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-06' });
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+        lines: [{ lineOrder: 1, description: reimbursement.description, extendedAmount: 1000 }],
+        appliedFallbacks: defaultFinalLines.appliedFallbacks,
+      });
+
+      await processor({ data: [{ ...reimbursementRequest, conversationCreatedAt: '2026-11-20' }] } as any);
+
+      expect(reimbursementPacket.decideReimbursement.mock.calls[0][2]).toMatchObject({ conversationCreatedAt: '2026-11-20' });
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs).toMatchObject({ invoiceDate: '2026-11-06', keepSupplier: true });
+      expect(submitArgs.suppliersInvoiceNumber).toBe('MORG110626');
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Invoice date: 2026-11-06 was set to the last day of the event, because the reimbursement form\'s date was blank.');
+      expect(notes).not.toContain('Invoice Date (from document)');
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({
+          reimbursement: expect.arrayContaining([expect.stringContaining('Invoice date: 2026-11-06, the last day of the event')]),
+        }),
+      );
+    });
+
+    it('keeps the "from document" invoice date note when the date is the form\'s own', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, reimbursementPacket } = freshRequire();
+      reimbursementPacket.readReimbursementPacket.mockResolvedValue({ kind: 'reimbursement' });
+      reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement });
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(payeeEnrichment);
+      invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+        lines: [{ lineOrder: 1, description: reimbursement.description, extendedAmount: 1000 }],
+        appliedFallbacks: defaultFinalLines.appliedFallbacks,
+      });
+
+      await processor({ data: [reimbursementRequest] } as any);
+
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain('Invoice Date (from document): 2026-11-02');
+      expect(notes).not.toContain('Invoice date: 2026-11-02 was set');
     });
 
     describe('the coding the form prints', () => {

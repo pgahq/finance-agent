@@ -5,6 +5,8 @@ import { getAiResponse } from './ai.js';
 import type { DatabaseConnection } from './database.js';
 import { getOcrModel } from './models.js';
 import { formatChargeDollars, parseCanonicalChargeAmount } from './invoice_lines.js';
+import { eventLastDayOf, invoiceDatesStatedInNote } from './event_dates.js';
+import { htmlToText } from './html_text.js';
 import { attachmentContentParts, convertOfficeAttachmentsForModel } from './invoice_ocr.js';
 import { supplierNamesMatch } from './po_supplier.js';
 import { findUniqueSupplierByNameEvidence } from './supplier_match.js';
@@ -101,6 +103,14 @@ export interface AppliedReimbursement {
   /** Form coding left out of matching because the email or AP notes name that field themselves; the email wins. */
   formCodingOverriddenByEmail?: FormCoding;
   invoiceDate: string;
+  /**
+   * Where the invoice date came from. 'form': the date written on the form. 'ap_note': the form's date was blank and
+   * an AP note states the invoice date. 'event_end': the form's date was blank, so the last day of the event is used
+   * (AP's rule), taken from `eventDatesText`.
+   */
+  invoiceDateSource: 'form' | 'ap_note' | 'event_end';
+  /** The event dates as printed, kept (cleaned) when the invoice date came from them, so the note can quote them. */
+  eventDatesText?: string;
   description: string;
 }
 
@@ -448,6 +458,10 @@ function disagreements(first: ReimbursementPacket, second: ReimbursementPacket, 
     found.push({ phrase: "whether the email's amount is a limit", field: 'emailAmount' });
   }
   if (formDateOf(first) !== formDateOf(second)) found.push({ phrase: 'the form date' });
+  // The event dates only matter when the form's own date is blank, so they never add a way for a dated form to stop.
+  if (isBlank(first.formDate) && isBlank(second.formDate) && eventLastDayOf(first.eventDatesText) !== eventLastDayOf(second.eventDatesText)) {
+    found.push({ phrase: 'the event dates' });
+  }
   return found;
 }
 
@@ -858,6 +872,64 @@ async function resolvePayee(
   };
 }
 
+const EVENT_DATE_DAYS_BEFORE_CONVERSATION = 366;
+const EVENT_DATE_DAYS_AFTER_CONVERSATION = 120;
+const MS_PER_DAY = 86_400_000;
+
+// An event date a year before the conversation, or months after it, is far more likely a misread year than the date
+// AP wants. Without a conversation date there is nothing to compare, so the check is skipped.
+function eventDateNearConversation(eventDate: string, conversationCreatedAt: string | undefined): boolean {
+  const conversation = conversationCreatedAt ? Date.parse(`${conversationCreatedAt.slice(0, 10)}T00:00:00Z`) : Number.NaN;
+  if (Number.isNaN(conversation)) return true;
+  const days = (Date.parse(`${eventDate}T00:00:00Z`) - conversation) / MS_PER_DAY;
+  return days >= -EVENT_DATE_DAYS_BEFORE_CONVERSATION && days <= EVENT_DATE_DAYS_AFTER_CONVERSATION;
+}
+
+/** The invoice date an AP note states, when the notes state exactly one. Several different dates are a conflict. */
+function apNoteInvoiceDate(emailContext: EmailContextInput): { date?: string; conflict?: string[] } {
+  const dates = invoiceDatesStatedInNote(htmlToText(emailContext?.adminConversationParts ?? ''));
+  if (dates.length === 1) return { date: dates[0] };
+  return dates.length > 1 ? { conflict: dates } : {};
+}
+
+type InvoiceDateResult =
+  | { date: string; source: AppliedReimbursement['invoiceDateSource']; eventDatesText?: string }
+  | { failure: string };
+
+/**
+ * The invoice date, which also fixes the invoice number. The date written on the form wins. A form date that is
+ * printed but unreadable stops (it may be day/month order). A blank form date falls back to an invoice date AP states in
+ * a note, then to the last day of the event the packet gives (AP's rule). With none of these the packet stops: a number
+ * built from a guessed date could not catch a re-sent form.
+ */
+function resolveInvoiceDate(
+  packet: ReimbursementPacket,
+  emailContext: EmailContextInput,
+  conversationCreatedAt: string | undefined
+): InvoiceDateResult {
+  const formDate = formDateOf(packet);
+  if (formDate) return { date: formDate, source: 'form' };
+  if (!isBlank(packet.formDate)) {
+    return { failure: 'the reimbursement form prints no readable date, so the invoice would have no number to stop a duplicate' };
+  }
+
+  const note = apNoteInvoiceDate(emailContext);
+  if (note.conflict) {
+    return { failure: `the form's date is blank and AP notes state different invoice dates (${note.conflict.join(', ')}), so the invoice date cannot be picked` };
+  }
+  if (note.date) return { date: note.date, source: 'ap_note' };
+
+  const lastDay = eventLastDayOf(packet.eventDatesText);
+  if (!lastDay) {
+    return { failure: 'the reimbursement form prints no readable date and no event dates, so the invoice would have no number to stop a duplicate' };
+  }
+  const eventDatesText = cleanText(packet.eventDatesText ?? '').slice(0, DESCRIPTION_LIMIT);
+  if (!eventDateNearConversation(lastDay, conversationCreatedAt)) {
+    return { failure: `the form's date is blank and the event dates it prints ("${eventDatesText}") are too far from the date of this conversation to use as the invoice date` };
+  }
+  return { date: lastDay, source: 'event_end', eventDatesText };
+}
+
 /**
  * Turns a read packet into either the payee and approved amount to invoice, a manual-entry stop, or "not a
  * reimbursement". Anything not picked confidently stops: nothing is written to Workday.
@@ -865,7 +937,7 @@ async function resolvePayee(
 export async function decideReimbursement(
   db: DatabaseConnection,
   packet: ReimbursementRead | undefined,
-  options: { defaultSupplierWid?: string; emailContext?: EmailContextInput } = {}
+  options: { defaultSupplierWid?: string; emailContext?: EmailContextInput; conversationCreatedAt?: string } = {}
 ): Promise<ReimbursementDecision> {
   if (!packet || packet.kind !== 'reimbursement') return { outcome: 'not_reimbursement' };
   if (packet.confidence < MIN_CONFIDENCE) {
@@ -881,8 +953,8 @@ export async function decideReimbursement(
 
   // The invoice number is built from the supplier name and this date. Without it the draft has no number, and a
   // re-trigger of the conversation would create a second draft to the same person.
-  const invoiceDate = formDateOf(packet);
-  if (!invoiceDate) return manual(packet, 'the reimbursement form prints no readable date, so the invoice would have no number to stop a duplicate');
+  const resolvedDate = resolveInvoiceDate(packet, options.emailContext, options.conversationCreatedAt);
+  if ('failure' in resolvedDate) return manual(packet, resolvedDate.failure);
 
   const totalLabel = packet.confirmedByFormMath?.label ?? payableTotalLabel(packet.formAmountLabel);
   const payee = await resolvePayee(db, packet, options.defaultSupplierWid, options.emailContext);
@@ -900,7 +972,9 @@ export async function decideReimbursement(
       ...(packet.confirmedByFormMath ? { confirmedByFormMath: packet.confirmedByFormMath } : {}),
       ...(formCoding ? { formCoding } : {}),
       ...(overriddenByEmail ? { formCodingOverriddenByEmail: overriddenByEmail } : {}),
-      invoiceDate,
+      invoiceDate: resolvedDate.date,
+      invoiceDateSource: resolvedDate.source,
+      ...(resolvedDate.eventDatesText ? { eventDatesText: resolvedDate.eventDatesText } : {}),
       description: reimbursementDescription(packet),
     },
   };
@@ -1080,6 +1154,30 @@ export function reimbursementCodingNote(
   return `Reimbursement form coding: the form prints (whitespace and quote marks normalized) ${printed}. The matching model was asked to use it for any coding field the email text and AP notes do not name (the Email Worktags section lists what was applied); when they name different coding, the email text and AP notes win.${company}${fallback}${email ? ` ${email}` : ''}`;
 }
 
+const DATE_NOT_ACCEPTED = 'If a fallback below says the invoice date was replaced, Workday did not accept this date.';
+
+/** Says where a date that is not the form's own came from. Empty for a form date, which the invoice date note covers. */
+function invoiceDateSentence(reimbursement: Pick<AppliedReimbursement, 'invoiceDate' | 'invoiceDateSource' | 'eventDatesText'>): string {
+  if (reimbursement.invoiceDateSource === 'ap_note') {
+    return ` Invoice date: ${reimbursement.invoiceDate} was set from an invoice date stated in an AP note on the conversation, because the form's date was blank. The generated supplier invoice number uses this date. ${DATE_NOT_ACCEPTED}`;
+  }
+  if (reimbursement.invoiceDateSource === 'event_end') {
+    return ` Invoice date: ${reimbursement.invoiceDate} was set to the last day of the event, because the reimbursement form's date was blank. The event dates given in the packet are "${reimbursement.eventDatesText ?? ''}". This follows AP's rule for a form with a blank date. The generated supplier invoice number uses this date. ${DATE_NOT_ACCEPTED}`;
+  }
+  return '';
+}
+
+/** The Slack line for a date that is not the form's own, or none. */
+function invoiceDateSlackLine(reimbursement: Pick<AppliedReimbursement, 'invoiceDate' | 'invoiceDateSource' | 'eventDatesText'>): string[] {
+  if (reimbursement.invoiceDateSource === 'ap_note') {
+    return [`Invoice date: ${reimbursement.invoiceDate}, stated in an AP note, because the form's date was blank`];
+  }
+  if (reimbursement.invoiceDateSource === 'event_end') {
+    return [`Invoice date: ${reimbursement.invoiceDate}, the last day of the event ("${reimbursement.eventDatesText ?? ''}"), because the form's date was blank`];
+  }
+  return [];
+}
+
 /** One paragraph for the Workday invoice notes, claiming only what was submitted. */
 export function reimbursementNote(reimbursement: AppliedReimbursement): string {
   const { payee } = reimbursement;
@@ -1090,7 +1188,7 @@ export function reimbursementNote(reimbursement: AppliedReimbursement): string {
   const checked = math ? ` The reads of the form did not give one agreed total, so it was checked against the form's own arithmetic: the column totals (${columns}) add up to it, and each column's line items add up to its column total.` : '';
   const named = `the ${reimbursement.totalLabel ?? 'Amount to Pay'} on the reimbursement form`;
   const mismatch = conversationIdMismatchSentence(payee.conversationIdMismatch, payee.nameOnForm);
-  return `Reimbursement packet: invoiced to ${who} for ${reimbursement.amountLabel}, ${named}.${cap}${checked}${mismatch} Receipts and folios in the packet are supporting documents only; their rooms, taxes, and totals were not booked.`;
+  return `Reimbursement packet: invoiced to ${who} for ${reimbursement.amountLabel}, ${named}.${cap}${checked}${invoiceDateSentence(reimbursement)}${mismatch} Receipts and folios in the packet are supporting documents only; their rooms, taxes, and totals were not booked.`;
 }
 
 /** Lines for the Slack success post. */
@@ -1099,6 +1197,7 @@ export function reimbursementSlackLines(reimbursement: AppliedReimbursement): st
   return [
     `Payee: ${payee.supplierName}${payee.supplierId ? ` (${payee.supplierId})` : ''}, matched by ${payee.matchedBy === 'name' ? 'name' : matchedByPhrase(payee.matchedBy, payee.supplierId)}`,
     `Amount: ${reimbursement.amountLabel} from the form's ${reimbursement.totalLabel ?? 'Amount to Pay'}${reimbursement.emailCap !== undefined ? `, within the email's ${formatChargeDollars(reimbursement.emailCap)} limit` : ''}`,
+    ...invoiceDateSlackLine(reimbursement),
     ...(reimbursement.confirmedByFormMath
       ? ["Check the total first: the reads of the form did not give one agreed total, and the form's own arithmetic confirmed it (the column totals and each column's line items add up)."]
       : []),

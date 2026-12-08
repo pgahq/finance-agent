@@ -62,6 +62,7 @@ const packet = (overrides: Partial<ReimbursementPacket> = {}): ReimbursementPack
   emailAmount: null,
   emailAmountIsCap: null,
   formDate: '11/02/2026',
+  eventDatesText: null,
   expenseKind: 'hotel',
   purpose: '2026 Sample Marathon Team',
   formCoding: null,
@@ -1216,6 +1217,7 @@ describe('decideReimbursement', () => {
         amountLabel: '$1,000.00',
         totalLabel: 'Amount to Pay',
         invoiceDate: '2026-11-02',
+        invoiceDateSource: 'form',
         description: 'Hotel reimbursement - 2026 Sample Marathon Team',
       },
     });
@@ -1414,6 +1416,7 @@ describe('applied reimbursement outputs', () => {
     amount: 1000,
     amountLabel: '$1,000.00',
     invoiceDate: '2026-11-02',
+    invoiceDateSource: 'form',
     description: 'Hotel reimbursement - 2026 Sample Marathon Team',
   };
 
@@ -1544,6 +1547,210 @@ describe('applied reimbursement outputs', () => {
       expect(reimbursementCodingNote(withCoding, { companyFromForm: true, defaultCompany: false })).toContain("The company came from the form's coding.");
       expect(reimbursementCodingNote(withCoding, { companyFromForm: false, defaultCompany: true })).not.toContain('did not come from');
       expect(reimbursementCodingNote(withCoding, { companyFromForm: false, defaultCompany: true })).toContain('so the default coding was applied and none of this coding was used.');
+    });
+  });
+});
+
+describe('a form whose date is blank but prints the event dates', () => {
+  const blankDate = { formDate: null, eventDatesText: 'NOVEMBER 3-6, 2026 - RED ROCK RESORT & SPA, LAS VEGAS, NV' };
+  const attachments = [{ fileName: 'Expense Report.pdf', contentType: 'application/pdf' }] as never;
+
+  describe('the two reads', () => {
+    it('agree when both copy the same event dates, however they format them', () => {
+      expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: 'Nov 3 - 6, 2026' }))).toBeUndefined();
+      expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: '11/3/2026 - 11/6/2026' }))).toBeUndefined();
+    });
+
+    it('disagree when they land on different last days or one finds none', () => {
+      expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: 'NOVEMBER 3-7, 2026' }))).toBe('the event dates');
+      expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: null }))).toBe('the event dates');
+      expect(packetDisagreement(packet(blankDate), packet({ ...blankDate, eventDatesText: 'NOVEMBER 3-6' }))).toBe('the event dates');
+    });
+
+    it('agree when neither finds event dates, and ignore the event dates once a form date exists', () => {
+      expect(packetDisagreement(packet({ formDate: null }), packet({ formDate: null }))).toBeUndefined();
+      expect(packetDisagreement(
+        packet({ formDate: '11/10/2026', eventDatesText: 'NOVEMBER 3-6, 2026' }),
+        packet({ formDate: '11/10/2026', eventDatesText: null })
+      )).toBeUndefined();
+    });
+
+    it('stop the packet in manual entry when they disagree on the event dates', async () => {
+      aiResponse.mockReset()
+        .mockResolvedValueOnce(packet(blankDate))
+        .mockResolvedValueOnce(packet({ ...blankDate, eventDatesText: 'NOVEMBER 3-7, 2026' }));
+      const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+      const decision = await decideReimbursement(db as never, read);
+      expect(decision).toMatchObject({ outcome: 'manual_entry', manual: { reason: 'two reads of the packet disagreed on the event dates' } });
+    });
+
+    it('book from the first read\'s event dates when both agree', async () => {
+      aiResponse.mockReset()
+        .mockResolvedValueOnce(packet(blankDate))
+        .mockResolvedValueOnce(packet({ ...blankDate, eventDatesText: 'Nov 3 - 6, 2026' }));
+      const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+      const decision = await decideReimbursement(db as never, read);
+      expect(decision).toMatchObject({
+        outcome: 'apply',
+        reimbursement: { invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: blankDate.eventDatesText },
+      });
+    });
+  });
+
+  describe('decideReimbursement', () => {
+    const applied = async (overrides: Partial<ReimbursementPacket>, options: Parameters<typeof decideReimbursement>[2] = {}) => {
+      const decision = await decideReimbursement(db as never, packet(overrides), options);
+      if (decision.outcome !== 'apply') throw new Error(`expected apply, got ${JSON.stringify(decision)}`);
+      return decision.reimbursement;
+    };
+
+    it('uses the last day of the event as the invoice date, and that date numbers the invoice', async () => {
+      const reimbursement = await applied(blankDate);
+      expect(reimbursement).toMatchObject({
+        invoiceDate: '2026-11-06',
+        invoiceDateSource: 'event_end',
+        eventDatesText: 'NOVEMBER 3-6, 2026 - RED ROCK RESORT & SPA, LAS VEGAS, NV',
+      });
+      expect(composeSuppliersInvoiceNumber({ invoiceDate: reimbursement.invoiceDate, supplierName: reimbursement.payee.supplierName })).toBe('MORG110626');
+    });
+
+    it('gives a re-sent form the same date and number whichever way the event dates are written', async () => {
+      const first = await applied(blankDate);
+      for (const eventDatesText of ['Nov 3 - 6, 2026', '11/3/2026-11/6/2026', 'NOVEMBER 3-6, 2026']) {
+        const again = await applied({ ...blankDate, eventDatesText });
+        expect(again.invoiceDate).toBe(first.invoiceDate);
+      }
+    });
+
+    it('takes the last day of a range that crosses a month or a year', async () => {
+      expect((await applied({ ...blankDate, eventDatesText: 'OCT 30 - NOV 2, 2026' })).invoiceDate).toBe('2026-11-02');
+      expect((await applied({ ...blankDate, eventDatesText: 'DEC 29, 2026 - JAN 2, 2027' })).invoiceDate).toBe('2027-01-02');
+    });
+
+    it('keeps the date written on the form when there is one', async () => {
+      const reimbursement = await applied({ formDate: '11/10/2026', eventDatesText: 'NOVEMBER 3-6, 2026' });
+      expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-10', invoiceDateSource: 'form' });
+      expect(reimbursement).not.toHaveProperty('eventDatesText');
+    });
+
+    it('still stops on a printed form date that cannot be read, even when event dates are printed', async () => {
+      for (const formDate of ['last Tuesday', '13.01.2026', '11.10-26']) {
+        const decision = await decideReimbursement(db as never, packet({ ...blankDate, formDate }));
+        expect(decision).toMatchObject({ outcome: 'manual_entry', manual: { reason: expect.stringContaining('no readable date') } });
+      }
+    });
+
+    it('stops when the form prints neither a date nor event dates, naming both in the reason', async () => {
+      for (const eventDatesText of [null, 'RED ROCK RESORT & SPA', 'NOVEMBER 3-6', '  ']) {
+        const decision = await decideReimbursement(db as never, packet({ formDate: null, eventDatesText }));
+        expect(decision).toMatchObject({
+          outcome: 'manual_entry',
+          manual: { reason: 'the reimbursement form prints no readable date and no event dates, so the invoice would have no number to stop a duplicate' },
+        });
+      }
+    });
+
+    it('does not look up the payee when the date stops the packet', async () => {
+      findDocuments.mockClear();
+      await decideReimbursement(db as never, packet({ formDate: null, eventDatesText: null }));
+      expect(findDocuments).not.toHaveBeenCalled();
+    });
+
+    describe('with an AP note that states the invoice date', () => {
+      const note = (text: string) => ({ emailContext: { adminConversationParts: text } as never });
+
+      it('uses the noted date ahead of the event dates', async () => {
+        const reimbursement = await applied(blankDate, note('<p>Invoice date: 11/09/2026</p>'));
+        expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-09', invoiceDateSource: 'ap_note' });
+        expect(reimbursement).not.toHaveProperty('eventDatesText');
+      });
+
+      it('uses the noted date when the form prints no event dates either', async () => {
+        const reimbursement = await applied({ formDate: null, eventDatesText: null }, note('Please use Nov 9, 2026 as the invoice date.'));
+        expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-09', invoiceDateSource: 'ap_note' });
+      });
+
+      it('never outranks a date written on the form', async () => {
+        const reimbursement = await applied({ formDate: '11/10/2026' }, note('Invoice date: 11/09/2026'));
+        expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-10', invoiceDateSource: 'form' });
+      });
+
+      it('stops when the notes state different invoice dates', async () => {
+        const decision = await decideReimbursement(db as never, packet(blankDate), note('Invoice date: 11/09/2026\nInvoice date: 11/10/2026'));
+        expect(decision).toMatchObject({
+          outcome: 'manual_entry',
+          manual: { reason: expect.stringContaining('AP notes state different invoice dates (2026-11-09, 2026-11-10)') },
+        });
+      });
+
+      it('ignores a note that only mentions a date', async () => {
+        const reimbursement = await applied(blankDate, note('Paid 11/09/2026. The invoice date is blank on the form.'));
+        expect(reimbursement.invoiceDateSource).toBe('event_end');
+      });
+    });
+
+    describe('the sanity window around the conversation date', () => {
+      it('accepts an event shortly before or after the conversation', async () => {
+        expect((await applied(blankDate, { conversationCreatedAt: '2026-11-20' })).invoiceDate).toBe('2026-11-06');
+        expect((await applied({ ...blankDate, eventDatesText: 'MARCH 3-6, 2027' }, { conversationCreatedAt: '2026-11-20' })).invoiceDate).toBe('2027-03-06');
+      });
+
+      it('stops on event dates far from the conversation, which is more likely a misread year', async () => {
+        for (const eventDatesText of ['NOVEMBER 3-6, 2025', 'NOVEMBER 3-6, 2027']) {
+          const decision = await decideReimbursement(db as never, packet({ ...blankDate, eventDatesText }), { conversationCreatedAt: '2026-11-20' });
+          expect(decision).toMatchObject({
+            outcome: 'manual_entry',
+            manual: { reason: expect.stringContaining('too far from the date of this conversation') },
+          });
+        }
+      });
+
+      it('does not apply to an AP-stated date or a form date', async () => {
+        expect((await applied(blankDate, { conversationCreatedAt: '2024-01-01', emailContext: { adminConversationParts: 'Invoice date: 11/09/2026' } as never })).invoiceDate).toBe('2026-11-09');
+        expect((await applied({ formDate: '11/10/2026' }, { conversationCreatedAt: '2024-01-01' })).invoiceDate).toBe('2026-11-10');
+      });
+
+      it('is skipped when the conversation date is unknown or unreadable', async () => {
+        expect((await applied({ ...blankDate, eventDatesText: 'NOVEMBER 3-6, 2025' })).invoiceDate).toBe('2025-11-06');
+        expect((await applied({ ...blankDate, eventDatesText: 'NOVEMBER 3-6, 2025' }, { conversationCreatedAt: 'not a date' })).invoiceDate).toBe('2025-11-06');
+      });
+    });
+  });
+
+  describe('the note and the Slack post', () => {
+    const base: AppliedReimbursement = {
+      payee: { workdayId: 'wid-ellery', supplierName: 'MORGAN T ELLERY', supplierId: 'S-000123', nameOnForm: 'Morgan Ellery', matchedBy: 'name' },
+      amount: 1000,
+      amountLabel: '$1,000.00',
+      invoiceDate: '2026-11-06',
+      invoiceDateSource: 'event_end',
+      eventDatesText: 'NOVEMBER 3-6, 2026',
+      description: 'Hotel reimbursement - 2026 Sample Marathon Team',
+    };
+
+    it('says the invoice date is the last day of the event because the form date was blank, quoting the dates', () => {
+      const note = reimbursementNote(base);
+      expect(note).toContain('Invoice date: 2026-11-06 was set to the last day of the event, because the reimbursement form\'s date was blank.');
+      expect(note).toContain('The event dates given in the packet are "NOVEMBER 3-6, 2026".');
+      expect(note).toContain("AP's rule for a form with a blank date");
+      expect(note).toContain('The generated supplier invoice number uses this date.');
+      expect(note).toContain('If a fallback below says the invoice date was replaced, Workday did not accept this date.');
+      expect(reimbursementSlackLines(base)).toContainEqual(
+        'Invoice date: 2026-11-06, the last day of the event ("NOVEMBER 3-6, 2026"), because the form\'s date was blank'
+      );
+    });
+
+    it('says the invoice date came from an AP note, without claiming event dates', () => {
+      const fromNote: AppliedReimbursement = { ...base, invoiceDateSource: 'ap_note', eventDatesText: undefined };
+      expect(reimbursementNote(fromNote)).toContain('Invoice date: 2026-11-06 was set from an invoice date stated in an AP note on the conversation, because the form\'s date was blank.');
+      expect(reimbursementNote(fromNote)).not.toContain('last day of the event');
+      expect(reimbursementSlackLines(fromNote)).toContainEqual('Invoice date: 2026-11-06, stated in an AP note, because the form\'s date was blank');
+    });
+
+    it('adds nothing when the date is the form\'s own', () => {
+      const fromForm: AppliedReimbursement = { ...base, invoiceDateSource: 'form', eventDatesText: undefined };
+      expect(reimbursementNote(fromForm)).not.toContain('Invoice date:');
+      expect(reimbursementSlackLines(fromForm).join('\n')).not.toContain('Invoice date');
     });
   });
 });
