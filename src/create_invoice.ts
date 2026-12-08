@@ -2176,6 +2176,8 @@ async function processInvoiceCluster(
     // (a failed read stops the run) and carries on as a plain per-file invoice unless that row is a credit adjustment.
     const legacyDocument = !clusteringEnabled && !creditMemo.isCreditMemo;
     const registryActive = Boolean(conversationId && registryNumber);
+    // The supplier Workday books for this run, which a matched PO can set to a different one than the document's.
+    const bookedSupplierWID = isRealSupplier(submitSupplierWID) ? submitSupplierWID : undefined;
     let legacyPath = false;
     let otherSupplierRow = false;
     if (registryActive && conversationId && registryNumber) {
@@ -2208,13 +2210,16 @@ async function processInvoiceCluster(
       }
       run.invoiceClaim = { conversationId, supplierInvoiceNumber: registryNumber, claimToken };
       const savedRow = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
-      // The key has no supplier, so the row can belong to another supplier's document with the same number.
-      otherSupplierRow = Boolean(
-        isRealSupplier(savedRow?.supplierWid) && resolvedSupplierWID && savedRow.supplierWid !== resolvedSupplierWID
-      );
+      // The key has no supplier, so the row can belong to another supplier's document with the same number. A credit
+      // compares the supplier Workday books (a matched PO can set one other than the document's) with the supplier
+      // booked on the saved document; a supplier known on one side only cannot be verified and counts as different.
+      const rowBookedSupplier = (row?: ConversationSupplierInvoice): string | null =>
+        row?.bookedSupplierWid != null ? row.bookedSupplierWid || null : isRealSupplier(row?.supplierWid) ? row.supplierWid : null;
+      const differentSupplierRow = (row?: ConversationSupplierInvoice) =>
+        Boolean(row) && rowBookedSupplier(row) !== (bookedSupplierWID ?? null);
+      otherSupplierRow = differentSupplierRow(savedRow);
       legacyPath = legacyDocument && (savedRow?.documentKind !== 'credit_adjustment' || otherSupplierRow);
       const existing = legacyPath ? undefined : savedRow;
-      otherSupplierRow = otherSupplierRow && Boolean(savedRow);
       const registeredSupplierWID = isRealSupplier(existing?.supplierWid) ? existing.supplierWid : undefined;
       const supplierChanged = Boolean(
         registeredSupplierWID && resolvedSupplierWID && registeredSupplierWID !== resolvedSupplierWID
@@ -2256,6 +2261,7 @@ async function processInvoiceCluster(
               workdayInvoiceNumber: existing.workdayInvoiceNumber,
               lastProcessedReceivedAt: clusterReceivedAt,
               ...(existing.documentKind ? { documentKind: existing.documentKind } : {}),
+              bookedSupplierWid: existing.bookedSupplierWid ?? null,
             });
           } catch (error) {
             debug('Failed to advance conversation invoice registry watermark after skip:', error);
@@ -2273,7 +2279,7 @@ async function processInvoiceCluster(
         }, conversationId, intercomAppId));
       };
 
-      if (existing && creditDocument && supplierChanged) {
+      if (existing && creditDocument && differentSupplierRow(existing)) {
         // Another supplier's document under the same number: neither side may be treated as the other's duplicate or
         // replacement, and AP is not told to cancel either one.
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
@@ -2419,6 +2425,7 @@ async function processInvoiceCluster(
             workdayInvoiceWid: existing.workdayInvoiceWid,
             workdayInvoiceNumber: existing.workdayInvoiceNumber,
             lastProcessedReceivedAt: clusterReceivedAt ?? existing.lastProcessedReceivedAt,
+            bookedSupplierWid: isRealSupplier(updateSupplierWID) ? updateSupplierWID : existing.bookedSupplierWid ?? null,
           });
         } catch (error) {
           debug('Failed to update conversation invoice registry after update:', error);
@@ -2570,6 +2577,7 @@ async function processInvoiceCluster(
             conversationId,
             supplierInvoiceNumber: registryNumber,
             supplierWid: resolvedSupplierWID ?? null,
+            bookedSupplierWid: createOutcome.appliedFallbacks.some((fallback) => fallback.field === 'supplier') ? '' : bookedSupplierWID ?? '',
             workdayInvoiceWid: createOutcome.invoiceWID,
             workdayInvoiceNumber: createOutcome.invoiceNumber ?? null,
             lastProcessedReceivedAt: clusterReceivedAt ?? null,

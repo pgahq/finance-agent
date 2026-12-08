@@ -7981,6 +7981,55 @@ describe('create_invoice', () => {
           expect(details.skipReason).not.toMatch(/cancel it/i);
         });
 
+        it('compares the supplier Workday books, not the matched one, so a PO override cannot send AP to the wrong draft', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          // The plain invoice was matched to supplier-wid-1 but booked to the PO's supplier.
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', supplierWid: 'supplier-wid-1', bookedSupplierWid: 'club-pro-wid' }));
+          modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.slack.notifyResult.mock.calls[0][3].skipReason).toContain('different supplier');
+        });
+
+        it('sends AP to review when the saved row has a supplier and this run books on the default supplier', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+            ...creditEnrichment(),
+            supplier: { ...baseEnrichmentResult.supplier, status: 'not_found', resolvedSupplier: null },
+          });
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', bookedSupplierWid: 'club-pro-wid' }));
+          modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.slack.notifyResult.mock.calls[0][3]).toMatchObject({ skipped: true, needsManualReview: true });
+        });
+
+        it('records the supplier a plain create was booked on, including a PO override', async () => {
+          const modules = creditRequire();
+          modules.workday.loadPurchaseOrder.mockResolvedValue({
+            documentNumber: 'PO-414373',
+            supplier: { workdayId: 'club-pro-wid', descriptor: 'CLUB PRO GOLF GROUP LLC' },
+            lines: [{ lineOrder: 1, purchaseOrderLineId: 'ITEM_ORDER_LINE-3-29143', purchaseOrderDocumentNumber: 'PO-414373', description: 'Cart' }],
+          });
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedPurchaseOrderNumber: 'PO-414373' });
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+
+          await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
+
+          expect(modules.registry.upsertConversationSupplierInvoice).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({ supplierWid: 'supplier-wid-1', bookedSupplierWid: 'club-pro-wid' }),
+          );
+        });
+
         it('books a plain per-file invoice beside another supplier\'s credit adjustment with the same number, and leaves that row alone', async () => {
           const modules = creditRequire();
           modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);

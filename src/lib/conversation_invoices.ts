@@ -9,6 +9,11 @@ export interface ConversationSupplierInvoice {
   lastProcessedReceivedAt: number | null;
   /** What the Workday document is: a regular supplier invoice, or a Supplier Invoice Adjustment booked for a credit memo. */
   documentKind?: ConversationDocumentKind;
+  /**
+   * The supplier Workday books the document on, which a matched PO can set to a different one than `supplierWid` (the
+   * supplier matched from the document). The empty string means the default supplier; null means unknown (an older row).
+   */
+  bookedSupplierWid?: string | null;
 }
 
 export type ConversationDocumentKind = 'invoice' | 'credit_adjustment';
@@ -21,6 +26,7 @@ interface ConversationSupplierInvoiceRow {
   workday_invoice_number: string | null;
   last_processed_received_at: string | number | null;
   document_kind?: string | null;
+  booked_supplier_wid?: string | null;
 }
 
 function toConversationSupplierInvoice(row: ConversationSupplierInvoiceRow): ConversationSupplierInvoice {
@@ -33,6 +39,7 @@ function toConversationSupplierInvoice(row: ConversationSupplierInvoiceRow): Con
     lastProcessedReceivedAt:
       row.last_processed_received_at == null ? null : Number(row.last_processed_received_at),
     documentKind: row.document_kind === 'credit_adjustment' ? 'credit_adjustment' : 'invoice',
+    bookedSupplierWid: row.booked_supplier_wid ?? null,
   };
 }
 
@@ -43,7 +50,7 @@ export async function getConversationSupplierInvoice(
 ): Promise<ConversationSupplierInvoice | undefined> {
   const rows = (await db.query(
     `SELECT conversation_id, supplier_invoice_number, supplier_wid, workday_invoice_wid,
-            workday_invoice_number, last_processed_received_at, document_kind
+            workday_invoice_number, last_processed_received_at, document_kind, booked_supplier_wid
        FROM conversation_supplier_invoices
       WHERE conversation_id = $1 AND supplier_invoice_number = $2
       LIMIT 1`,
@@ -59,13 +66,14 @@ export async function upsertConversationSupplierInvoice(
   await db.query(
     `INSERT INTO conversation_supplier_invoices
        (conversation_id, supplier_invoice_number, supplier_wid, workday_invoice_wid,
-        workday_invoice_number, last_processed_received_at, document_kind, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+        workday_invoice_number, last_processed_received_at, document_kind, booked_supplier_wid, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
      ON CONFLICT (conversation_id, supplier_invoice_number)
      DO UPDATE SET supplier_wid = EXCLUDED.supplier_wid,
                    workday_invoice_wid = EXCLUDED.workday_invoice_wid,
                    workday_invoice_number = EXCLUDED.workday_invoice_number,
                    document_kind = EXCLUDED.document_kind,
+                   booked_supplier_wid = EXCLUDED.booked_supplier_wid,
                    last_processed_received_at = GREATEST(conversation_supplier_invoices.last_processed_received_at, EXCLUDED.last_processed_received_at),
                    updated_at = CURRENT_TIMESTAMP`,
     [
@@ -76,6 +84,7 @@ export async function upsertConversationSupplierInvoice(
       invoice.workdayInvoiceNumber,
       invoice.lastProcessedReceivedAt,
       invoice.documentKind ?? 'invoice',
+      invoice.bookedSupplierWid ?? null,
     ]
   );
 }
