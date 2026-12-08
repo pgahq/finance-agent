@@ -190,7 +190,8 @@ jest.mock('../lib/conversation_invoices.js', () => ({
   })),
   recordGeneratedInvoiceNumberInvoice: jest.fn().mockResolvedValue(undefined),
   findGeneratedInvoicesForDocument: jest.fn().mockResolvedValue([]),
-  findLikelyDuplicateOfGeneratedNumber: jest.fn().mockResolvedValue(undefined),
+  findLikelyDuplicatesOfGeneratedNumber: jest.fn().mockResolvedValue([]),
+  releaseGeneratedInvoiceNumber: jest.fn().mockResolvedValue(undefined),
   generatedNumberAmountKey: jest.requireActual('../lib/conversation_invoices.js').generatedNumberAmountKey,
 }));
 
@@ -611,13 +612,23 @@ describe('create_invoice', () => {
         expect(reimbursementPacket.decideReimbursement.mock.calls[0][2]).toMatchObject({ claimCount: 2 });
       });
 
+      it('passes no claim count for a per-PDF record, so a note cannot set its date', async () => {
+        const { processor, reimbursementPacket } = setup();
+        await processor({ data: [{ ...request, attachments: [reimbursementRequest] }] } as any);
+        expect(reimbursementPacket.decideReimbursement.mock.calls[0][2]).not.toHaveProperty('claimCount');
+      });
+
+      const slackReason = (slack: { notifyResult: { mock: { calls: unknown[][] } } }) =>
+        (slack.notifyResult.mock.calls.find((call) => call[1] === 'success')?.[3] as { reimbursementManualEntry?: { reason: string } } | undefined)?.reimbursementManualEntry?.reason;
+
       it('stops with a manual-entry message, and reserves nothing, when the packet looks like another copy of a claim already invoiced', async () => {
         const { processor, workday, slack, registry } = setup();
-        registry.findLikelyDuplicateOfGeneratedNumber.mockResolvedValue({ assignedNumber: 'MORG110626', workdayInvoiceWid: null });
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-live' }]);
+        workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
 
         await processor({ data: [request] } as any);
 
-        expect(registry.findLikelyDuplicateOfGeneratedNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        expect(registry.findLikelyDuplicatesOfGeneratedNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
           conversationId: '1234567890',
           candidates: expect.arrayContaining(['MORG110626']),
           amountDue: '$1,000.00',
@@ -638,15 +649,97 @@ describe('create_invoice', () => {
         );
       });
 
-      it('books the packet when the earlier invoice with that number was canceled', async () => {
+      it('stops a signed resend of a form first invoiced blank, although the new date gives it a different number', async () => {
+        const { processor, workday, slack, registry, reimbursementPacket, invoiceEnrichment } = setup();
+        reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form' } });
+        invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-10' });
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-live' }]);
+        workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+        await processor({ data: [request] } as any);
+
+        expect(registry.findLikelyDuplicatesOfGeneratedNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ candidates: ['MORG111026'], amountDue: '$1,000.00' }));
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slackReason(slack)).toContain('under supplier invoice number MORG110626');
+      });
+
+      it('says plainly when the holder is a reservation with no Workday invoice recorded yet', async () => {
+        const { processor, workday, slack, registry } = setup();
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: null }]);
+
+        await processor({ data: [request] } as any);
+
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slackReason(slack)).toContain('held by another run in this conversation under supplier invoice number MORG110626, with no Workday invoice recorded for it yet');
+        expect(slackReason(slack)).not.toContain('already invoiced');
+      });
+
+      it('books the packet when every earlier invoice with that number was canceled', async () => {
         const { processor, workday, registry } = setup();
-        registry.findLikelyDuplicateOfGeneratedNumber.mockResolvedValue({ assignedNumber: 'MORG110626', workdayInvoiceWid: 'old-wid' });
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'old-wid' }]);
         workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: false, isCanceled: true, status: 'Canceled' });
 
         await processor({ data: [request] } as any);
 
         expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalled();
         expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not let a canceled invoice hide a live replacement under the next suffix', async () => {
+        const { processor, workday, slack, registry } = setup();
+        registry.findLikelyDuplicatesOfGeneratedNumber.mockResolvedValue([
+          { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-canceled' },
+          { assignedNumber: 'MORG110626-2', workdayInvoiceWid: 'wid-live' },
+        ]);
+        workday.getSupplierInvoiceEditability.mockImplementation(async (_context: unknown, wid: string) =>
+          wid === 'wid-canceled' ? { found: true, editable: false, isCanceled: true, status: 'Canceled' } : { found: true, editable: true, status: 'Draft' });
+
+        await processor({ data: [request] } as any);
+
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slackReason(slack)).toContain('already invoiced in this conversation under supplier invoice number MORG110626-2');
+      });
+
+      it('gives its own reservation back and stops when a copy that ran at the same time took the number first', async () => {
+        const { processor, workday, slack, registry } = setup();
+        registry.findLikelyDuplicatesOfGeneratedNumber
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ assignedNumber: 'MORG110626', workdayInvoiceWid: null }]);
+        registry.reserveGeneratedInvoiceNumber.mockResolvedValue({
+          assignedNumber: 'MORG110626-2',
+          reused: false,
+          workdayInvoiceWid: null,
+          clashedNumber: 'MORG110626',
+          clashedAmountDue: '1000.00',
+          suffixed: true,
+        });
+
+        await processor({ data: [request] } as any);
+
+        expect(registry.findLikelyDuplicatesOfGeneratedNumber).toHaveBeenCalledTimes(2);
+        expect(registry.releaseGeneratedInvoiceNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+          conversationId: '1234567890',
+          assignedNumber: 'MORG110626-2',
+        }));
+        expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        expect(slackReason(slack)).toContain('MORG110626');
+      });
+
+      it('keeps the suffixed number when the clash is with a claim for a different amount', async () => {
+        const { processor, workday, registry } = setup();
+        registry.reserveGeneratedInvoiceNumber.mockResolvedValue({
+          assignedNumber: 'MORG110626-2',
+          reused: false,
+          workdayInvoiceWid: null,
+          clashedNumber: 'MORG110626',
+          clashedAmountDue: '250.00',
+          suffixed: true,
+        });
+
+        await processor({ data: [request] } as any);
+
+        expect(registry.releaseGeneratedInvoiceNumber).not.toHaveBeenCalled();
+        expect(workday.submitNewSupplierInvoice.mock.calls[0][1].suppliersInvoiceNumber).toBe('MORG110626-2');
       });
 
       it('books the packet when no earlier claim holds the number, and leaves other invoices alone', async () => {

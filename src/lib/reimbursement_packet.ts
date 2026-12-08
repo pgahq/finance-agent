@@ -446,6 +446,15 @@ function formDateState(packet: ReimbursementPacket): string {
 }
 
 /**
+ * What a read says about the event dates: the last day they give, none, or text that holds no single readable date.
+ * Text that cannot be read is not the same as no text, so a read that found event dates the code cannot parse never
+ * agrees with a read that found none.
+ */
+function eventDatesState(packet: ReimbursementPacket): string {
+  return eventLastDayOf(packet.eventDatesText) ?? (isBlank(packet.eventDatesText) ? 'none' : 'unreadable');
+}
+
+/**
  * Every fact the two reads disagree on, in a fixed order. The form amount joins the list only when asked and only
  * when both reads found one; a total found by one read and missing from the other is not a disagreement. The same
  * holds for the payee Supplier ID: only two different IDs disagree, because the ID is checked against the supplier
@@ -470,7 +479,7 @@ function disagreements(first: ReimbursementPacket, second: ReimbursementPacket, 
   }
   if (formDateState(first) !== formDateState(second)) found.push({ phrase: 'the form date' });
   // The event dates only matter when the form's own date is blank, so they never add a way for a dated form to stop.
-  if (formDateState(first) === BLANK_FORM_DATE && formDateState(second) === BLANK_FORM_DATE && eventLastDayOf(first.eventDatesText) !== eventLastDayOf(second.eventDatesText)) {
+  if (formDateState(first) === BLANK_FORM_DATE && formDateState(second) === BLANK_FORM_DATE && eventDatesState(first) !== eventDatesState(second)) {
     found.push({ phrase: 'the event dates' });
   }
   return found;
@@ -921,7 +930,7 @@ function apNoteInvoiceDate(emailContext: EmailContextInput): NoteDate {
  * the packet gives (AP's rule). An AP note that states a date never overrides the event: the same form would then get
  * a different number in another conversation and slip past the duplicate check. A note that disagrees with the event
  * stops the packet for AP to decide. A note date is used only when the packet gives no event dates, and only when the
- * conversation holds a single claim, because a note cannot be tied to one of several. With none of these the packet
+ * conversation is known to hold a single claim (an unknown count, from a per-PDF or older record, counts as not known), because a note cannot be tied to one of several. A note never stands in for event dates that are printed but unreadable. With none of these the packet
  * stops: a number built from a guessed date could not catch a re-sent form.
  */
 function resolveInvoiceDate(
@@ -939,11 +948,16 @@ function resolveInvoiceDate(
   const note = apNoteInvoiceDate(emailContext);
   if (note.failure) return { failure: `the form's date is blank and ${note.failure}, so the invoice date cannot be picked` };
   const lastDay = eventLastDayOf(packet.eventDatesText);
-  const several = claimCount !== undefined && claimCount > 1;
+  const oneClaim = claimCount === 1;
 
   if (!lastDay) {
-    if (note.date && several) {
-      return { failure: `the form's date is blank and an AP note states an invoice date (${note.date}), but this conversation holds more than one claim, so it cannot be tied to this one` };
+    // A note stands in only when the packet prints no event dates at all. Event text that holds no single readable date
+    // may still be a different event than the note's date, so AP decides.
+    if (note.date && !isBlank(packet.eventDatesText)) {
+      return { failure: `the form's date is blank, an AP note states an invoice date (${note.date}), and the event dates the form prints ("${cleanText(packet.eventDatesText ?? '').slice(0, DESCRIPTION_LIMIT)}") cannot be read as one date, so the note cannot stand in for them` };
+    }
+    if (note.date && !oneClaim) {
+      return { failure: `the form's date is blank and an AP note states an invoice date (${note.date}), but nothing confirms this conversation holds a single claim, so the note cannot be tied to this one` };
     }
     if (note.date) return { date: note.date, source: 'ap_note' };
     return { failure: 'the reimbursement form prints no readable date and no event dates, so the invoice would have no number to stop a duplicate' };

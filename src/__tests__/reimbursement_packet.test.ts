@@ -1584,6 +1584,13 @@ describe('a form whose date is blank but prints the event dates', () => {
       }
     });
 
+    it('disagree when one read finds event text the code cannot read as one date and the other finds none, in either order', () => {
+      const unreadable = { formDate: null, eventDatesText: 'NOVEMBER 3-6, 2026 or NOVEMBER 9, 2026' };
+      const none = { formDate: null, eventDatesText: null };
+      expect(packetDisagreement(packet(unreadable), packet(none))).toBe('the event dates');
+      expect(packetDisagreement(packet(none), packet(unreadable))).toBe('the event dates');
+    });
+
     it('agree when neither finds event dates, and ignore the event dates once a form date exists', () => {
       expect(packetDisagreement(packet({ formDate: null }), packet({ formDate: null }))).toBeUndefined();
       expect(packetDisagreement(
@@ -1693,15 +1700,27 @@ describe('a form whose date is blank but prints the event dates', () => {
         expect(reason).toContain('is 2026-11-06, so the invoice date needs AP to decide');
       });
 
-      it('uses the noted date only when the form prints no event dates', async () => {
-        const reimbursement = await applied({ formDate: null, eventDatesText: null }, note('Please use Nov 9, 2026 as the invoice date.'));
+      it('uses the noted date only when the form prints no event dates and the conversation is known to hold one claim', async () => {
+        const reimbursement = await applied({ formDate: null, eventDatesText: null }, note('Please use Nov 9, 2026 as the invoice date.', { claimCount: 1 }));
         expect(reimbursement).toMatchObject({ invoiceDate: '2026-11-09', invoiceDateSource: 'ap_note' });
+      });
+
+      it('does not use a note when the claim count is not known, as on a per-PDF or older record', async () => {
+        const reason = await stops({ formDate: null, eventDatesText: null }, note('Invoice date: 11/09/2026'));
+        expect(reason).toContain('nothing confirms this conversation holds a single claim');
+      });
+
+      it('never lets a note stand in for event dates that are printed but cannot be read as one date', async () => {
+        for (const eventDatesText of ['NOVEMBER 3-6, 2026 or NOVEMBER 9, 2026', 'NOVEMBER 3-6', 'RED ROCK RESORT & SPA']) {
+          const reason = await stops({ formDate: null, eventDatesText }, note('Invoice date: 11/20/2026', { claimCount: 1 }));
+          expect(reason).toContain('cannot be read as one date, so the note cannot stand in for them');
+        }
       });
 
       it('uses the noted date when the conversation holds one claim, and stops when it holds several', async () => {
         expect((await applied({ formDate: null, eventDatesText: null }, note('Invoice date: 11/09/2026', { claimCount: 1 }))).invoiceDateSource).toBe('ap_note');
         const reason = await stops({ formDate: null, eventDatesText: null }, note('Invoice date: 11/09/2026', { claimCount: 2 }));
-        expect(reason).toContain('holds more than one claim, so it cannot be tied to this one');
+        expect(reason).toContain('nothing confirms this conversation holds a single claim');
       });
 
       it('gives each of two claims in one conversation its own event date, and stops the one the note does not fit', async () => {
@@ -1753,7 +1772,7 @@ describe('a form whose date is blank but prints the event dates', () => {
       });
 
       it('does not apply to an AP-stated date or a form date', async () => {
-        expect((await applied({ formDate: null, eventDatesText: null }, { conversationCreatedAt: '2024-01-01', emailContext: { adminConversationParts: 'Invoice date: 11/09/2026' } as never })).invoiceDate).toBe('2026-11-09');
+        expect((await applied({ formDate: null, eventDatesText: null }, { conversationCreatedAt: '2024-01-01', claimCount: 1, emailContext: { adminConversationParts: 'Invoice date: 11/09/2026' } as never })).invoiceDate).toBe('2026-11-09');
         expect((await applied({ formDate: '11/10/2026' }, { conversationCreatedAt: '2024-01-01' })).invoiceDate).toBe('2026-11-10');
       });
 
