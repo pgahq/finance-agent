@@ -2,6 +2,7 @@ import {
   acquireConversationInvoiceClaim,
   findGeneratedInvoicesForDocument,
   findGeneratedNumberHoldersAcrossConversations,
+  findGeneratedHoldersOfDocuments,
   findLikelyDuplicatesOfGeneratedNumber,
   releaseGeneratedInvoiceNumber,
   generatedNumberAmountKey,
@@ -600,6 +601,27 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
   it('skips a draft for a different known amount, which is another claim', async () => {
     const { db } = mockDb([row('MORG110626', '250.00')]);
     await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([]);
+  });
+});
+
+describe('findGeneratedHoldersOfDocuments', () => {
+  it('returns every reservation of the payee under the given hashes, recorded or not, whatever its amount', async () => {
+    const query = jest.fn().mockResolvedValue([
+      { assigned_number: 'MORG111026', workday_invoice_wid: 'wid-1', amount_due: '1000.00' },
+      { assigned_number: 'MORG111026-2', workday_invoice_wid: null, amount_due: '250.00' },
+    ]);
+    await expect(findGeneratedHoldersOfDocuments({ query } as never, { conversationId: 'c1', supplierWid: 'wid-payee', documentHashes: ['old'] })).resolves.toEqual([
+      { assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-1', sameDocument: true },
+      { assignedNumber: 'MORG111026-2', workdayInvoiceWid: null, sameDocument: true },
+    ]);
+    expect(query.mock.calls[0][0]).toContain('supplier_wid = $2 AND document_hash = ANY($3::text[])');
+    expect(query.mock.calls[0][1]).toEqual(['c1', 'wid-payee', ['old']]);
+  });
+
+  it('asks nothing when there are no hashes', async () => {
+    const query = jest.fn();
+    await expect(findGeneratedHoldersOfDocuments({ query } as never, { conversationId: 'c1', supplierWid: 'w', documentHashes: [] })).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 });
 

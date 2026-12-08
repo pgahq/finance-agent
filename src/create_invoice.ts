@@ -56,6 +56,7 @@ import {
   acquireConversationInvoiceClaim,
   getConversationSupplierInvoice,
   findGeneratedInvoicesForDocument,
+  findGeneratedHoldersOfDocuments,
   generatedNumberAmountKey,
   recordGeneratedInvoiceNumberInvoice,
   releaseConversationInvoiceClaim,
@@ -1346,6 +1347,7 @@ async function processInvoiceCluster(
           documentHash: generatedNumberDocumentHash,
           amountDue: result.extractedAmountDue,
         }),
+        ...await findGeneratedHoldersOfDocuments(context.dbConnection, { conversationId, supplierWid, documentHashes: legacyDocumentHashes }),
         ...await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
           conversationId,
           supplierWid,
