@@ -241,6 +241,18 @@ invoice number, and concurrent double-fires.
   number if a sibling clashed with it (`settleGeneratedInvoiceNumber`, best
   effort). A re-trigger of the same document (same SHA-256) reuses its number,
   skipping the create when that invoice is still live in Workday.
+- Credit memos: a credit memo is booked as a Supplier Invoice Adjustment
+  (see `integrations-and-external-contracts`, "Credit memos"), and the registry
+  row records `document_kind = credit_adjustment`. The editability read above
+  cannot see an adjustment, so a credit memo (or a row of that kind) is checked
+  with `getSupplierInvoiceAdjustmentStatus` instead. A live adjustment is never
+  duplicated and never updated: a resend, even with newer documents, skips with
+  a `*Skipped*` note. If AP canceled or deleted it, a newer file in the cluster
+  creates a replacement; a newer message alone does not. A row of kind
+  `invoice` whose document is now detected as a credit memo (an earlier run
+  booked it as a regular invoice) skips with `needsManualReview` while that
+  invoice is live; once AP cancels it, a re-trigger books the adjustment. The
+  generated-number liveness checks accept either kind of document.
 - Duplicate supplier invoice numbers: when Workday rejects a supplier invoice
   number already used for that supplier, the create stops and reports the
   original Workday validation message. It does not retry on the fallback

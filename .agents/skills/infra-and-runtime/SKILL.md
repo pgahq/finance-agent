@@ -78,6 +78,18 @@ when Jev is slower than the tool loop, and then at most the difference, up to Je
 none). Set the parameter to `off` to stop its Jev traffic; see
 `integrations-and-external-contracts`.
 
+## Credit adjustment reason
+
+`WORKDAY_CREDIT_ADJUSTMENT_REASON_ID` is a template Global fed by the
+`CreditAdjustmentReasonId` parameter (default empty). CircleCI passes it as
+`CreditAdjustmentReasonId=${CREDIT_ADJUSTMENT_REASON_ID:-}`, so set
+`CREDIT_ADJUSTMENT_REASON_ID` per environment (project or context variable);
+the value is the `Adjustment_Reason_ID` of the Workday Supplier Invoice
+Adjustment reason used for credit memos. While it is empty no credit memo is
+booked: create-invoice posts a manual-entry Slack message and writes nothing.
+The handler resolves `process.env` through `loadEnv()`, so tests set it with
+`loadEnv.mockResolvedValue`, not `process.env`.
+
 ## Change checklist
 
 - Edit `Globals.Function` for settings that should apply to every function
