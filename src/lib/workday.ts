@@ -1,6 +1,7 @@
 import { debug } from '@pga/logger';
 import path from 'path';
-import { isWorkdayValidationError, parseWorkdayValidationDetails, summarizeValidationError, humanWorkdayValidationMessage, isLineOfBusinessRelatedWorktagError, isRequiredLineOfBusinessWorktagError, isQuantityUnitExtendedMismatchError, isLineQuantityOrUnitCostPrecisionError, isAssigneeValidationError, isTaxApplicabilityValidationError, isIntercompanyValidationError, isClosedPurchaseOrderLineError, collectWorkdayValidationErrorText, getWorkdayValidationFault, isConfigurableAttributeValidationError, isDuplicateSuppliersInvoiceNumberError, isDuplicateWorktagTypeError, isQuantityDistributionSplitError, isPositiveQuantityRequiredForPoLineError, isSupplierNotAllowedForPurchaseOrderError, isInvalidShipToAddressError, invalidShipToAddressLinePositions, isDueDateValidationError, isPaymentSchedulesOverrideError } from './invoice_validation_failures.js';
+import { OMITTED_EVENT_FALLBACK_LABEL } from './event_worktag.js';
+import { isWorkdayValidationError, parseWorkdayValidationDetails, summarizeValidationError, humanWorkdayValidationMessage, isLineOfBusinessRelatedWorktagError, isRequiredLineOfBusinessWorktagError, isQuantityUnitExtendedMismatchError, isLineQuantityOrUnitCostPrecisionError, isAssigneeValidationError, isTaxApplicabilityValidationError, isIntercompanyValidationError, isClosedPurchaseOrderLineError, collectWorkdayValidationErrorText, getWorkdayValidationFault, isConfigurableAttributeValidationError, isDuplicateSuppliersInvoiceNumberError, isDuplicateWorktagTypeError, isQuantityDistributionSplitError, isPositiveQuantityRequiredForPoLineError, isSupplierNotAllowedForPurchaseOrderError, isInvalidShipToAddressError, invalidIdValuesIn, invalidShipToAddressLinePositions, isDueDateValidationError, isPaymentSchedulesOverrideError } from './invoice_validation_failures.js';
 import { classifyWorkdayValidationField } from './workday_validation_field_agent.js';
 import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
@@ -31,7 +32,9 @@ import {
   replaceCostCenterWorktagsWithFallback,
   worktagIdValuesFromReferences,
   type OrgWorktagKind,
+  type WorktagTypeContext,
   type PurchaseOrderLineSplit,
+  eventWorktagIds,
 } from './po_worktags.js';
 
 import type {
@@ -537,6 +540,8 @@ interface buildSubmitInvoiceDataOptions {
   applyCostCenterFallback?: boolean;
   applySpendCategoryFallback?: boolean;
   omitEventWorktag?: boolean;
+  /** With omitEventWorktag, the events Workday rejected; lines carrying any other event keep it. Absent means every event is left off. */
+  rejectedEvents?: SubmittedEvent[];
   omitLobWorktag?: boolean;
   applyLobFallback?: boolean;
   applyRelatedLob?: boolean;
@@ -619,6 +624,8 @@ const FALLBACK_FIELDS: ClassifierFallbackField[] = ['supplier', 'invoiceDate', '
 export interface AppliedFallback {
   field: FallbackField;
   label: string;
+  /** The values the fallback removed, when it removed only some of what the payload carried. */
+  values?: string[];
   dueToValidationError?: boolean;
 }
 
@@ -1047,7 +1054,7 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
   }
 
   if (omitEventWorktag) {
-    fallbacks.push({ field: 'worktag:event', label: 'omitted Event worktag' });
+    fallbacks.push({ field: 'worktag:event', label: OMITTED_EVENT_FALLBACK_LABEL, ...(options.rejectedEvents?.length ? { values: [...new Set(options.rejectedEvents.map(event => event.value))] } : {}) });
   }
 
   if (omitLobWorktag) {
@@ -1309,6 +1316,64 @@ function getQuantitySplitUnlinkRetryBuildOptions(
   return unlinked.size > 0 ? { buildOptions: retry, fallbackLabel: QUANTITY_PO_LINE_REFERENCE_LABEL } : undefined;
 }
 
+const ORG_REFERENCE_ID_FAULT_TYPES = new Set(['Organization_Reference_ID', 'Custom_Organization_Reference_ID', 'WID']);
+
+/** WID and reference ID are separate kinds: a fault names the kind the payload sent. */
+type SubmittedEventKind = 'WID' | 'REF';
+interface SubmittedEvent { kind: SubmittedEventKind; value: string }
+
+const eventKindOf = (type: string): SubmittedEventKind => (type === 'WID' ? 'WID' : 'REF');
+const submittedEventKey = (event: SubmittedEvent) => `${event.kind}|${event.value.trim().toLowerCase()}`;
+
+function eventContext(options: buildSubmitInvoiceDataOptions, line: { costCenterId?: string | null; lineOfBusinessId?: string | null }): WorktagTypeContext {
+  return {
+    relatedLob: options.relatedLobByCostCenter?.get(line.costCenterId ?? ''),
+    lineOfBusinessId: line.lineOfBusinessId ?? null,
+    orgKinds: options.orgWorktagKinds,
+  };
+}
+
+/**
+ * The events the payload sends: the line's own event, plus pass-through and split tags the cache knows are events.
+ * An uncached organization tag is never assumed to be an event, so a fault that names a venue is left to the
+ * existing fault handling.
+ */
+function submittedEventValues(options: buildSubmitInvoiceDataOptions): Map<string, SubmittedEvent> {
+  const events = new Map<string, SubmittedEvent>();
+  const add = (kind: SubmittedEventKind, value: unknown) => {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) return;
+    const event = { kind, value: trimmed };
+    if (!events.has(submittedEventKey(event))) events.set(submittedEventKey(event), event);
+  };
+  for (const line of options.finalLines ?? []) {
+    const addWorktags = (worktags: any[] | undefined) => eventWorktagIds(worktags ?? [], eventContext(options, line), { knownOnly: true }).forEach(id => add(eventKindOf(id.type), id.value));
+    // Only the value that is sent: a WID wins over the reference ID.
+    if (line.eventWid) add('WID', line.eventWid);
+    else add('REF', line.eventId);
+    addWorktags(line.poPassthroughWorktagsReference);
+    for (const split of line.supplierInvoiceSplitLineData ?? []) addWorktags(split.worktagReference);
+  }
+  return events;
+}
+
+/** Drops the organization worktags whose IDs match a rejected event, so a tag that merely shares the text of another type stays. */
+function withoutSubmittedEvents<T>(worktags: T[] | undefined, events: Map<string, SubmittedEvent>, context: WorktagTypeContext): T[] | undefined {
+  if (!worktags || events.size === 0) return worktags;
+  return worktags.filter((tag: any) => !eventWorktagIds([tag], context).some(id => events.has(submittedEventKey({ kind: eventKindOf(id.type), value: id.value }))));
+}
+
+/** The submitted events the fault names as invalid IDs. */
+function rejectedSubmittedEvents(validationText: string, options: buildSubmitInvoiceDataOptions): SubmittedEvent[] {
+  if (options.omitEventWorktag) return [];
+  const events = submittedEventValues(options);
+  const rejected = invalidIdValuesIn(validationText)
+    .filter(({ type }) => ORG_REFERENCE_ID_FAULT_TYPES.has(type))
+    .map(({ value, type }) => events.get(submittedEventKey({ kind: eventKindOf(type), value })))
+    .filter((event): event is SubmittedEvent => Boolean(event));
+  return [...new Map(rejected.map(event => [submittedEventKey(event), event])).values()];
+}
+
 async function getValidationFallbackField(
   error: unknown,
   validationError: string,
@@ -1423,6 +1488,13 @@ async function getValidationFallbackField(
     }
     debug(`Validation is ${lineAmountFault} but no eligible lines; skipping amount-only retry`);
     return undefined;
+  }
+
+  // Organization_Reference_ID is shared by every organization worktag, so the classifier cannot tell an event
+  // from a line of business here. The rejected value names the worktag: it is the event the lines carry.
+  if (rejectedSubmittedEvents(validationText, options).length > 0 && getFallbackRetryBuildOptions(options, 'worktag:event')) {
+    debug('Validation rejects the submitted event as an invalid ID; retrying without the event worktag');
+    return 'worktag:event';
   }
 
   const retryableFallbackFields = getRetryableFallbackFields(options);
@@ -1593,10 +1665,11 @@ function getFallbackRetryBuildOptions(
     };
   }
 
-  if (field === 'worktag:event' && !options.omitEventWorktag && options.finalLines?.some(l => l.eventId || l.eventWid)) {
+  if (field === 'worktag:event' && !options.omitEventWorktag && submittedEventValues(options).size > 0) {
+    const rejected = fault.validation !== undefined ? rejectedSubmittedEvents(collectWorkdayValidationErrorText(fault.validation), options) : [];
     return {
-      buildOptions: { ...options, omitEventWorktag: true },
-      fallbackLabel: 'omitted Event worktag',
+      buildOptions: { ...options, omitEventWorktag: true, ...(rejected.length ? { rejectedEvents: rejected } : {}) },
+      fallbackLabel: OMITTED_EVENT_FALLBACK_LABEL,
     };
   }
 
@@ -1926,10 +1999,17 @@ function buildSubmitInvoiceData(options: buildSubmitInvoiceDataOptions, diagnost
   };
 
   const mappedMerchandiseFinalLines = merchandiseFinalLines.map(line => {
-    const poPassthrough = omitPoPassthroughWorktags ? undefined : line.poPassthroughWorktagsReference;
-    const poSplits = line.supplierInvoiceSplitLineData;
+    const rejectedEvents = omitEventWorktag
+      ? (options.rejectedEvents?.length ? new Map(options.rejectedEvents.map(event => [submittedEventKey(event), event])) : submittedEventValues(options))
+      : new Map<string, SubmittedEvent>();
+    const poPassthrough = omitPoPassthroughWorktags ? undefined : withoutSubmittedEvents(line.poPassthroughWorktagsReference, rejectedEvents, eventContext(options, line));
+    const poSplits = rejectedEvents.size > 0
+      ? line.supplierInvoiceSplitLineData?.map((split: any) => ({ ...split, worktagReference: withoutSubmittedEvents(split.worktagReference, rejectedEvents, eventContext(options, line)) ?? split.worktagReference }))
+      : line.supplierInvoiceSplitLineData;
     const hasSplitRows = Boolean(poSplits?.length);
-    const eventWorktags = !omitEventWorktag
+    const sentEvent: SubmittedEvent | undefined = line.eventWid ? { kind: 'WID', value: line.eventWid } : line.eventId ? { kind: 'REF', value: line.eventId } : undefined;
+    const lineEventRejected = omitEventWorktag && Boolean(sentEvent && rejectedEvents.has(submittedEventKey(sentEvent)));
+    const eventWorktags = !lineEventRejected
       ? (line.eventWid ? [createReference('WID', line.eventWid)] : line.eventId ? [createReference('Organization_Reference_ID', line.eventId)] : [])
       : [];
     const allocationWorktags = hasSplitRows

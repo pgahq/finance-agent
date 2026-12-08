@@ -329,6 +329,41 @@ export function worktagIdValuesFromReferences(worktags: any[]): string[] {
   return worktags.flatMap(worktagIdValues);
 }
 
+/**
+ * Reference IDs a line-merge `eventId` may carry: the organization-typed, non-LOB worktags on the PO. Fund, cost
+ * center, spend category, LOB, and WID values are never offered, since the value is submitted as an
+ * Organization_Reference_ID.
+ */
+export function eventReferenceIdsFromWorktags(worktags: any[]): string[] {
+  return worktags
+    .filter(tag => isOrgWorktag(tag))
+    .flatMap(tag => ([] as any[]).concat(tag?.ID ?? []))
+    .filter((id: any) => ORG_WORKTAG_ID_TYPES.has(id?.$attributes?.type) && typeof id.$value === 'string' && id.$value.length > 0)
+    .map((id: any) => id.$value as string)
+    .filter(value => !isLineOfBusinessReferenceId(value));
+}
+
+/**
+ * Every ID (reference ID and WID) of the worktags that are events, so a submitted event can be matched however
+ * Workday names it in a fault. A cached organization kind decides first (an unprefixed line of business is not an
+ * event, and an event known only by WID is); without one, any organization worktag that is not a line of business counts,
+ * unless `knownOnly` asks for cached events alone (an uncached venue is then left alone).
+ */
+export function eventWorktagIds(
+  worktags: any[],
+  context?: WorktagTypeContext,
+  { knownOnly = false }: { knownOnly?: boolean } = {}
+): Array<{ type: string; value: string }> {
+  return worktags
+    .filter(tag => {
+      const kind = orgWorktagKind(tag, context);
+      return kind === 'event' || (!knownOnly && kind == null && isOrgWorktag(tag));
+    })
+    .flatMap(tag => ([] as any[]).concat(tag?.ID ?? []))
+    .filter((id: any) => typeof id?.$value === 'string' && id.$value.length > 0 && (id.$attributes?.type === 'WID' || ORG_WORKTAG_ID_TYPES.has(id.$attributes?.type)))
+    .map((id: any) => ({ type: id.$attributes.type as string, value: id.$value as string }));
+}
+
 export function dedupeWorktagReferences(worktags: any[]): any[] {
   const seen = new Set<string>();
   const result: any[] = [];

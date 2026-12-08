@@ -88,7 +88,8 @@ import { notifyEnrichmentResult, notifyResult } from './lib/slack.js';
 import type { InvoiceData } from './lib/types.js';
 import type { AppliedFallback, PurchaseOrderLine, PurchaseOrderSupplier } from './lib/workday.js';
 import { detectInvoiceCurrency, formatCurrencyNotes, resolveInvoiceCurrency, type InvoiceCurrencyDecision } from './lib/invoice_currency.js';
-import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier } from './lib/po_supplier.js';
+import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier, supplierToSubmit } from './lib/po_supplier.js';
+import { formatEventNotAppliedNotes, formatEventRejectedNotes } from './lib/event_worktag.js';
 import { resolveCompanyFromEmail, type EmailCompanyMatch } from './lib/reference_ids.js';
 import { detectCodingReference, redactCodingReferences } from './lib/coding_reference_text.js';
 import { loadIntercomEmailContext, mergeEmailContext } from './lib/enrich_email_context.js';
@@ -408,8 +409,9 @@ async function processInvoice(
         phone: result.supplier.extractedInformation?.phone,
         email: result.supplier.extractedInformation?.email,
       },
+      purchaseOrderClosed: poClosedForInvoicing,
     });
-    const submitSupplierWID = purchaseOrderSupplier?.workdayId ?? targetSupplierWID;
+    const submitSupplierWID = supplierToSubmit(purchaseOrderSupplier, targetSupplierWID);
     const purchaseOrderSelectionNotes = formatEnrichPurchaseOrderSelectionNotes({
       emailPurchaseOrderNumber,
       emailPurchaseOrderNotFound,
@@ -726,6 +728,7 @@ async function processInvoice(
     let finalLines: FinalInvoiceLine[] | undefined;
     let emailBudgetSplit: EmailBudgetSplitOutcome | undefined;
     let poLineNote: string | undefined;
+    let eventNotAppliedNotes = '';
     let lineFallbacks: LineFallbacks | undefined;
     let relatedLobByCostCenter: Map<string, RelatedLob> | undefined;
     let builtEmailWorktags: EmailWorktags | undefined;
@@ -811,6 +814,7 @@ async function processInvoice(
       lineFallbacks = built.appliedFallbacks;
       poLineNote = unlinkedPoRowsNote(built.unlinkedPoRows, poClosedForInvoicing ? undefined : built.modelUnlinkedPoRows);
       if (poLineNote) debug(`PO line review: ${poLineNote}`);
+      eventNotAppliedNotes = formatEventNotAppliedNotes(built.unresolvedEventNames);
       relatedLobByCostCenter = built.relatedLobByCostCenter;
       debug(`Built ${finalLines.length} final invoice line(s)`);
     }
@@ -896,7 +900,7 @@ async function processInvoice(
     }) : undefined;
     if (lineTotalReviewNote) debug(`Line total review: ${lineTotalReviewNote}`);
 
-    const upfrontFallbacks = getUpfrontFallbacks(purchaseOrderSupplier?.workdayId ?? resolvedSupplierWID, detailedInvoice, poLines, lineFallbacks);
+    const upfrontFallbacks = getUpfrontFallbacks(supplierToSubmit(purchaseOrderSupplier, resolvedSupplierWID), detailedInvoice, poLines, lineFallbacks);
     // The note says only the new charges were booked, which is true only when this run submits the invoice.
     const statementCarry = canModifyInvoice && submitSupplierWID ? result.extractedStatementCarryForward : undefined;
     const statementLookup = await statementLookupFor(statementCarry, {
@@ -913,7 +917,7 @@ async function processInvoice(
     const statementNotes = (submissionFallbacks: AppliedFallback[]) => statementNotesFor(statementCarry, statementLookup, {
       supplierChanged: submissionFallbacks.some((f) => f.field === 'supplier'),
     });
-    const baseNotes = (submissionFallbacks: AppliedFallback[]) => formatSupplierNotes(result) + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, existingCompany?.descriptor, { appliedRecommended: companyWID === recommendedCompanyWID, overriddenByEmail: Boolean(emailCompany?.workdayId) }) + (emailCompanyReview ? formatEmailCompanyNotes(emailCompanyReview) : '') + formatInvoiceDateNotes(result) + formatDueDateNotes(result, submissionFallbacks) + formatAmountNotes(result) + statementNotes(submissionFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + formatEmailWorktagNotes(result) + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, submissionFallbacks);
+    const baseNotes = (submissionFallbacks: AppliedFallback[]) => formatSupplierNotes(result) + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, existingCompany?.descriptor, { appliedRecommended: companyWID === recommendedCompanyWID, overriddenByEmail: Boolean(emailCompany?.workdayId) }) + (emailCompanyReview ? formatEmailCompanyNotes(emailCompanyReview) : '') + formatInvoiceDateNotes(result) + formatDueDateNotes(result, submissionFallbacks) + formatAmountNotes(result) + statementNotes(submissionFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(submissionFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + formatEmailWorktagNotes(result) + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, submissionFallbacks);
     const buildNotes = (submissionFallbacks: AppliedFallback[]) => {
       const merged = mergeFallbacks(upfrontFallbacks, submissionFallbacks);
       const currencyFellBack = submissionFallbacks.some((fallback) => fallback.field === 'currency');
@@ -1024,7 +1028,10 @@ async function processInvoice(
         resolvedName: result.supplier.resolvedSupplier?.supplierName,
         existingName: existingSupplier?.descriptor,
         isDefault: fallbacks.defaultSupplier,
-        ...(purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' ? {
+        ...(purchaseOrderSupplier?.submitWithInvoiceSupplier && purchaseOrderSupplierReviewLine(purchaseOrderSupplier)
+          ? { review: purchaseOrderSupplierReviewLine(purchaseOrderSupplier) }
+          : {}),
+        ...(purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' && !purchaseOrderSupplier.submitWithInvoiceSupplier ? {
           purchaseOrder: {
             name: purchaseOrderSupplier.descriptor,
             purchaseOrderNumber: purchaseOrderSupplier.purchaseOrderNumber,

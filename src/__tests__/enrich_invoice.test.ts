@@ -3896,6 +3896,37 @@ describe('enrich_invoice', () => {
       expect(notification.fallbacks.defaultSupplier).toBe(false);
     });
 
+    it('keeps the invoice supplier and drops unverified event text on a Closed PO with an unrelated supplier', async () => {
+      const { enrichmentResponse } = require('../lib/ai.js');
+      const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+      const closedResponse = purchaseOrderResponse('PO-414373', clubPro);
+      closedResponse.Response_Data.Purchase_Order.Purchase_Order_Data = {
+        ...closedResponse.Response_Data.Purchase_Order.Purchase_Order_Data,
+        Purchase_Order_Document_Status_Reference: {
+          descriptor: 'Closed',
+          ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'CLOSED' }],
+        },
+      } as any;
+      getPurchaseOrder.mockResolvedValueOnce(closedResponse);
+      enrichmentResponse.mockResolvedValueOnce(enrichmentFor('PO-414373'));
+      require('../lib/invoice_lines.js').buildFinalInvoiceLines.mockResolvedValueOnce({
+        lines: [{ lineOrder: 1, description: 'Cart', quantity: 1, unitCost: 100, extendedAmount: 100, purchaseOrderLineId: 'PO-LINE-1', eventId: null }],
+        appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+        unresolvedEventNames: ['2026 Spring Demo Summit'],
+      });
+
+      await processor(event() as any);
+
+      const [[, params]] = (submitSupplierInvoiceUpdate as jest.Mock).mock.calls;
+      expect(params.supplierWID).toBe('golf-gear-wid');
+      expect(params.omitPurchaseOrderLineReference).toBe(true);
+      const notes = params.buildNotes([]);
+      expect(notes).toContain('PO-414373 is Closed or Pending Close');
+      expect(notes).not.toContain('Supplier from PO:');
+      expect(notes).toContain('Event not applied: "2026 Spring Demo Summit" is not an event the purchase order carries on the line it was matched to');
+      expect(lastNotification().supplier.purchaseOrder).toBeUndefined();
+    });
+
     it('uses the one PO the email names over the invoice PO', async () => {
       const { enrichmentResponse } = require('../lib/ai.js');
       const { getPurchaseOrder, submitSupplierInvoiceUpdate } = require('../lib/workday.js');

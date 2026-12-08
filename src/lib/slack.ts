@@ -877,6 +877,8 @@ export interface EnrichmentNotification {
     isDefault: boolean;
     /** Set when the invoice was submitted with its PO's supplier instead of the supplier it resolved to. */
     purchaseOrder?: { name: string; purchaseOrderNumber: string; review?: string };
+    /** A supplier review line that does not replace the supplier shown, such as a closed PO's unrelated supplier. */
+    review?: string;
   };
   company?: {
     status: string;
@@ -977,6 +979,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
     default:
       if (!fallbacks.defaultSupplier) changeLines.push(`*Supplier* · ${supplier.status}`);
   }
+  if (supplier.review) fallbackLines.push(escapeSlackMrkdwn(supplier.review));
 
   if (company?.appliedFromEmail) {
     const label = company.appliedName ?? company.appliedReferenceId ?? 'Unknown';

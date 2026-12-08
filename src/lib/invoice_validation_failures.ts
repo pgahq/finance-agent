@@ -558,6 +558,13 @@ export function isClosedPurchaseOrderLineError(text: unknown): boolean {
   return /PO that is Closed or Pending Close/i.test(asValidationText(text));
 }
 
+const INVALID_ID_VALUE_PATTERN = /Invalid ID value\.?\s+'(.*?)'\s+is not a valid ID value for type\s*=\s*'([^']+)'/gi;
+
+/** The values Workday names as "not a valid ID value for type = ...", with the ID type each was looked up as. */
+export function invalidIdValuesIn(text: unknown): Array<{ value: string; type: string }> {
+  return [...asValidationText(text).matchAll(INVALID_ID_VALUE_PATTERN)].map((match) => ({ value: match[1].trim(), type: match[2] }));
+}
+
 // Workday faults when a PO line is split by quantity and the invoice split rows carry no quantity
 // (sum 0) or a quantity it will not accept.
 export function isQuantityDistributionSplitError(text: unknown): boolean {

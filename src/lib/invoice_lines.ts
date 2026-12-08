@@ -10,7 +10,8 @@ import {
   resolveRelatedLobId,
   type RelatedLob,
 } from './related_worktags.js';
-import { isQuantityDistributedSplits, worktagIdentity, type PurchaseOrderLineSplit } from './po_worktags.js';
+import { dropUnverifiedEventIds } from './event_worktag.js';
+import { eventReferenceIdsFromWorktags, isQuantityDistributedSplits, worktagIdentity, type PurchaseOrderLineSplit } from './po_worktags.js';
 import { sharesDescriptiveWord } from './po_service_lines.js';
 
 export interface ExtractedInvoiceLine {
@@ -188,6 +189,8 @@ export interface BuiltInvoiceLines {
   modelUnlinkedPoRows?: Array<{ lineOrder: number; description: string }>;
   /** Rows the merge linked to a PO line that does not describe them; the guard left them unlinked. */
   unlinkedPoRows?: Array<{ lineOrder: number; description: string }>;
+  /** Event text the merge returned that is no worktag on any PO line; no event worktag was added for it. */
+  unresolvedEventNames?: string[];
 }
 
 export interface LineFallbacks {
@@ -2736,8 +2739,21 @@ export async function buildFinalInvoiceLines(
         : alignPoLinesToInvoiceDate(pinnedLines, parsedPoLines, invoiceContext?.invoiceDate),
       parsedPoLines
     );
-  const built = await finalizeInvoiceLines(
+  // Checked last, against the PO line each row finally links to, after pins and date alignment have moved it.
+  const poLinesById = new Map(parsedPoLines.filter(line => line.purchaseOrderLineId).map(line => [line.purchaseOrderLineId as string, line]));
+  const eventCheck = dropUnverifiedEventIds(
     selectedLines,
+    parsedPoLines.flatMap(poEventReferenceIds),
+    (line) => {
+      const poLine = line.purchaseOrderLineId ? poLinesById.get(line.purchaseOrderLineId) : undefined;
+      return poLine ? poEventReferenceIds(poLine) : undefined;
+    }
+  );
+  if (eventCheck.unresolvedEventNames.length > 0) {
+    debug('Merge returned event text the PO does not carry on the matched line; no event worktag added', eventCheck.unresolvedEventNames);
+  }
+  const built = await finalizeInvoiceLines(
+    eventCheck.lines,
     appliedFallbacks,
     parsedPoLines,
     emailWorktags,
@@ -2745,9 +2761,21 @@ export async function buildFinalInvoiceLines(
     fallbackIds
   );
   const modelUnlinkedPoRows = modelUnlinkedRows(pinnedLines, unlinkedPoRows, parsedPoLines);
-  return unlinkedPoRows.length > 0 || modelUnlinkedPoRows.length > 0
-    ? { ...built, ...(unlinkedPoRows.length > 0 ? { unlinkedPoRows } : {}), ...(modelUnlinkedPoRows.length > 0 ? { modelUnlinkedPoRows } : {}) }
-    : built;
+  return {
+    ...built,
+    ...(unlinkedPoRows.length > 0 ? { unlinkedPoRows } : {}),
+    ...(modelUnlinkedPoRows.length > 0 ? { modelUnlinkedPoRows } : {}),
+    ...(parsedPoLines.length > 0 && eventCheck.unresolvedEventNames.length > 0 ? { unresolvedEventNames: eventCheck.unresolvedEventNames } : {}),
+  };
+}
+
+// A PO line's own events. Split-row worktags stay on their split and are never offered for the whole row.
+function poEventReferenceIds(line: ParsedPoLineWorktags): string[] {
+  // Split tags are merged into worktagsReference, so a PO line with splits is read from its line-level tags only,
+  // even when there are none.
+  return eventReferenceIdsFromWorktags(
+    line.splitLineData.length > 0 ? line.lineLevelWorktagsReference ?? [] : allWorktagsForPoLine(line)
+  );
 }
 
 // A row code matched to a PO service line is linked to it whatever the merge returned, and takes that line's coding.
