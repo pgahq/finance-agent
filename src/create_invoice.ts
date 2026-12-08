@@ -170,7 +170,8 @@ import {
   markInvoiceClusterUndispatched,
   releaseInvoiceCluster,
 } from './lib/invoice_cluster_plans.js';
-import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier } from './lib/po_supplier.js';
+import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier, supplierToSubmit } from './lib/po_supplier.js';
+import { formatEventNotAppliedNotes, formatEventRejectedNotes } from './lib/event_worktag.js';
 import { detectInvoiceCurrency, formatCurrencyNotes, resolveInvoiceCurrency, type InvoiceCurrencyDecision } from './lib/invoice_currency.js';
 import {
   creditAdjustmentSlackLine,
@@ -1276,8 +1277,9 @@ async function processInvoiceCluster(
         phone: result.supplier.extractedInformation?.phone,
         email: result.supplier.extractedInformation?.email,
       },
+      purchaseOrderClosed: isPurchaseOrderClosedForInvoicing(matchedPo),
     });
-    const submitSupplierWID = purchaseOrderSupplier?.workdayId ?? targetSupplierWID;
+    const submitSupplierWID = supplierToSubmit(purchaseOrderSupplier, targetSupplierWID);
 
     // Key resends on the number printed on the document, never a generated submit value: a number composed
     // from the supplier name and date would give two unnumbered invoices on the same day one registry row.
@@ -1898,6 +1900,7 @@ async function processInvoiceCluster(
     let emailBudgetSplit = merged.emailBudgetSplit;
     const poLineNote = unlinkedPoRowsNote(merged.unlinkedPoRows, poClosedForInvoicing ? undefined : merged.modelUnlinkedPoRows);
     if (poLineNote) debug(`PO line review: ${poLineNote}`);
+    const eventNotAppliedNotes = formatEventNotAppliedNotes(merged.unresolvedEventNames);
 
     // An all-freight invoice must keep its coded freight line; if the PO merge returned none,
     // build it again without the PO, the way the remainder line below is built.
@@ -2185,7 +2188,7 @@ async function processInvoiceCluster(
       && !(extractedSuppliersInvoiceNumber.startsWith(`${composedFromDate}-`) && /^\d+$/.test(extractedSuppliersInvoiceNumber.slice(composedFromDate.length + 1)))
       ? extractedSuppliersInvoiceNumber
       : undefined;
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -2266,7 +2269,7 @@ async function processInvoiceCluster(
       ...(unreadableAttachments.length ? { unreadableAttachments } : {}),
       ...(multiInvoice ? { multipleInvoices: { fileName: multiInvoice.fileName, invoiceNumbers: multiInvoice.invoiceNumbers, message: multiInvoice.message } } : {}),
       ...(conversationPdf ? { conversationTranscriptFileName: conversationPdf.fileName } : {}),
-      supplier: purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' ? {
+      supplier: purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' && !purchaseOrderSupplier.submitWithInvoiceSupplier ? {
         status: 'po',
         resolvedName: purchaseOrderSupplier.descriptor,
         isDefault: false,
@@ -2276,6 +2279,9 @@ async function processInvoiceCluster(
         status: result.supplier.status,
         resolvedName: result.supplier.resolvedSupplier?.supplierName,
         isDefault: !result.supplier.resolvedSupplier?.workdayId,
+        ...(purchaseOrderSupplier?.submitWithInvoiceSupplier && purchaseOrderSupplierReviewLine(purchaseOrderSupplier)
+          ? { review: purchaseOrderSupplierReviewLine(purchaseOrderSupplier) }
+          : {}),
       },
       company: companyNotification,
       extracted: {
@@ -2583,7 +2589,7 @@ async function processInvoiceCluster(
             formatCurrencyNotes(currencyDecision, appliedFallbacks.some(isCurrencyFallback)) +
             (listedFallbacks.length ? `\n\nFallback values applied: ${listedFallbacks.map(f => f.label).join('; ')}` : '');
         };
-        const updateSupplierWID = purchaseOrderSupplier?.workdayId ?? resolvedSupplierWID ?? registeredSupplierWID ?? targetSupplierWID;
+        const updateSupplierWID = supplierToSubmit(purchaseOrderSupplier, resolvedSupplierWID ?? registeredSupplierWID ?? targetSupplierWID);
         const updateCurrency = await decideCurrency(updateSupplierWID, true);
         const updateOutcome = await submitSupplierInvoiceUpdate(context, {
           invoiceWorkdayID: existing.workdayInvoiceWid,

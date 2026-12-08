@@ -8,6 +8,7 @@ import {
   resolvePurchaseOrderSupplier,
   supplierIdentityFromDocument,
   supplierNamesMatch,
+  supplierToSubmit,
   type PurchaseOrderSupplierInput,
 } from '../lib/po_supplier.js';
 import type { DatabaseConnection } from '../lib/database.js';
@@ -246,5 +247,53 @@ describe('resolvePurchaseOrderSupplier', () => {
 
     expect(query).not.toHaveBeenCalled();
     expect(decision?.relation).toBe('same');
+  });
+});
+
+describe('closed purchase order with an unrelated supplier', () => {
+  const closed = (overrides: Partial<PurchaseOrderSupplierInput> = {}) =>
+    decidePurchaseOrderSupplier(incidentInput({ purchaseOrderClosed: true, ...overrides }));
+
+  it('keeps the invoice supplier and says the PO supplier was not used', () => {
+    const decision = closed();
+    expect(decision).toEqual(expect.objectContaining({ relation: 'unrelated', submitWithInvoiceSupplier: true, invoiceSupplierResolved: true }));
+    expect(supplierToSubmit(decision, 'golf-gear-wid')).toBe('golf-gear-wid');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('Supplier from invoice: ');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('PO-414373 is Closed or Pending Close');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('not linked to PO lines');
+    expect(formatPurchaseOrderSupplierNotes(decision)).not.toContain('Supplier from PO:');
+    expect(purchaseOrderSupplierReviewLine(decision)).toContain('PO-414373');
+  });
+
+  it('submits the target supplier, never the PO supplier, when the invoice supplier cannot be resolved', () => {
+    const decision = closed({ invoiceSupplierWID: undefined, invoiceSupplier: { extractedName: 'Fairway Event Services' } });
+    expect(decision).toEqual(expect.objectContaining({ relation: 'unrelated', submitWithInvoiceSupplier: true, invoiceSupplierResolved: false }));
+    expect(supplierToSubmit(decision, 'default-supplier-wid')).toBe('default-supplier-wid');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('default supplier');
+  });
+
+  it('submits the target supplier, not the PO supplier, when the unresolved invoice supplier resembles the PO supplier on a closed PO', () => {
+    const decision = closed({ invoiceSupplierWID: undefined, invoiceSupplier: { extractedName: 'Club Pro Golf Group' } });
+    expect(decision).toEqual(expect.objectContaining({ relation: 'related', submitWithInvoiceSupplier: true, invoiceSupplierResolved: false }));
+    expect(supplierToSubmit(decision, 'default-supplier-wid')).toBe('default-supplier-wid');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('looks like the company the invoice names');
+    expect(formatPurchaseOrderSupplierNotes(decision)).toContain('default supplier');
+    expect(purchaseOrderSupplierReviewLine(decision)).toContain('not matched in Workday');
+  });
+
+  it('still uses the PO supplier when the suppliers are related, even on a closed PO', () => {
+    const decision = closed({ invoiceSupplier: { resolvedName: 'GOLF GEAR LTD', extractedName: 'Club Pro Golf Group' } });
+    expect(decision?.relation).toBe('related');
+    expect(supplierToSubmit(decision, 'golf-gear-wid')).toBe('club-pro-wid');
+  });
+
+  it('keeps the PO supplier for an unrelated invoice supplier on an open PO', () => {
+    const decision = decidePurchaseOrderSupplier(incidentInput());
+    expect(decision?.submitWithInvoiceSupplier).toBeUndefined();
+    expect(supplierToSubmit(decision, 'golf-gear-wid')).toBe('club-pro-wid');
+  });
+
+  it('keeps the invoice supplier when there is no decision', () => {
+    expect(supplierToSubmit(undefined, 'golf-gear-wid')).toBe('golf-gear-wid');
   });
 });

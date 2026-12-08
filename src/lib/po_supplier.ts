@@ -21,11 +21,16 @@ export interface PurchaseOrderSupplierInput {
   /** The supplier resolved from the invoice (or the default supplier). */
   invoiceSupplierWID?: string;
   invoiceSupplier: InvoiceSupplierEvidence;
+  /** The PO is Closed or Pending Close, so no invoice line links to it and Workday does not tie the supplier to it. */
+  purchaseOrderClosed?: boolean;
 }
 
 export type PurchaseOrderSupplierRelation = 'same' | 'related' | 'unrelated';
 
-/** The PO's supplier, which the invoice is submitted with, and how the invoice's own supplier relates to it. */
+/**
+ * The PO's supplier and how the invoice's own supplier relates to it. The invoice is submitted with the PO's
+ * supplier unless `submitWithInvoiceSupplier` is set (see `supplierToSubmit`).
+ */
 export interface PurchaseOrderSupplierDecision {
   workdayId: string;
   descriptor: string;
@@ -33,6 +38,15 @@ export interface PurchaseOrderSupplierDecision {
   relation: PurchaseOrderSupplierRelation;
   reason?: string;
   invoiceSupplierName?: string;
+  /** A closed PO whose supplier is unrelated to the invoice's: the invoice keeps its own supplier. */
+  submitWithInvoiceSupplier?: boolean;
+  /** Whether the invoice's supplier resolved to a Workday supplier; set with `submitWithInvoiceSupplier`. */
+  invoiceSupplierResolved?: boolean;
+}
+
+/** The supplier an invoice is submitted with: the PO's, unless the decision keeps the invoice's own. */
+export function supplierToSubmit(decision: PurchaseOrderSupplierDecision | undefined, invoiceSupplierWID: string | undefined): string | undefined {
+  return decision && !decision.submitWithInvoiceSupplier ? decision.workdayId : invoiceSupplierWID;
 }
 
 const NAME_STOPWORDS = new Set([
@@ -154,7 +168,8 @@ export function relateSupplierIdentities(invoice: SupplierIdentity, purchaseOrde
 /**
  * When the invoice's PO exists in Workday, the invoice is submitted with the PO's supplier: Workday only lets
  * that supplier invoice the PO. The relation to the invoice's own supplier only decides whether AP is asked to
- * confirm the PO number, since an unrelated supplier usually means a wrong PO number.
+ * confirm the PO number, since an unrelated supplier usually means a wrong PO number. A closed PO is the
+ * exception: its lines are never linked, so an unrelated supplier keeps the invoice's own supplier.
  */
 export function decidePurchaseOrderSupplier(
   input: PurchaseOrderSupplierInput,
@@ -182,7 +197,18 @@ export function decidePurchaseOrderSupplier(
   );
   const purchaseOrderIdentity = mergeIdentities({ names: [purchaseOrderSupplier.descriptor], phones: [], emails: [] }, profiles.purchaseOrder);
   const reason = relateSupplierIdentities(invoiceIdentity, purchaseOrderIdentity);
-  return reason ? { ...base, relation: 'related', reason } : { ...base, relation: 'unrelated' };
+  if (reason) {
+    // The PO supplier is a Workday supplier the invoice resembles, but an invoice supplier that never resolved
+    // goes to the default supplier on a closed PO, which links no lines, rather than to the PO's supplier.
+    return input.purchaseOrderClosed && !invoiceSupplierWID
+      ? { ...base, relation: 'related', reason, submitWithInvoiceSupplier: true, invoiceSupplierResolved: false }
+      : { ...base, relation: 'related', reason };
+  }
+  // Workday ties the supplier to a PO only through linked lines, and a closed PO links none. An unrelated
+  // supplier on a closed PO is a PO raised to the wrong supplier, so the invoice keeps its own supplier.
+  return input.purchaseOrderClosed
+    ? { ...base, relation: 'unrelated', submitWithInvoiceSupplier: true, invoiceSupplierResolved: Boolean(invoiceSupplierWID) }
+    : { ...base, relation: 'unrelated' };
 }
 
 /** Like `decidePurchaseOrderSupplier`, enriched with cached supplier profiles; falls back to names alone when the cache is unavailable. */
@@ -214,13 +240,32 @@ export async function resolvePurchaseOrderSupplier(
     invoiceSupplierWID: input.invoiceSupplierWID,
     relation: decision?.relation,
     reason: decision?.reason,
+    purchaseOrderClosed: Boolean(input.purchaseOrderClosed),
+    submitWithInvoiceSupplier: Boolean(decision?.submitWithInvoiceSupplier),
   });
   return decision;
+}
+
+function closedPurchaseOrderSupplierClause(decision: PurchaseOrderSupplierDecision): string {
+  return decision.relation === 'related'
+    ? `its supplier (${decision.descriptor}) looks like the company the invoice names (${decision.reason}), but that supplier was not matched in Workday`
+    : `its supplier (${decision.descriptor}) does not look like the company the invoice names`;
+}
+
+/** Where the invoice was submitted when a closed PO's unrelated supplier was not used. */
+function invoiceSupplierPlacement(decision: PurchaseOrderSupplierDecision): string {
+  return decision.invoiceSupplierResolved
+    ? `created under ${decision.invoiceSupplierName ?? 'the supplier the invoice names'}`
+    : 'created under the default supplier because the supplier the invoice names could not be matched in Workday'
+      + (decision.invoiceSupplierName ? ` (${decision.invoiceSupplierName})` : '');
 }
 
 /** Workday note for a supplier taken from the PO; empty when the invoice already resolved to that supplier. */
 export function formatPurchaseOrderSupplierNotes(decision: PurchaseOrderSupplierDecision | undefined): string {
   if (!decision || decision.relation === 'same') return '';
+  if (decision.submitWithInvoiceSupplier) {
+    return `\n\nSupplier from invoice: ${invoiceSupplierPlacement(decision)}. ${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}, so the invoice was not moved to the PO's supplier and is not linked to PO lines. Coding was copied from the PO; confirm it.`;
+  }
   const set = `\n\nSupplier from PO: Set to ${decision.descriptor}, the supplier on ${decision.purchaseOrderNumber}.`;
   if (!decision.invoiceSupplierName) return set;
   return decision.relation === 'related'
@@ -230,6 +275,9 @@ export function formatPurchaseOrderSupplierNotes(decision: PurchaseOrderSupplier
 
 /** Slack review line when the PO's supplier does not look like the company the invoice names. */
 export function purchaseOrderSupplierReviewLine(decision: PurchaseOrderSupplierDecision | undefined): string | undefined {
+  if (decision?.submitWithInvoiceSupplier) {
+    return `${decision.purchaseOrderNumber} is Closed or Pending Close and ${closedPurchaseOrderSupplierClause(decision)}; invoice ${invoiceSupplierPlacement(decision)}, not linked to the PO. Coding copied from the PO; confirm it.`;
+  }
   if (decision?.relation !== 'unrelated' || !decision.invoiceSupplierName) return undefined;
   return `Supplier set from ${decision.purchaseOrderNumber} (${decision.descriptor}); the invoice names ${decision.invoiceSupplierName}, which does not look like the same company. Confirm the PO number.`;
 }

@@ -5804,6 +5804,75 @@ describe('create_invoice', () => {
       expect(submitted(loaded.workday).buildNotes([])).not.toContain('Supplier from PO');
     });
 
+    describe('on a Closed PO', () => {
+      const closedPo = { ...poWithSupplier, documentStatus: { id: 'CLOSED', descriptor: 'Closed' } };
+      const runClosed = async (supplierName: string) => {
+        const loaded = await run(supplierName);
+        loaded.workday.loadPurchaseOrder.mockResolvedValue(closedPo);
+        return loaded;
+      };
+
+      it('submits under the invoice supplier, unlinked from PO lines, with the PO coding and an event note', async () => {
+        const loaded = await runClosed('GOLF GEAR LTD');
+        loaded.invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+          lines: [{ ...poLinkedLines[0], costCenterId: 'CC-PO', eventId: null }],
+          appliedFallbacks: {},
+          relatedLobByCostCenter: new Map(),
+          unresolvedEventNames: ['2026 Spring Demo Summit'],
+        });
+
+        await loaded.processor({ data: [{ ...attachmentRequest('new-invoices/req-po-supplier-closed/invoice.pdf'), emailContext: { plainTextBody: 'PO-414373' } }] } as any);
+
+        const args = submitted(loaded.workday);
+        expect(args.supplierWID).toBe('golf-gear-wid');
+        expect(args.omitPurchaseOrderLineReference).toBe(true);
+        expect(args.finalLines[0]).toEqual(expect.objectContaining({ costCenterId: 'CC-PO', eventId: null }));
+        const notes = args.buildNotes([]);
+        expect(notes).toContain('PO-414373 is Closed or Pending Close');
+        expect(notes).not.toContain('Supplier from PO:');
+        expect(notes).toContain('Event not applied: "2026 Spring Demo Summit" is not an event the purchase order carries on the line it was matched to');
+        const details = loaded.slack.notifyResult.mock.calls.find((call: any[]) => call[1] === 'success')?.[3];
+        expect(details.supplier.status).not.toBe('po');
+        expect(details.supplier.review).toContain('PO-414373');
+      });
+
+      it('submits under the default supplier, not the PO supplier, when the invoice supplier is not resolved', async () => {
+        process.env.WORKDAY_DEFAULT_SUPPLIER_WID = 'default-supplier-wid';
+        try {
+          const loaded = await runClosed('Fairway Event Services');
+          loaded.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+            ...enrichmentFor('Fairway Event Services'),
+            supplier: { ...enrichmentFor('Fairway Event Services').supplier, status: 'not_found', resolvedSupplier: undefined },
+          });
+
+          await loaded.processor({ data: [{ ...attachmentRequest('new-invoices/req-po-supplier-closed-2/invoice.pdf'), emailContext: { plainTextBody: 'PO-414373' } }] } as any);
+
+          expect(submitted(loaded.workday).supplierWID).not.toBe('club-pro-wid');
+          expect(submitted(loaded.workday).supplierWID).toBe('default-supplier-wid');
+        } finally {
+          delete process.env.WORKDAY_DEFAULT_SUPPLIER_WID;
+        }
+      });
+
+      it('treats Pending Close the same way', async () => {
+        const loaded = await runClosed('GOLF GEAR LTD');
+        loaded.workday.loadPurchaseOrder.mockResolvedValue({ ...poWithSupplier, documentStatus: { id: 'PENDING_CLOSE', descriptor: 'Pending Close' } });
+
+        await loaded.processor({ data: [{ ...attachmentRequest('new-invoices/req-po-supplier-closed-4/invoice.pdf'), emailContext: { plainTextBody: 'PO-414373' } }] } as any);
+
+        expect(submitted(loaded.workday).supplierWID).toBe('golf-gear-wid');
+        expect(submitted(loaded.workday).omitPurchaseOrderLineReference).toBe(true);
+      });
+
+      it('still submits the PO supplier when the invoice names the same company', async () => {
+        const loaded = await runClosed('Club Pro Golf Group');
+
+        await loaded.processor({ data: [{ ...attachmentRequest('new-invoices/req-po-supplier-closed-3/invoice.pdf'), emailContext: { plainTextBody: 'PO-414373' } }] } as any);
+
+        expect(submitted(loaded.workday).supplierWID).toBe('club-pro-wid');
+      });
+    });
+
     it('keeps the invoice supplier when the PO is not found in Workday', async () => {
       const { processor, workday } = await run('GOLF GEAR LTD');
       workday.loadPurchaseOrder.mockResolvedValue(undefined);

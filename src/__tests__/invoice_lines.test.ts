@@ -666,6 +666,186 @@ describe('buildFinalInvoiceLines', () => {
     expect(result.lines[0].lineOfBusinessId).toBe('LOB-Facilities');
   });
 
+  describe('event worktag from the merge model', () => {
+    const mergedLine = (eventId: string | null) => ({
+      lines: [{
+        lineOrder: 1,
+        description: 'Janitorial',
+        memo: null,
+        quantity: 1,
+        unitCost: 100,
+        extendedAmount: 100,
+        costCenterId: 'CC-Building Services-PBG',
+        fundId: 'FUND-General_Fund_Unrestricted',
+        spendCategoryId: null,
+        lineOfBusinessId: 'LOB-Facilities',
+        eventId,
+        shipToAddressId: null,
+        purchaseOrderLineId: 'POL-001',
+        hasDiscount: null,
+      }]
+    } as any);
+
+    it('drops event text that is not a worktag on any PO line and keeps the rest of the coding', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026 Spring Demo Summit'));
+
+      const result = await buildFinalInvoiceLines(extracted, [poLine({ description: '2026 Spring Demo Summit staging' })], undefined, {});
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.lines[0]).toMatchObject({
+        costCenterId: 'CC-Building Services-PBG',
+        fundId: 'FUND-General_Fund_Unrestricted',
+        lineOfBusinessId: 'LOB-Facilities',
+        purchaseOrderLineId: 'POL-001',
+      });
+      expect(result.unresolvedEventNames).toEqual(['2026 Spring Demo Summit']);
+    });
+
+    it('keeps an event that is a worktag on the PO line', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_Open'));
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({ worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', '2026-Demo_Open')] })],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBe('2026-Demo_Open');
+      expect(result.unresolvedEventNames).toBeUndefined();
+    });
+
+    it.each([
+      ['a fund', 'FUND-General_Fund_Unrestricted'],
+      ['a cost center', 'CC-Building Services-PBG'],
+      ['a line of business', 'LOB-Facilities'],
+      ['a WID', 'wid-2026-Demo_Open'],
+    ])('does not accept %s value as an event', async (_name, value) => {
+      mockGetAiResponse.mockResolvedValue(mergedLine(value));
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({ worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', '2026-Demo_Open')] })],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual([value]);
+    });
+
+    it('does not let a row take an event that only another PO line carries', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_Second'));
+      const withEvent = (id: string, event: string) => poLine({
+        purchaseOrderLineId: id,
+        worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', event)],
+      });
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [withEvent('POL-001', '2026-Demo_First'), withEvent('POL-002', '2026-Demo_Second')],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].purchaseOrderLineId).toBe('POL-001');
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual(['2026-Demo_Second']);
+    });
+
+    it('keeps the event of the PO line the row matched when another line has a different one', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_First'));
+      const withEvent = (id: string, event: string) => poLine({
+        purchaseOrderLineId: id,
+        worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', event)],
+      });
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [withEvent('POL-001', '2026-Demo_First'), withEvent('POL-002', '2026-Demo_Second')],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBe('2026-Demo_First');
+    });
+
+    it('does not offer an event that only a PO split carries for the whole row', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_Split'));
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({
+          splitLineData: [{ extendedAmount: 100, worktagReference: [makeWorktag('Organization_Reference_ID', '2026-Demo_Split')] }] as any,
+        })],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual(['2026-Demo_Split']);
+    });
+
+    it('does not offer a split event that the PO line worktag list merges in', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_Split'));
+      const lineLevel = poLine().worktagsReference ?? [];
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({
+          lineLevelWorktagsReference: lineLevel,
+          worktagsReference: [...lineLevel, makeWorktag('Organization_Reference_ID', '2026-Demo_Split')],
+        } as any)],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual(['2026-Demo_Split']);
+    });
+
+    it('checks the event against the PO line AP pinned, not the one the merge chose', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_First'));
+      const withEvent = (id: string, event: string) => poLine({
+        purchaseOrderLineId: id,
+        worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', event)],
+      });
+
+      const result = await buildFinalInvoiceLines(
+        [{ ...extracted[0], pinnedPurchaseOrderLineId: 'POL-002' }],
+        [withEvent('POL-001', '2026-Demo_First'), withEvent('POL-002', '2026-Demo_Second')],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].purchaseOrderLineId).toBe('POL-002');
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual(['2026-Demo_First']);
+    });
+
+    it('submits the PO exact value when the model changes its case', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-demo_open'));
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({ worktagsReference: [...(poLine().worktagsReference ?? []), makeWorktag('Organization_Reference_ID', '2026-Demo_Open')] })],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBe('2026-Demo_Open');
+    });
+
+    it('does not report event text when there is no PO to read an event from', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026 Spring Demo Summit'));
+
+      const result = await buildFinalInvoiceLines(extracted, undefined, undefined, {});
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toBeUndefined();
+    });
+  });
+
   it('keeps sub-cent unit cost precision when the merge fails and extracted lines are used', async () => {
     mockGetAiResponse.mockRejectedValue(new Error('merge unavailable'));
 

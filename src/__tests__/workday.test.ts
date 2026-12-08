@@ -6098,6 +6098,286 @@ describe('Workday utilities', () => {
       });
     });
 
+    describe('an event worktag Workday does not recognise', () => {
+      const EVENT_TEXT = '2026 Spring Demo Summit';
+      const newInvoiceResponse = { Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] } };
+      const invalidIdFault = (value: string) => ({
+        Validation_Fault: {
+          Validation_Error: [{
+            Message: `Invalid ID value. '${value}' is not a valid ID value for type = 'Organization_Reference_ID'`,
+            Detail_Message: `Invalid ID value. '${value}' is not a valid ID value for type = 'Organization_Reference_ID'`,
+            Xpath: '/wd:Submit_Supplier_Invoice_Request[1]/wd:Supplier_Invoice_Data[1]/wd:Invoice_Line_Replacement_Data[1]/wd:Worktags_Reference[3]',
+          }],
+        },
+      });
+      const eventLines = [{
+        lineOrder: 1,
+        description: 'Staging',
+        quantity: 1,
+        unitCost: 100,
+        costCenterId: 'CC-Fictional',
+        eventId: EVENT_TEXT,
+      }];
+
+      it('retries once without the event, keeps the rest of the coding, and reports the omission', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockClear();
+
+        const result = await submitNewSupplierInvoiceForTest({ finalLines: eventLines as any });
+
+        expect(result.success).toBe(true);
+        expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+        expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
+        expect(JSON.stringify(captured[0])).toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+        expect(captured[1].Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Submit).toBe(false);
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ field: 'worktag:event', label: 'omitted Event worktag' }),
+        ]));
+      });
+
+      it('does not drop the event when the rejected ID has the event text but another type', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          const fault = invalidIdFault(EVENT_TEXT);
+          const fundFault = `Invalid ID value. '${EVENT_TEXT}' is not a valid ID value for type = 'Fund_ID'`;
+          fault.Validation_Fault.Validation_Error[0].Message = fundFault;
+          fault.Validation_Fault.Validation_Error[0].Detail_Message = fundFault;
+          callback(fault, null);
+        });
+
+        await expect(submitNewSupplierInvoiceForTest({ finalLines: eventLines as any })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes(EVENT_TEXT))).toBe(true);
+      });
+
+      it('removes the rejected event from PO pass-through and split worktags on the retry', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const poEvent = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-po-event' }, { $attributes: { type: 'Organization_Reference_ID' }, $value: EVENT_TEXT }] };
+        const poCostCenter = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-po-cc' }, { $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{
+            ...eventLines[0],
+            eventId: EVENT_TEXT,
+            poPassthroughWorktagsReference: [poCostCenter, poEvent],
+            supplierInvoiceSplitLineData: [
+              { extendedAmount: 60, worktagReference: [poCostCenter, poEvent] },
+              { extendedAmount: 40, worktagReference: [poCostCenter] },
+            ],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[0])).toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-po-event');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('keeps a valid event on lines Workday did not reject', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [eventLines[0], { ...eventLines[0], lineOrder: 2, eventId: 'EVENT-Fictional_Valid' }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('EVENT-Fictional_Valid');
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ field: 'worktag:event', label: 'omitted Event worktag', values: [EVENT_TEXT] }),
+        ]));
+      });
+
+      it('retries without a split event that Workday rejects by WID', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        const message = "Invalid ID value. 'wid-fictional-split-event' is not a valid ID value for type = 'WID'";
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: message, Detail_Message: message, Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const splitEvent = { ID: [
+          { $attributes: { type: 'WID' }, $value: 'wid-fictional-split-event' },
+          { $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' },
+        ] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, splitEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-split-event');
+        expect(JSON.stringify(captured[1])).not.toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('does not treat an unprefixed line of business known from the cache as an event', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('Building Services'), null);
+        });
+        const lob = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'Building Services' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['building services', 'lob' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [lob] }],
+          }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('Building Services'))).toBe(true);
+      });
+
+      it('leaves an uncached pass-through organization tag alone when no rejected event is named', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: 'Event is not valid for this invoice', Detail_Message: 'Event is not valid for this invoice', Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockResolvedValueOnce({ retryField: 'worktag:event', reason: 'test event classification' });
+        const venue = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'VENUE-Fictional_Arena' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{ ...eventLines[0], poPassthroughWorktagsReference: [venue] }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('VENUE-Fictional_Arena');
+      });
+
+      it('recognizes a split event the cache knows only by WID', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        const message = "Invalid ID value. 'wid-fictional-cached-event' is not a valid ID value for type = 'WID'";
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: message, Detail_Message: message, Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const widOnlyEvent = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-fictional-cached-event' }] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-cached-event', 'event' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, widOnlyEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-cached-event');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('retries without an event that only a PO split carries', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault('EVENT-Fictional_Split'), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockClear();
+        const splitEvent = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' }] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, splitEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
+        expect(JSON.stringify(captured[0])).toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).not.toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('does not drop the event for an invalid ID value that names a different value', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('Some Other Value'), null);
+        });
+
+        await expect(submitNewSupplierInvoiceForTest({ finalLines: eventLines as any })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes(EVENT_TEXT))).toBe(true);
+      });
+    });
+
     describe('PO-414088 amount-only surcharge on a quantity-based PO line', () => {
       const PO_LINE = 'ITEM_ORDER_LINE-3-28584';
       const newInvoiceResponse = { Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] } };
