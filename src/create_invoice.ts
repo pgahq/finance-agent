@@ -1218,7 +1218,7 @@ async function processInvoiceCluster(
         ),
       }).number
       : undefined;
-    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing' };
+    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing'; sameFile?: boolean };
     const findLikelyCopy = async (): Promise<LikelyCopy | undefined> => {
       if (!reimbursement || !needsGeneratedNumberReservation || liveEarlierInvoice || !conversationId) return undefined;
       const supplierWid = submitSupplierWID ?? '';
@@ -1242,16 +1242,17 @@ async function processInvoiceCluster(
       let unconfirmed: LikelyCopy | undefined;
       let missing: LikelyCopy | undefined;
       for (const holder of holders) {
+        const sameFile = 'sameDocument' in holder && holder.sameDocument ? { sameFile: true } : {};
         if (!holder.workdayInvoiceWid) {
-          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed' };
+          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed', ...sameFile };
           continue;
         }
         // An earlier invoice AP canceled is not a duplicate; every holder is checked so it cannot hide a live one.
         const editability = await getSupplierInvoiceEditability(context, holder.workdayInvoiceWid);
         if (!editability.found) {
-          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing' };
+          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing', ...sameFile };
         } else if (!(editability.isCanceled || editability.status === 'Canceled')) {
-          return { assignedNumber: holder.assignedNumber, status: 'confirmed' };
+          return { assignedNumber: holder.assignedNumber, status: 'confirmed', ...sameFile };
         }
       }
       return missing ?? unconfirmed;
@@ -1267,7 +1268,9 @@ async function processInvoiceCluster(
         attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
         ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
         reimbursementManualEntry: {
-          reason: `this packet looks like another copy of a claim ${held} (same payee and the same amount, or an amount that could not be compared), so no second invoice was created. Check that claim before entering this one`,
+          reason: copy.sameFile
+            ? `this packet is the same file as a claim ${held} (the file is identical, so no second invoice was created even though the amount read or the date may differ). Check that claim before entering this one`
+            : `this packet looks like another copy of a claim ${held} (same payee and the same amount, or an amount that could not be compared), so no second invoice was created. Check that claim before entering this one`,
           payeeName: reimbursement?.payee.nameOnForm,
           formAmount: reimbursement?.amountLabel,
         },
@@ -2051,7 +2054,15 @@ async function processInvoiceCluster(
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    // A number reserved by an earlier run stays with the document even when this run read a different date, so the note
+    // may say the number uses the chosen date only when the submitted number came from it (a suffix still does).
+    const composedFromDate = composedSuppliersInvoiceNumber.number;
+    const keptReservedNumber = reimbursement && extractedSuppliersInvoiceNumber && composedFromDate
+      && extractedSuppliersInvoiceNumber !== composedFromDate
+      && !(extractedSuppliersInvoiceNumber.startsWith(`${composedFromDate}-`) && /^\d+$/.test(extractedSuppliersInvoiceNumber.slice(composedFromDate.length + 1)))
+      ? extractedSuppliersInvoiceNumber
+      : undefined;
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,

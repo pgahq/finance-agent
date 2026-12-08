@@ -568,15 +568,28 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
   it('finds a draft with the same amount, or one whose amount was not stored', async () => {
     const { db } = mockDb([row('MORG110626', '1000.00'), row('MORG110626', null, 'wid-2')]);
     await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
-      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1' },
-      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-2' },
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1', sameDocument: false },
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-2', sameDocument: false },
     ]);
+  });
+
+  it('holds the same bytes whatever amount a later read gave, and flags them', async () => {
+    const { db } = mockDb([{ ...row('MORG110626', '1000.00'), same_document: true }, { ...row('MORG110626-2', '250.00', 'wid-2'), same_document: false }]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, { ...params, amountDue: '$1,100.00' })).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-1', sameDocument: true },
+    ]);
+  });
+
+  it('asks the database whether each row is the same document', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, params);
+    expect(query.mock.calls[0][0]).toContain('(document_hash = $3) AS same_document');
   });
 
   it('returns a reservation with no Workday invoice recorded, so the caller can hold it as unconfirmed', async () => {
     const { db } = mockDb([row('MORG110626', '1000.00', null)]);
     await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
-      { assignedNumber: 'MORG110626', workdayInvoiceWid: null },
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: null, sameDocument: false },
     ]);
   });
 
@@ -588,10 +601,38 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
 
 describe('the cross-conversation lookup indexes', () => {
   const { GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES: indexes, ensureConcurrentIndex } = jest.requireActual('../lib/database.js');
-  const poolWith = (invalid: boolean) => {
-    const query = jest.fn(async (sql: string) => ({ rows: sql.includes('pg_index') && invalid ? [{ '?column?': 1 }] : [] }));
-    return { pool: { query } as never, query };
+
+  /** A database whose sessions share one advisory lock and one index, with a build that takes a moment. */
+  const fakeDatabase = (indexState: 'valid' | 'invalid' | 'missing') => {
+    const state = { index: indexState, locked: false, statements: [] as string[] };
+    const connect = jest.fn(async () => ({
+      query: jest.fn(async (sql: string) => {
+        state.statements.push(sql);
+        if (sql.includes('pg_try_advisory_lock')) {
+          const granted = !state.locked;
+          state.locked = true;
+          return { rows: [{ locked: granted }] };
+        }
+        if (sql.includes('pg_advisory_unlock')) {
+          state.locked = false;
+          return { rows: [] };
+        }
+        if (sql.includes('pg_index')) return { rows: state.index === 'invalid' ? [{ '?column?': 1 }] : [] };
+        if (sql.startsWith('DROP INDEX')) {
+          state.index = 'missing';
+          return { rows: [] };
+        }
+        if (sql.startsWith('CREATE INDEX')) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          state.index = 'valid';
+        }
+        return { rows: [] };
+      }),
+      release: jest.fn(),
+    }));
+    return { db: { connect } as never, state, connect };
   };
+  const count = (statements: string[], prefix: string) => statements.filter((sql) => sql.startsWith(prefix)).length;
 
   it('cover the supplier plus each column the lookup filters on', () => {
     expect(indexes.map((index: { columns: string }) => index.columns)).toEqual([
@@ -600,24 +641,60 @@ describe('the cross-conversation lookup indexes', () => {
   });
 
   it('are built concurrently, so invoice writes are not blocked', async () => {
-    const { pool, query } = poolWith(false);
-    await ensureConcurrentIndex(pool, indexes[0]);
-    const sql = query.mock.calls.map(([text]) => text).join('\n');
-    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_generated_invoice_numbers_supplier_base');
-    expect(sql).not.toContain('DROP INDEX');
+    const { db, state } = fakeDatabase('missing');
+    await ensureConcurrentIndex(db, indexes[0]);
+    expect(state.statements.join('\n')).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_generated_invoice_numbers_supplier_base');
+    expect(count(state.statements, 'DROP INDEX')).toBe(0);
+    expect(state.index).toBe('valid');
   });
 
   it('drops a half-built index left by a failed concurrent build and builds it again', async () => {
-    const { pool, query } = poolWith(true);
-    await ensureConcurrentIndex(pool, indexes[0]);
-    const statements = query.mock.calls.map(([text]) => text);
-    expect(statements.findIndex((text) => text.includes('DROP INDEX CONCURRENTLY IF EXISTS idx_generated_invoice_numbers_supplier_base')))
-      .toBeLessThan(statements.findIndex((text) => text.includes('CREATE INDEX CONCURRENTLY')));
+    const { db, state } = fakeDatabase('invalid');
+    await ensureConcurrentIndex(db, indexes[0]);
+    const drop = state.statements.findIndex((sql) => sql.startsWith('DROP INDEX CONCURRENTLY IF EXISTS idx_generated_invoice_numbers_supplier_base'));
+    expect(drop).toBeGreaterThan(-1);
+    expect(drop).toBeLessThan(state.statements.findIndex((sql) => sql.startsWith('CREATE INDEX CONCURRENTLY')));
+    expect(state.index).toBe('valid');
   });
 
-  it('never stops startup when a build fails', async () => {
-    const query = jest.fn().mockRejectedValue(new Error('canceled statement'));
-    await expect(ensureConcurrentIndex({ query } as never, indexes[0])).resolves.toBeUndefined();
+  it('lets two starts repair the same invalid index without the second dropping what the first rebuilt', async () => {
+    const { db, state } = fakeDatabase('invalid');
+    await Promise.all([ensureConcurrentIndex(db, indexes[0]), ensureConcurrentIndex(db, indexes[0])]);
+    expect(count(state.statements, 'DROP INDEX')).toBe(1);
+    expect(count(state.statements, 'CREATE INDEX')).toBe(1);
+    expect(state.index).toBe('valid');
+    expect(state.locked).toBe(false);
+  });
+
+  it('leaves an index a start already repaired alone when a later start runs', async () => {
+    const { db, state } = fakeDatabase('invalid');
+    await ensureConcurrentIndex(db, indexes[0]);
+    await ensureConcurrentIndex(db, indexes[0]);
+    expect(count(state.statements, 'DROP INDEX')).toBe(1);
+    expect(state.index).toBe('valid');
+  });
+
+  it('gives the lock and the connection back when a build fails, and never stops startup', async () => {
+    const release = jest.fn();
+    const statements: string[] = [];
+    const db = {
+      connect: jest.fn(async () => ({
+        query: jest.fn(async (sql: string) => {
+          statements.push(sql);
+          if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+          if (sql.startsWith('CREATE INDEX')) throw new Error('canceled statement');
+          return { rows: [] };
+        }),
+        release,
+      })),
+    };
+    await expect(ensureConcurrentIndex(db as never, indexes[0])).resolves.toBeUndefined();
+    expect(statements.some((sql) => sql.includes('pg_advisory_unlock'))).toBe(true);
+    expect(release).toHaveBeenCalled();
+  });
+
+  it('never stops startup when no connection can be had', async () => {
+    await expect(ensureConcurrentIndex({ connect: jest.fn().mockRejectedValue(new Error('too many clients')) } as never, indexes[0])).resolves.toBeUndefined();
   });
 });
 

@@ -1224,6 +1224,8 @@ type DateDetails = Pick<AppliedReimbursement, 'invoiceDate' | 'invoiceDateSource
 /** What the submit did with the invoice date. `replaced`: Workday did not accept it and the default invoice date was used. */
 export interface InvoiceDateOutcome {
   replaced?: boolean;
+  /** The submitted supplier invoice number when it was kept from an earlier run and so is not built from this date. */
+  numberKept?: string;
 }
 
 /** The fallbacks Workday applied include the default invoice date. */
@@ -1238,10 +1240,13 @@ function invoiceDateSentence(reimbursement: DateDetails, outcome: InvoiceDateOut
     ? ` The event dates given in the packet are "${reimbursement.eventDatesText ?? ''}". This follows AP's rule for a form with a blank date.`
     : '';
   const phrase = DATE_SOURCE_PHRASE[reimbursement.invoiceDateSource];
+  const keptNumber = outcome.numberKept
+    ? ` The supplier invoice number ${outcome.numberKept} was reserved for this document in an earlier run and is kept, so it is not built from ${reimbursement.invoiceDate}.`
+    : undefined;
   if (outcome.replaced) {
-    return ` Invoice date: ${reimbursement.invoiceDate} was ${phrase}, but Workday did not accept it, so the invoice was submitted with the default invoice date instead.${events} The generated supplier invoice number was built from ${reimbursement.invoiceDate}.`;
+    return ` Invoice date: ${reimbursement.invoiceDate} was ${phrase}, but Workday did not accept it, so the invoice was submitted with the default invoice date instead.${events}${keptNumber ?? ` The generated supplier invoice number was built from ${reimbursement.invoiceDate}.`}`;
   }
-  return ` Invoice date: ${reimbursement.invoiceDate} was ${phrase}.${events} The generated supplier invoice number uses this date. ${DATE_NOT_ACCEPTED}`;
+  return ` Invoice date: ${reimbursement.invoiceDate} was ${phrase}.${events}${keptNumber ?? ' The generated supplier invoice number uses this date.'} ${DATE_NOT_ACCEPTED}`;
 }
 
 /** The Slack line for a date that is not the form's own, or none. */

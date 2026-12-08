@@ -1,7 +1,7 @@
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { debug } from '@pga/logger';
 import { ensureCoverageReporting, ensureTouchReporting } from './touch_reporting.js';
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 import { parseRelatedLob, type RelatedLob } from './related_worktags.js';
 
 // Database configuration interface
@@ -128,25 +128,44 @@ export const GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES = [
   { name: 'idx_generated_invoice_numbers_supplier_document', columns: '(supplier_wid, document_hash)' },
 ];
 
+// Held on one connection while an index is checked, dropped and built, so two cold starts never repair the same index
+// at once (one dropping an index the other just rebuilt).
+const INDEX_REPAIR_LOCK_KEY = 7297001;
+
 /**
  * Builds an index without blocking writes. A concurrent build that fails leaves an invalid index that
- * `IF NOT EXISTS` would then skip forever, so an invalid one is dropped first and rebuilt. The index only speeds up a
- * lookup, so a failure here is logged and never stops startup.
+ * `IF NOT EXISTS` would then skip forever, so an invalid one is dropped and rebuilt. The validity check, the drop and
+ * the build run on one connection under a session advisory lock; a start that finds the lock taken skips the index,
+ * because another start is already repairing it. The index only speeds up a lookup, so a failure here is logged and
+ * never stops startup.
  */
 export async function ensureConcurrentIndex(
-  db: Pick<Pool, 'query'>,
+  db: { connect: () => Promise<PoolClient> },
   index: { name: string; columns: string },
   table = 'conversation_generated_invoice_numbers'
 ): Promise<void> {
+  let client: PoolClient | undefined;
   try {
-    const invalid = await db.query(
-      `SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1 AND NOT i.indisvalid`,
-      [index.name]
-    );
-    if (invalid.rows.length) await db.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
-    await db.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ON ${table} ${index.columns}`);
+    client = await db.connect();
+    const lock = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [INDEX_REPAIR_LOCK_KEY]);
+    if (!lock.rows[0]?.locked) {
+      debug('Another start is building indexes; skipping', { index: index.name });
+      return;
+    }
+    try {
+      const invalid = await client.query(
+        `SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1 AND NOT i.indisvalid`,
+        [index.name]
+      );
+      if (invalid.rows.length) await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
+      await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ON ${table} ${index.columns}`);
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [INDEX_REPAIR_LOCK_KEY]).catch((error: unknown) => debug('Could not release the index lock', { error }));
+    }
   } catch (error) {
     debug('Could not build index; the lookup will scan until a later start builds it', { index: index.name, error });
+  } finally {
+    client?.release();
   }
 }
 

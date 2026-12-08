@@ -138,6 +138,7 @@ interface GeneratedInvoiceNumberRow {
   workday_invoice_wid: string | null;
   supplier_wid?: string;
   amount_due?: string | null;
+  same_document?: boolean;
 }
 
 /** A comparable form of the printed amount due ("$1,350.00" and "1350" are the same), or null when unreadable. */
@@ -207,16 +208,17 @@ export async function findLikelyDuplicatesOfGeneratedNumber(
  * number, so Workday's exact-number check cannot link either to the other's draft; the event day links them in both
  * orders, and the document hash links identical files whose numbers came from different AP notes. A row with no
  * recorded Workday invoice counts too, because Workday can accept a draft before the run records it; the caller holds
- * it as unconfirmed. Only rows with the same known amount (or an unknown amount on either side) count.
+ * it as unconfirmed. A match by event day or number needs the same known amount (or an unknown amount on either side);
+ * the same bytes are held whatever amount was read, and are flagged `sameDocument`.
  */
 export async function findGeneratedNumberHoldersAcrossConversations(
   db: DatabaseConnection,
   params: { conversationId: string; supplierWid: string; numbers: string[]; eventLastDay?: string | null; documentHash: string; amountDue?: string | null }
-): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null }>> {
+): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null; sameDocument: boolean }>> {
   const numbers = [...new Set(params.numbers.filter(Boolean))];
   const eventLastDay = params.eventLastDay ?? null;
   const rows = (await db.query(
-    `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
+    `SELECT assigned_number, amount_due, workday_invoice_wid, (document_hash = $3) AS same_document FROM conversation_generated_invoice_numbers
       WHERE supplier_wid = $1
         AND ((document_hash <> $3 AND ((event_last_day IS NULL AND base_number = ANY($2::text[])) OR event_last_day = $4))
           OR (document_hash = $3 AND conversation_id <> $5))`,
@@ -225,10 +227,13 @@ export async function findGeneratedNumberHoldersAcrossConversations(
   const amountDue = generatedNumberAmountKey(params.amountDue);
   return rows
     .filter((row) => {
+      // The same bytes are the same claim whatever amount a later read gave, so only a match by event day or number
+      // needs the amount to rule it out.
+      if (row.same_document === true) return true;
       const heldAmount = generatedNumberAmountKey(row.amount_due);
       return amountDue === null || heldAmount === null || amountDue === heldAmount;
     })
-    .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null }));
+    .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sameDocument: row.same_document === true }));
 }
 
 /**

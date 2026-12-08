@@ -778,6 +778,17 @@ describe('create_invoice', () => {
           expect(slackReason(slack)).toContain('already invoiced under supplier invoice number MORG110626');
         });
 
+        it('holds an identical file whose amount read differently, and says it is the same file', async () => {
+          const { processor, workday, slack, registry } = signedSetup();
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-other-conversation', sameDocument: true }]);
+          workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+          await processor({ data: [request] } as any);
+
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(slackReason(slack)).toContain('is the same file as a claim already invoiced under supplier invoice number MORG110626');
+        });
+
         it('books the signed copy when no draft exists under the event-based number', async () => {
           const { processor, workday } = signedSetup();
 
@@ -1069,6 +1080,33 @@ describe('create_invoice', () => {
         await processor({ data: [request] } as any);
         expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ candidates: ['MORG110626'] }));
         expect(workday.submitNewSupplierInvoice.mock.calls[0][1].suppliersInvoiceNumber).toBe('MORG110626');
+      });
+
+      it('does not say the number uses the chosen date when a retry kept a number reserved from another date', async () => {
+        const { processor, workday, registry } = setup();
+        registry.reserveGeneratedInvoiceNumber.mockResolvedValue({ assignedNumber: 'MORG111026', reused: true, workdayInvoiceWid: null });
+
+        await processor({ data: [request] } as any);
+
+        const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+        expect(submitArgs.suppliersInvoiceNumber).toBe('MORG111026');
+        const notes = submitArgs.buildNotes([]);
+        expect(notes).toContain('Invoice date: 2026-11-06 was set to the last day of the event');
+        expect(notes).toContain('The supplier invoice number MORG111026 was reserved for this document in an earlier run and is kept, so it is not built from 2026-11-06.');
+        expect(notes).not.toContain('The generated supplier invoice number uses this date.');
+      });
+
+      it('still says the number uses the chosen date for a suffixed number built from it', async () => {
+        const { processor, workday, registry } = setup();
+        registry.reserveGeneratedInvoiceNumber.mockResolvedValue({
+          assignedNumber: 'MORG110626-2', reused: false, workdayInvoiceWid: null, clashedNumber: 'MORG110626', clashedAmountDue: '250.00', suffixed: true,
+        });
+
+        await processor({ data: [request] } as any);
+
+        const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+        expect(notes).toContain('The generated supplier invoice number uses this date.');
+        expect(notes).not.toContain('is kept, so it is not built from');
       });
 
       it('says the date was tried, not used, in the Workday note and the Slack post when Workday replaced it', async () => {
