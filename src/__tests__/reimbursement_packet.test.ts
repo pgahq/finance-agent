@@ -30,6 +30,7 @@ import {
   packetDisagreement,
   parseFormAmountToPay,
   readReimbursementPacket,
+  reimbursementEventDay,
   reimbursementCodingLine,
   reimbursementCodingNote,
   reimbursementDescription,
@@ -1606,6 +1607,45 @@ describe('a form whose date is blank but prints the event dates', () => {
       const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
       const decision = await decideReimbursement(db as never, read);
       expect(decision).toMatchObject({ outcome: 'manual_entry', manual: { reason: 'two reads of the packet disagreed on the event dates' } });
+    });
+
+    describe('on a form that has a date', () => {
+      const dated = { formDate: '11/10/2026', eventDatesText: 'NOVEMBER 3-6, 2026' };
+
+      it('still books on the form date when the reads give different event dates, but keeps no event day', async () => {
+        aiResponse.mockReset()
+          .mockResolvedValueOnce(packet(dated))
+          .mockResolvedValueOnce(packet({ ...dated, eventDatesText: 'NOVEMBER 3-9, 2026' }));
+        const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+        const decision = await decideReimbursement(db as never, read);
+        expect(decision).toMatchObject({ outcome: 'apply', reimbursement: { invoiceDate: '2026-11-10', invoiceDateSource: 'form' } });
+        if (decision.outcome !== 'apply') throw new Error('expected apply');
+        expect(decision.reimbursement).not.toHaveProperty('eventLastDay');
+        expect(reimbursementEventDay(decision.reimbursement)).toBeUndefined();
+      });
+
+      it('still books when one read found event dates and the other none, keeping no event day', async () => {
+        aiResponse.mockReset().mockResolvedValueOnce(packet(dated)).mockResolvedValueOnce(packet({ ...dated, eventDatesText: null }));
+        const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+        const decision = await decideReimbursement(db as never, read);
+        expect(decision).toMatchObject({ outcome: 'apply', reimbursement: { invoiceDateSource: 'form' } });
+        if (decision.outcome !== 'apply') throw new Error('expected apply');
+        expect(decision.reimbursement).not.toHaveProperty('eventLastDay');
+      });
+
+      it('keeps the event day when both reads agree on it, in any format', async () => {
+        aiResponse.mockReset().mockResolvedValueOnce(packet(dated)).mockResolvedValueOnce(packet({ ...dated, eventDatesText: 'Nov 3 - 6, 2026' }));
+        const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+        const decision = await decideReimbursement(db as never, read);
+        if (decision.outcome !== 'apply') throw new Error('expected apply');
+        expect(decision.reimbursement).toMatchObject({ invoiceDate: '2026-11-10', eventLastDay: '2026-11-06' });
+        expect(reimbursementEventDay(decision.reimbursement)).toBe('2026-11-06');
+      });
+
+      it('reports the invoice date as the event day when it came from the event', () => {
+        expect(reimbursementEventDay({ invoiceDate: '2026-11-06', invoiceDateSource: 'event_end' })).toBe('2026-11-06');
+        expect(reimbursementEventDay({ invoiceDate: '2026-11-10', invoiceDateSource: 'form' })).toBeUndefined();
+      });
     });
 
     it('book from the first read\'s event dates when both agree', async () => {

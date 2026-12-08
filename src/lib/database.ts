@@ -113,6 +113,12 @@ export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS amount_due VARCHAR(32);
 `;
 
+// The last day of the event a reimbursement claims, so the same claim can be found across conversations whichever date
+// (event end or signature) gave each copy its number.
+export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY = `
+  ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS event_last_day VARCHAR(10);
+`;
+
 export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS contested BOOLEAN NOT NULL DEFAULT FALSE;
 `;
@@ -357,6 +363,7 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
       await pool.query(CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_TABLE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED);
+      await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY);
       await pool.query(CREATE_INVOICE_CLUSTER_PLANS_TABLE);
 
       // Agent invoice scoring: snapshots of each agent write, per-invoice scores, and AP cancel labels

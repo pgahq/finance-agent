@@ -45,7 +45,7 @@ WID, `assigned_number`; `UNIQUE (conversation_id, supplier_wid, document_hash)`;
 `base_number` the first candidate (the invoice-date number), `document_hash`
 SHA-256 of the document, `amount_due` normalized printed amount used to flag a
 suffixed resend, `contested` set on the row of a number a sibling tried to take,
-`workday_invoice_wid`) reserves agent-generated supplier invoice numbers.
+`workday_invoice_wid`, `event_last_day` the ISO last day of the event a reimbursement claims, added by `ADD COLUMN IF NOT EXISTS` and used to find the same claim in other conversations) reserves agent-generated supplier invoice numbers.
 `reserveGeneratedInvoiceNumber` takes ordered candidates (invoice-date number,
 then service-date number) and inserts the first free one, then `-2`, `-3` on
 the last candidate on conflict, so parallel sibling clusters never pick the same

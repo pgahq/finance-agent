@@ -199,21 +199,25 @@ export async function findLikelyDuplicatesOfGeneratedNumber(
 }
 
 /**
- * Invoices already created for this payee under one of `numbers`, in any conversation. A form signed and resent in a
- * new conversation gets a number from its signature date, so Workday's exact-number check cannot link it to the draft
- * the blank copy made under the event-based number; this finds that draft. Only rows with a recorded Workday invoice
- * and the same known amount (or an unknown amount on either side) count.
+ * Invoices already created for this payee in any conversation that could be the same claim: a row whose base number
+ * (the first number tried, kept when the row was suffixed) is one of `numbers`, or whose recorded event last day is
+ * `eventLastDay`. A form signed and resent in a new conversation gets a number from its signature date, and a blank
+ * form resent after a signed one gets the event-based number, so Workday's exact-number check cannot link either to
+ * the other's draft; the event day links them in both orders. Only rows with a recorded Workday invoice and the same
+ * known amount (or an unknown amount on either side) count.
  */
 export async function findGeneratedNumberHoldersAcrossConversations(
   db: DatabaseConnection,
-  params: { supplierWid: string; numbers: string[]; documentHash: string; amountDue?: string | null }
+  params: { supplierWid: string; numbers: string[]; eventLastDay?: string | null; documentHash: string; amountDue?: string | null }
 ): Promise<Array<{ assignedNumber: string; workdayInvoiceWid: string | null }>> {
   const numbers = [...new Set(params.numbers.filter(Boolean))];
-  if (!numbers.length) return [];
+  const eventLastDay = params.eventLastDay ?? null;
+  if (!numbers.length && !eventLastDay) return [];
   const rows = (await db.query(
     `SELECT assigned_number, amount_due, workday_invoice_wid FROM conversation_generated_invoice_numbers
-      WHERE supplier_wid = $1 AND assigned_number = ANY($2::text[]) AND document_hash <> $3 AND workday_invoice_wid IS NOT NULL`,
-    [params.supplierWid, numbers, params.documentHash]
+      WHERE supplier_wid = $1 AND (base_number = ANY($2::text[]) OR event_last_day = $4)
+        AND document_hash <> $3 AND workday_invoice_wid IS NOT NULL`,
+    [params.supplierWid, numbers, params.documentHash, eventLastDay]
   )) as GeneratedInvoiceNumberRow[];
   const amountDue = generatedNumberAmountKey(params.amountDue);
   return rows
@@ -254,9 +258,10 @@ const MAX_GENERATED_NUMBER_SUFFIX = 50;
  */
 export async function reserveGeneratedInvoiceNumber(
   db: DatabaseConnection,
-  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null }
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null }
 ): Promise<GeneratedInvoiceNumberReservation> {
   const { conversationId, supplierWid, documentHash } = params;
+  const eventLastDay = params.eventLastDay ?? null;
   const candidates = [...new Set(params.candidates.filter(Boolean))];
   if (!candidates.length) throw new Error('Could not reserve a supplier invoice number: no candidate number was given');
   const amountDue = generatedNumberAmountKey(params.amountDue);
@@ -303,11 +308,11 @@ export async function reserveGeneratedInvoiceNumber(
   ): Promise<{ reserved: true } | { reserved: false; raced?: GeneratedInvoiceNumberReservation }> => {
     const inserted = (await db.query(
       `INSERT INTO conversation_generated_invoice_numbers
-         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due)
-       VALUES ($1, $2, $3, $4, $5, $6)
+         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT DO NOTHING
        RETURNING assigned_number`,
-      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue]
+      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay]
     )) as GeneratedInvoiceNumberRow[];
     if (inserted.length) return { reserved: true };
     const raced = await findByDocument();

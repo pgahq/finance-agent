@@ -80,6 +80,7 @@ import {
   reimbursementCodingLine,
   reimbursementCodingNote,
   reimbursementNote,
+  reimbursementEventDay,
   invoiceDateWasReplaced,
   reimbursementSlackLines,
 } from './lib/reimbursement_packet.js';
@@ -906,6 +907,9 @@ async function createInvoiceFromCluster(
   }
 }
 
+// Reimbursement claims are taken under this fixed conversation id, so copies of one claim in different conversations contend.
+const REIMBURSEMENT_CLAIM_NAMESPACE = 'reimbursement-claims';
+
 async function markInvoiceClusterDone(
   context: ProcessingContext,
   input: ClusterInvoiceInput,
@@ -1199,12 +1203,14 @@ async function processInvoiceCluster(
     // resend of a blank form has a new date and so a new number. Another document of the same payee with the same
     // amount (or an amount that cannot be compared and a clashing number) is treated as a resend and left to AP.
     const reservationCandidates = [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number));
-    // The number a copy of this claim would have had if it had been sent with the form's date blank.
-    const eventBasedNumber = reimbursement?.eventLastDay
+    // The last day of the event this claim is for, when both reads gave it, and the number a copy sent with the form's
+    // date blank would have had. They link this packet to copies in other conversations that got a different number.
+    const eventDay = reimbursement ? reimbursementEventDay(reimbursement) : undefined;
+    const eventBasedNumber = eventDay
       ? describeSuppliersInvoiceNumber({
         invoiceNumber: result.extractedSuppliersInvoiceNumber,
         accountNumber: result.extractedAccountNumber,
-        invoiceDate: reimbursement.eventLastDay,
+        invoiceDate: eventDay,
         supplierName: supplierNameForInvoiceNumber(
           result.supplier.extractedInformation?.supplierName,
           result.supplier.resolvedSupplier?.supplierName,
@@ -1223,10 +1229,11 @@ async function processInvoiceCluster(
           documentHash: generatedNumberDocumentHash,
           amountDue: result.extractedAmountDue,
         }),
-        ...(eventBasedNumber
+        ...(eventBasedNumber && eventDay
           ? await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
             supplierWid,
             numbers: [eventBasedNumber],
+            eventLastDay: eventDay,
             documentHash: generatedNumberDocumentHash,
             amountDue: result.extractedAmountDue,
           })
@@ -1267,24 +1274,25 @@ async function processInvoiceCluster(
       }, conversationId, intercomAppId));
     };
     // Copies of one claim must not check and reserve at the same time, or each sees nothing and both create a draft,
-    // even under different numbers (the event date and the signature date). The claim is keyed on the payee and amount,
-    // is held until this run ends, and is taken over only after the Lambda timeout.
+    // even under different numbers (the event date and the signature date) and in different conversations. The claim is
+    // keyed on the payee and amount alone, under one namespace for every conversation, is held until this run ends, and
+    // is taken over only after the Lambda timeout.
     if (reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
       const claimToken = randomUUID();
-      const claimKey = `reimbursement-claim:${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
-      if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, claimKey, claimToken))) {
-        debug('Another run holds the claim for this payee and amount in this conversation; skipping', { conversationId, claimKey });
+      const claimKey = `${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
+      if (!(await acquireConversationInvoiceClaim(context.dbConnection, REIMBURSEMENT_CLAIM_NAMESPACE, claimKey, claimToken))) {
+        debug('Another run holds the claim for this payee and amount; skipping', { conversationId, claimKey });
         run.invoiceClaimContended = true;
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
           attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
           ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
           skipped: true,
           inProgressElsewhere: true,
-          skipReason: 'Another run is already processing a reimbursement for this payee and amount in this conversation; skipped to avoid a duplicate. Re-trigger the conversation to check it again.',
+          skipReason: 'Another run is already processing a reimbursement for this payee and amount; skipped to avoid a duplicate. Re-trigger the conversation to check it again.',
         }, conversationId, intercomAppId));
         return;
       }
-      run.invoiceClaim = { conversationId, supplierInvoiceNumber: claimKey, claimToken };
+      run.invoiceClaim = { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: claimKey, claimToken };
     }
     const likelyCopy = await findLikelyCopy();
     if (likelyCopy) {
@@ -1298,6 +1306,7 @@ async function processInvoiceCluster(
         candidates: reservationCandidates,
         documentHash: generatedNumberDocumentHash,
         amountDue: result.extractedAmountDue,
+        eventLastDay: eventDay,
       })
       : undefined;
     // Two copies can both pass the read above before either reserves. Only one gets the number; a copy that was given a

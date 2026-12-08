@@ -439,6 +439,11 @@ export function applyEmailCodingPrecedence(
   return { ...(has(kept) ? { formCoding: kept } : {}), ...(has(overridden) ? { overriddenByEmail: overridden } : {}) };
 }
 
+/** The last day of the event a reimbursement claims, when it is known: the invoice date itself, or the event day a dated form also prints. */
+export function reimbursementEventDay(reimbursement: Pick<AppliedReimbursement, 'invoiceDate' | 'invoiceDateSource' | 'eventLastDay'>): string | undefined {
+  return reimbursement.invoiceDateSource === 'event_end' ? reimbursement.invoiceDate : reimbursement.eventLastDay;
+}
+
 const BLANK_FORM_DATE = 'blank';
 const UNREADABLE_FORM_DATE = 'unreadable';
 
@@ -735,6 +740,8 @@ async function readGatedPacket(
   if (foundByOneRead) debug('Reimbursement packet Supplier ID found by only one read', { first: first.payeeSupplierId, second: second.payeeSupplierId });
   const agreed: ReimbursementRead = {
     ...first,
+    // A dated form keeps its date whatever the event dates say, but event dates the reads do not share never identify a claim.
+    ...(eventDatesState(first) !== eventDatesState(second) ? { eventDatesText: null } : {}),
     payeeSupplierId: mergedPayeeSupplierId(first, second),
     formCoding: mergedFormCoding(first, second),
     ...(foundByOneRead ? { payeeSupplierIdFromOneRead: true } : {}),

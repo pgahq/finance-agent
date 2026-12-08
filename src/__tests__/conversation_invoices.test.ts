@@ -168,6 +168,16 @@ describe('reserveGeneratedInvoiceNumber', () => {
   const candidates = [invoiceDateNumber, serviceDateNumber];
   const hash = (letter: string) => letter.repeat(64);
 
+  it('records the event day, and keeps the first number tried as the base when the row is suffixed', async () => {
+    const { db, query } = generatedNumbersDb();
+    await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['MORG110626'], documentHash: hash('a'), eventLastDay: '2026-11-06' });
+    await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['MORG110626'], documentHash: hash('b'), amountDue: '250.00', eventLastDay: '2026-11-06' });
+    const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO conversation_generated_invoice_numbers'));
+    expect(inserts[0][0]).toContain('event_last_day');
+    expect(inserts[0][1]).toEqual(['123', 'supplier-wid', 'MORG110626', 'MORG110626', hash('a'), null, '2026-11-06']);
+    expect(inserts.at(-1)?.[1]).toEqual(['123', 'supplier-wid', 'MORG110626-2', 'MORG110626', hash('b'), '250.00', '2026-11-06']);
+  });
+
   it('returns the number an earlier run gave the same document without inserting', async () => {
     const { db, query, rows } = generatedNumbersDb();
     rows.push({ ...base, conversation_id: '123', supplier_wid: 'supplier-wid', assigned_number: 'ABCD031126-2', base_number: invoiceDateNumber, document_hash: hash('a'), amount_due: null, contested: false, workday_invoice_wid: 'invoice-wid' });
@@ -526,12 +536,26 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
 
   it('reads any conversation, other documents only, and only rows with a recorded Workday invoice', async () => {
     const { db, query } = mockDb([]);
-    await findGeneratedNumberHoldersAcrossConversations(db, params);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
     const sql = query.mock.calls[0][0];
     expect(sql).not.toContain('conversation_id');
     expect(sql).toContain('workday_invoice_wid IS NOT NULL');
     expect(sql).toContain('document_hash <> $3');
-    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new']);
+    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new', '2026-11-06']);
+  });
+
+  it('matches on the base number, so a draft that took a suffix is found, and on the recorded event day, so a signed draft that came first is found', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
+    const sql = query.mock.calls[0][0];
+    expect(sql).toContain('base_number = ANY($2::text[])');
+    expect(sql).toContain('event_last_day = $4');
+  });
+
+  it('queries with only the event day when there is no number to match', async () => {
+    const { db, query } = mockDb([]);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [], eventLastDay: '2026-11-06' });
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it('finds a draft with the same amount, or one whose amount was not stored', async () => {
@@ -547,7 +571,7 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
     await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([]);
   });
 
-  it('queries nothing without a number', async () => {
+  it('queries nothing without a number or an event day', async () => {
     const { db, query } = mockDb([]);
     await expect(findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [] })).resolves.toEqual([]);
     expect(query).not.toHaveBeenCalled();
