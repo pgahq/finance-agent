@@ -86,10 +86,13 @@ export interface OriginalInvoiceLink {
   suppliersInvoiceNumber?: string;
 }
 
-const SUPIN_PATTERN = /\bSUPIN[-\s]?(\d{4,})\b/gi;
 // Wording that names the original: "original invoice", "against SUPIN-1", "credit for SUPIN-1", "adjusts SUPIN-1". "Apply this
 // credit to SUPIN-1" is not here: the supplier may be offering a place to use the credit, not naming the original.
-const SUPIN_NAMES_ORIGINAL = /\b(?:original(?:\s+invoice)?|invoice\s+being\s+credited|against|credit(?:s|ed|ing)?(?:\s+memo)?\s+(?:(?:was|is|were)\s+)?(?:for|on)|(?:adjust(?:s|ment|ing)?|appl(?:y|ies|ied|ying))\s+(?:to|for|against))\b/i;
+const NAMES_ORIGINAL = '(?:original(?:\\s+invoice)?|invoice\\s+being\\s+credited|against(?:\\s+invoice)?|credit(?:s|ed|ing)?(?:\\s+memo)?\\s+(?:(?:was|is|were)\\s+)?(?:for|on)(?:\\s+invoice)?|(?:adjust(?:s|ment|ing)?|appl(?:y|ies|ied|ying))\\s+(?:to|for|against)(?:\\s+invoice)?)';
+// The id has to follow the naming wording directly, so an id the sentence rules out ("not SUPIN-2") is not read.
+const SUPIN_AFTER_NAMING = new RegExp(`\\b${NAMES_ORIGINAL}\\s*(?:(?:is|was)\\s+)?(?:no\\.?|number|#)?\\s*[:#-]?\\s*SUPIN[-\\s]?(\\d{4,})\\b`, 'gi');
+const SUPIN_BEFORE_NAMING = /\bSUPIN[-\s]?(\d{4,})\s+(?:is|was)\s+(?:the\s+)?(?:original(?:\s+invoice)?|invoice\s+being\s+credited)\b/gi;
+const NEGATION = /\b(?:not|never|unrelated|ignore|excluding|except)\b|n't\b/i;
 const OFFER_CONTEXT = /\b(?:can|could|would|may|might|offer(?:s|ed|ing)?|option|instead|alternatively|rather|happy|unless|if)\b/i;
 const BARE_SUPIN = /^\W*SUPIN[-\s]?\d{4,}\W*$/i;
 const CODING_CONTEXT = /\b(?:cod(?:e|ed|es|ing)|worktags?|cost\s*cent(?:er|re)|spend\s*categor(?:y|ies)|line\s*of\s*business)\b/i;
@@ -127,17 +130,23 @@ export function findOriginalInvoiceCandidates(
   for (const text of texts) {
     if (!text) continue;
     for (const sentence of text.split(SENTENCE_BREAK)) {
-      if (!sentence.trim()) continue;
-      const offer = OFFER_CONTEXT.test(sentence);
-      const bareId = options.anySupin === true && BARE_SUPIN.test(sentence);
-      if ((bareId || (SUPIN_NAMES_ORIGINAL.test(sentence) && !offer)) && !CODING_CONTEXT.test(sentence)) {
-        for (const match of sentence.matchAll(SUPIN_PATTERN)) {
-          const value = normalizeSupin(match[1]);
-          if (!exclude.some(own => sameToken(own, value))) add({ kind: 'supin', value });
+      if (!sentence.trim() || OFFER_CONTEXT.test(sentence)) continue;
+      const addSupin = (digits: string) => {
+        const value = normalizeSupin(digits);
+        if (!exclude.some(own => sameToken(own, value))) add({ kind: 'supin', value });
+      };
+      // Only what follows the naming wording is read, and not after a negation ("this is not the original invoice SUPIN-2").
+      const ruledOut = (match: RegExpMatchArray) => NEGATION.test(sentence.slice(0, match.index));
+      if (!CODING_CONTEXT.test(sentence)) {
+        if (options.anySupin === true) {
+          const bare = sentence.match(BARE_SUPIN);
+          if (bare) addSupin(bare[0].replace(/\D/g, ''));
         }
+        for (const match of sentence.matchAll(SUPIN_AFTER_NAMING)) if (!ruledOut(match)) addSupin(match[1]);
+        for (const match of sentence.matchAll(SUPIN_BEFORE_NAMING)) if (!ruledOut(match)) addSupin(match[1]);
       }
-      if (offer) continue;
       for (const match of sentence.matchAll(INVOICE_REFERENCE_PHRASE)) {
+        if (ruledOut(match)) continue;
         const value = match[1].replace(/[-_/.]+$/, '');
         if (!/\d/.test(value) || /^SUPIN/i.test(value)) continue;
         if (exclude.some(own => sameToken(own, value))) continue;

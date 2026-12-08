@@ -2167,19 +2167,14 @@ async function processInvoiceCluster(
       : undefined;
     let replacedInvoice: ConversationSupplierInvoice | undefined;
 
-    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is. A scan
-    // that does not read as a credit memo still takes the guard when the registry holds a credit adjustment under its number.
-    let savedCreditAdjustment = false;
-    if (!clusteringEnabled && !creditMemo.isCreditMemo && conversationId && registryNumber) {
-      try {
-        savedCreditAdjustment = (await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber))
-          ?.documentKind === 'credit_adjustment';
-      } catch (error) {
-        debug('Could not read the conversation invoice registry for a saved credit adjustment:', error);
-      }
-    }
-    const registryActive = (clusteringEnabled || creditMemo.isCreditMemo || savedCreditAdjustment) && conversationId && registryNumber;
-    if (registryActive) {
+    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is. With
+    // clustering off, a scan that does not read as a credit memo takes the claim too, because the registry may hold a
+    // credit adjustment under its number and a concurrent credit run must not book beside it; it then reads the registry
+    // (a failed read stops the run) and carries on as a plain per-file invoice unless that row is a credit adjustment.
+    const legacyDocument = !clusteringEnabled && !creditMemo.isCreditMemo;
+    const registryActive = Boolean(conversationId && registryNumber);
+    let legacyPath = false;
+    if (registryActive && conversationId && registryNumber) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
       if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken))) {
@@ -2194,7 +2189,9 @@ async function processInvoiceCluster(
         return;
       }
       run.invoiceClaim = { conversationId, supplierInvoiceNumber: registryNumber, claimToken };
-      const existing = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
+      const savedRow = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
+      legacyPath = legacyDocument && savedRow?.documentKind !== 'credit_adjustment';
+      const existing = legacyPath ? undefined : savedRow;
       const registeredSupplierWID = isRealSupplier(existing?.supplierWid) ? existing.supplierWid : undefined;
       const supplierChanged = Boolean(
         registeredSupplierWID && resolvedSupplierWID && registeredSupplierWID !== resolvedSupplierWID
@@ -2448,7 +2445,7 @@ async function processInvoiceCluster(
     const replacedInvoiceLabel = replacedInvoice
       ? replacedInvoice.workdayInvoiceNumber ?? replacedInvoice.workdayInvoiceWid
       : undefined;
-    const trackResends = Boolean(registryActive);
+    const trackResends = registryActive && !legacyPath;
     const createCurrency = await decideCurrency(submitSupplierWID, false);
     const createOutcome = await submitNewSupplierInvoice(context, {
       supplierWID: submitSupplierWID,

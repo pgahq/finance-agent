@@ -111,6 +111,16 @@ describe('findOriginalInvoiceCandidates', () => {
     expect(findOriginalInvoiceCandidates(['Happy to apply it to invoice 88466 or the next one.'])).toEqual([]);
   });
 
+  it('reads only the id the sentence names as the original, never one it rules out', () => {
+    expect(findOriginalInvoiceCandidates(['SUPIN-400002 is not the original invoice.'], [], { anySupin: true })).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['This is not the original invoice SUPIN-400002.'])).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['This is not the original invoice 88466.'])).toEqual([]);
+    expect(findOriginalInvoiceCandidates(['The original is SUPIN-400001, not SUPIN-400002.']))
+      .toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+    expect(findOriginalInvoiceCandidates(['SUPIN-400001 is the original invoice, see also SUPIN-400002.']))
+      .toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+  });
+
   it('counts an AP line that is only the SUPIN, and prose that names it as the original', () => {
     expect(findOriginalInvoiceCandidates(['Please book this.\nSUPIN-400001'], [], { anySupin: true })).toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
     expect(findOriginalInvoiceCandidates(['SUPIN-400001.'], [], { anySupin: true })).toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
