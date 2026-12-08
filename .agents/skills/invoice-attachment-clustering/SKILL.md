@@ -261,7 +261,13 @@ invoice number, and concurrent double-fires.
   is not a credit memo still takes the claim and reads the registry before it
   decides (a failed read stops the run; the claim is released at the end); a
   saved credit adjustment under its number puts it on the credit path, and
-  otherwise the run is a plain per-file invoice that writes no registry row. A canceled credit adjustment is
+  otherwise the run is a plain per-file invoice that is never updated by a
+  resend. Because the claim key has no supplier, a per-file run that finds the
+  claim held waits (2s polls, up to 120s) rather than skipping, since per-file
+  events are never retried; past that it fails with a Slack error and creates
+  nothing. The created invoice is recorded in the registry (kind `invoice`), so
+  a later run that reads the same document as a credit memo finds it and skips
+  with manual review instead of booking an adjustment beside it. A canceled credit adjustment is
   replaced only by a file known to be newer than the saved watermark (the
   per-file request carries `receivedAt`); an unknown date or watermark never
   revives it. The

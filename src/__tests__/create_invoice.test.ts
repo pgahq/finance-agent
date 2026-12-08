@@ -6963,7 +6963,7 @@ describe('create_invoice', () => {
       expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(2);
       expect(workday.submitNewSupplierInvoice.mock.calls.map((call: any[]) => call[1].attachments[0].fileName))
         .toEqual(['invoice.pdf', 'support.pdf']);
-      expect(registry.upsertConversationSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.upsertConversationSupplierInvoice).toHaveBeenCalledTimes(2);
       expect(registry.releaseConversationInvoiceClaim).toHaveBeenCalledTimes(2);
     });
 
@@ -7431,7 +7431,7 @@ describe('create_invoice', () => {
       );
     });
 
-    it('creates the per-PDF invoice as usual without touching the registry when the flag is shadow', async () => {
+    it('creates the per-PDF invoice as usual, recording it for the credit check only, when the flag is shadow', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines, clustering, registry, loadEnv } = freshRequire();
       loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'shadow' });
       invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
@@ -7444,7 +7444,7 @@ describe('create_invoice', () => {
       expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
       expect(clustering.parseAndClusterInvoiceAttachments).not.toHaveBeenCalled();
       expect(registry.releaseConversationInvoiceClaim).toHaveBeenCalledTimes(1);
-      expect(registry.upsertConversationSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.upsertConversationSupplierInvoice).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -7910,19 +7910,7 @@ describe('create_invoice', () => {
           expect(modules.registry.releaseConversationInvoiceClaim).toHaveBeenCalled();
         });
 
-        it('takes the claim before it decides, so a run that lost the claim books nothing', async () => {
-          const modules = creditRequire();
-          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
-          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
-          modules.registry.acquireConversationInvoiceClaim.mockResolvedValue(false);
-
-          await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
-
-          expect(modules.registry.getConversationSupplierInvoice).not.toHaveBeenCalled();
-          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
-        });
-
-        it('books a plain per-file invoice, with no registry row, when the registry holds nothing for the number', async () => {
+        it('books a plain per-file invoice, and records it, when the registry holds nothing for the number', async () => {
           const modules = creditRequire();
           modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
           modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
@@ -7931,7 +7919,68 @@ describe('create_invoice', () => {
           await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
 
           expect(modules.workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
-          expect(modules.registry.upsertConversationSupplierInvoice).not.toHaveBeenCalled();
+          expect(modules.registry.upsertConversationSupplierInvoice).toHaveBeenCalledTimes(1);
+          expect(modules.registry.upsertConversationSupplierInvoice.mock.calls[0][1].documentKind).toBeUndefined();
+        });
+
+        it('records a plain per-file create, so a later run that reads the document as a credit finds it and does not book beside it', async () => {
+          const rows: Record<string, any>[] = [];
+          const first = creditRequire();
+          first.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+          first.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+          first.registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+          first.registry.upsertConversationSupplierInvoice.mockImplementation(async (_db: unknown, row: Record<string, any>) => { rows.push(row); });
+          first.workday.submitNewSupplierInvoice.mockResolvedValue({ success: true, invoiceWID: 'a'.repeat(32), invoiceNumber: 'SUPIN-400011', appliedFallbacks: [] });
+          await first.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
+          expect(rows).toHaveLength(1);
+
+          const second = creditRequire();
+          second.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          second.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          second.registry.getConversationSupplierInvoice.mockResolvedValue({ ...registered(), ...rows[0], documentKind: rows[0].documentKind ?? 'invoice' });
+          second.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+          await second.processor({ data: [{ ...attachmentRequest('new-invoices/req-credit/credit.pdf', 'credit_memo_CM-20417.pdf'), conversationId: '1234567890' }] } as any);
+
+          expect(second.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+        });
+
+        it('waits for a run on another supplier that holds the claim for the same number, then books its own invoice', async () => {
+          jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+          try {
+            const modules = creditRequire();
+            modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+            modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+            modules.registry.acquireConversationInvoiceClaim.mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true);
+            modules.registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+
+            const processing = modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
+            await jest.advanceTimersByTimeAsync(10_000);
+            await processing;
+
+            expect(modules.registry.acquireConversationInvoiceClaim).toHaveBeenCalledTimes(3);
+            expect(modules.workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+
+        it('fails loudly, creating nothing, when the claim stays held past the wait', async () => {
+          jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+          try {
+            const modules = creditRequire();
+            modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+            modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+            modules.registry.acquireConversationInvoiceClaim.mockResolvedValue(false);
+
+            const processing = modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
+            const outcome = expect(processing).rejects.toThrow('re-trigger the conversation');
+            await jest.advanceTimersByTimeAsync(130_000);
+            await outcome;
+
+            expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          } finally {
+            jest.useRealTimers();
+          }
         });
 
         it('does not book a regular invoice beside a saved credit adjustment when the scan fails credit detection', async () => {

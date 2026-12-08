@@ -944,6 +944,9 @@ async function supplierDocumentIsLive(context: ProcessingContext, workdayId: str
   return adjustment.found && !adjustment.isCanceled;
 }
 
+const LEGACY_CLAIM_WAIT_MS = 120_000;
+const LEGACY_CLAIM_POLL_MS = 2_000;
+
 // A slow search must leave time to book the credit unlinked within the Lambda timeout.
 const ORIGINAL_INVOICE_LOOKUP_TIMEOUT_MS = 20_000;
 
@@ -2177,7 +2180,21 @@ async function processInvoiceCluster(
     if (registryActive && conversationId && registryNumber) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
-      if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken))) {
+      let claimed = await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken);
+      if (!claimed && legacyDocument) {
+        // The claim key has no supplier, so a per-file run for another supplier's invoice with this number can hold it.
+        // That run is not a duplicate of this one, and a per-file event is never retried, so wait for it instead of skipping.
+        const deadline = Date.now() + LEGACY_CLAIM_WAIT_MS;
+        while (!claimed && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, LEGACY_CLAIM_POLL_MS));
+          await throwIfDeadlineReached(abortSignal);
+          claimed = await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken);
+        }
+        if (!claimed) {
+          throw new Error(`Another run still held the claim for supplier invoice ${registryNumber} after ${LEGACY_CLAIM_WAIT_MS / 1000}s, so nothing was created; re-trigger the conversation.`);
+        }
+      }
+      if (!claimed) {
         debug('Another run holds the claim for this conversation invoice; skipping', { conversationId, registryNumber });
         run.invoiceClaimContended = true;
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
@@ -2445,7 +2462,9 @@ async function processInvoiceCluster(
     const replacedInvoiceLabel = replacedInvoice
       ? replacedInvoice.workdayInvoiceNumber ?? replacedInvoice.workdayInvoiceWid
       : undefined;
-    const trackResends = registryActive && !legacyPath;
+    // A plain per-file create is recorded too, so a later run that reads the same document as a credit finds it; the
+    // registry row never drives an update for it (a legacy document reads no existing row).
+    const trackResends = registryActive;
     const createCurrency = await decideCurrency(submitSupplierWID, false);
     const createOutcome = await submitNewSupplierInvoice(context, {
       supplierWID: submitSupplierWID,
