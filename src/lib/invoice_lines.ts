@@ -2771,7 +2771,11 @@ export async function buildFinalInvoiceLines(
 
 // A PO line's own events. Split-row worktags stay on their split and are never offered for the whole row.
 function poEventReferenceIds(line: ParsedPoLineWorktags): string[] {
-  return eventReferenceIdsFromWorktags(allWorktagsForPoLine(line));
+  // Split tags are merged into worktagsReference, so a PO line with splits is read from its line-level tags only,
+  // even when there are none.
+  return eventReferenceIdsFromWorktags(
+    line.splitLineData.length > 0 ? line.lineLevelWorktagsReference ?? [] : allWorktagsForPoLine(line)
+  );
 }
 
 // A row code matched to a PO service line is linked to it whatever the merge returned, and takes that line's coding.

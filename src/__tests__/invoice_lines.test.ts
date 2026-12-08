@@ -823,6 +823,24 @@ describe('buildFinalInvoiceLines', () => {
       expect(result.unresolvedEventNames).toEqual(['2026-Demo_First']);
     });
 
+    it('does not offer a split event when the PO line has no line-level tags', async () => {
+      mockGetAiResponse.mockResolvedValue(mergedLine('2026-Demo_Split'));
+
+      const result = await buildFinalInvoiceLines(
+        extracted,
+        [poLine({
+          lineLevelWorktagsReference: [],
+          worktagsReference: [makeWorktag('Organization_Reference_ID', '2026-Demo_Split')],
+          splitLineData: [{ extendedAmount: 100, worktagReference: [makeWorktag('Organization_Reference_ID', '2026-Demo_Split')] }] as any,
+        } as any)],
+        undefined,
+        {}
+      );
+
+      expect(result.lines[0].eventId).toBeNull();
+      expect(result.unresolvedEventNames).toEqual(['2026-Demo_Split']);
+    });
+
     it('submits the PO exact value when the model changes its case', async () => {
       mockGetAiResponse.mockResolvedValue(mergedLine('2026-demo_open'));
 

@@ -6241,6 +6241,7 @@ describe('Workday utilities', () => {
         const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
 
         const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-split-event', 'event' as const], ['event-fictional_split', 'event' as const]]),
           finalLines: [{
             lineOrder: 1,
             description: 'Staging',
@@ -6274,6 +6275,19 @@ describe('Workday utilities', () => {
           }] as any,
         })).rejects.toBeDefined();
         expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('Building Services'))).toBe(true);
+      });
+
+      it('does not take a fault that names an uncached venue for an event', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('VENU-Corporate'), null);
+        });
+        const venue = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'VENU-Corporate' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          finalLines: [{ lineOrder: 1, description: 'Staging', quantity: 1, unitCost: 100, poPassthroughWorktagsReference: [venue] }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('VENU-Corporate'))).toBe(true);
       });
 
       it('leaves an uncached pass-through organization tag alone when no rejected event is named', async () => {
@@ -6333,7 +6347,7 @@ describe('Workday utilities', () => {
         expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
       });
 
-      it('retries without an event that only a PO split carries', async () => {
+      it('retries without an event that only a PO split carries when the cache knows it is an event', async () => {
         const mockClient = mockSoapClient();
         const captured: any[] = [];
         mockClient.Submit_Supplier_Invoice
@@ -6351,6 +6365,7 @@ describe('Workday utilities', () => {
         const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
 
         const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['event-fictional_split', 'event' as const]]),
           finalLines: [{
             lineOrder: 1,
             description: 'Staging',

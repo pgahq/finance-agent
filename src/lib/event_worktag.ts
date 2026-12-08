@@ -87,5 +87,5 @@ export function formatEventRejectedNotes(
   if (rejectedValues?.length) {
     return `\n\nEvent not applied: Workday did not accept the event${named} on this invoice, so it was left off the lines that carried it. Add the event in Workday if this invoice needs one.`;
   }
-  return `\n\nEvent not applied: Workday did not accept the event${named} on this invoice, so it was created without an event. Add the event in Workday if this invoice needs one.`;
+  return `\n\nEvent not applied: Workday did not accept the event${named} on this invoice, so the event coding the agent could identify was left off. Check the lines in Workday and add the event if this invoice needs one.`;
 }

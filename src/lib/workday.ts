@@ -1333,7 +1333,12 @@ function eventContext(options: buildSubmitInvoiceDataOptions, line: { costCenter
   };
 }
 
-function submittedEventValues(options: buildSubmitInvoiceDataOptions, knownOnly = false): Map<string, SubmittedEvent> {
+/**
+ * The events the payload sends: the line's own event, plus pass-through and split tags the cache knows are events.
+ * An uncached organization tag is never assumed to be an event, so a fault that names a venue is left to the
+ * existing fault handling.
+ */
+function submittedEventValues(options: buildSubmitInvoiceDataOptions): Map<string, SubmittedEvent> {
   const events = new Map<string, SubmittedEvent>();
   const add = (kind: SubmittedEventKind, value: unknown) => {
     const trimmed = typeof value === 'string' ? value.trim() : '';
@@ -1342,7 +1347,7 @@ function submittedEventValues(options: buildSubmitInvoiceDataOptions, knownOnly 
     if (!events.has(submittedEventKey(event))) events.set(submittedEventKey(event), event);
   };
   for (const line of options.finalLines ?? []) {
-    const addWorktags = (worktags: any[] | undefined) => eventWorktagIds(worktags ?? [], eventContext(options, line), { knownOnly }).forEach(id => add(eventKindOf(id.type), id.value));
+    const addWorktags = (worktags: any[] | undefined) => eventWorktagIds(worktags ?? [], eventContext(options, line), { knownOnly: true }).forEach(id => add(eventKindOf(id.type), id.value));
     // Only the value that is sent: a WID wins over the reference ID.
     if (line.eventWid) add('WID', line.eventWid);
     else add('REF', line.eventId);
@@ -1995,8 +2000,7 @@ function buildSubmitInvoiceData(options: buildSubmitInvoiceDataOptions, diagnost
 
   const mappedMerchandiseFinalLines = merchandiseFinalLines.map(line => {
     const rejectedEvents = omitEventWorktag
-      // With no rejected event named, only line events and cached events go: an uncached venue is not guessed at.
-      ? (options.rejectedEvents?.length ? new Map(options.rejectedEvents.map(event => [submittedEventKey(event), event])) : submittedEventValues(options, true))
+      ? (options.rejectedEvents?.length ? new Map(options.rejectedEvents.map(event => [submittedEventKey(event), event])) : submittedEventValues(options))
       : new Map<string, SubmittedEvent>();
     const poPassthrough = omitPoPassthroughWorktags ? undefined : withoutSubmittedEvents(line.poPassthroughWorktagsReference, rejectedEvents, eventContext(options, line));
     const poSplits = rejectedEvents.size > 0
