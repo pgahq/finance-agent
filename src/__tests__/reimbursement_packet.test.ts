@@ -1642,6 +1642,17 @@ describe('a form whose date is blank but prints the event dates', () => {
         expect(reimbursementEventDay(decision.reimbursement)).toBe('2026-11-06');
       });
 
+      it('keeps the event day when the form is dated on the last day of the event, since a copy signed on another day holds a different number', async () => {
+        aiResponse.mockReset()
+          .mockResolvedValueOnce(packet({ formDate: '11/06/2026', eventDatesText: 'NOVEMBER 3-6, 2026' }))
+          .mockResolvedValueOnce(packet({ formDate: '11/06/2026', eventDatesText: 'Nov 3 - 6, 2026' }));
+        const read = await readReimbursementPacket(attachments, { subject: 'Reimbursement' } as never);
+        const decision = await decideReimbursement(db as never, read);
+        if (decision.outcome !== 'apply') throw new Error('expected apply');
+        expect(decision.reimbursement).toMatchObject({ invoiceDate: '2026-11-06', invoiceDateSource: 'form', eventLastDay: '2026-11-06' });
+        expect(reimbursementEventDay(decision.reimbursement)).toBe('2026-11-06');
+      });
+
       it('reports the invoice date as the event day when it came from the event', () => {
         expect(reimbursementEventDay({ invoiceDate: '2026-11-06', invoiceDateSource: 'event_end' })).toBe('2026-11-06');
         expect(reimbursementEventDay({ invoiceDate: '2026-11-10', invoiceDateSource: 'form' })).toBeUndefined();

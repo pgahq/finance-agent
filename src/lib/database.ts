@@ -119,6 +119,14 @@ export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS event_last_day VARCHAR(10);
 `;
 
+// The cross-conversation duplicate lookup filters by supplier and then by base number, event day or document hash; the
+// table's own keys all start with the conversation, so these keep that lookup off a full scan as the table grows.
+export const CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_base ON conversation_generated_invoice_numbers (supplier_wid, base_number);`,
+  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_event_day ON conversation_generated_invoice_numbers (supplier_wid, event_last_day);`,
+  `CREATE INDEX IF NOT EXISTS idx_generated_invoice_numbers_supplier_document ON conversation_generated_invoice_numbers (supplier_wid, document_hash);`,
+];
+
 export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS contested BOOLEAN NOT NULL DEFAULT FALSE;
 `;
@@ -364,6 +372,9 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY);
+      for (const indexSql of CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES) {
+        await pool.query(indexSql);
+      }
       await pool.query(CREATE_INVOICE_CLUSTER_PLANS_TABLE);
 
       // Agent invoice scoring: snapshots of each agent write, per-invoice scores, and AP cancel labels

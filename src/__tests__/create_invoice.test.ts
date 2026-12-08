@@ -671,7 +671,7 @@ describe('create_invoice', () => {
         await processor({ data: [request] } as any);
 
         expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
-        expect(slackReason(slack)).toContain('held by another run in this conversation under supplier invoice number MORG110626, with no Workday invoice recorded for it yet');
+        expect(slackReason(slack)).toContain('held by another run under supplier invoice number MORG110626, with no Workday invoice recorded for it yet');
         expect(slackReason(slack)).not.toContain('already invoiced');
       });
 
@@ -796,13 +796,14 @@ describe('create_invoice', () => {
           expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
         });
 
-        it('looks across conversations with no event day for a form that names no event', async () => {
+        it('still looks across conversations, with no event day, for a form that names no event', async () => {
           const { processor, registry, reimbursementPacket } = setup();
           reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form' } });
 
           await processor({ data: [request] } as any);
 
-          expect(registry.findGeneratedNumberHoldersAcrossConversations).not.toHaveBeenCalled();
+          expect(registry.findGeneratedNumberHoldersAcrossConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ numbers: [] }));
+          expect(registry.findGeneratedNumberHoldersAcrossConversations.mock.calls[0][1].eventLastDay).toBeUndefined();
         });
 
         it('stores the event day with the reservation, so a copy that comes later can find this one', async () => {
@@ -892,16 +893,9 @@ describe('create_invoice', () => {
           }));
         });
 
-        it.each([
-          ['one conversation', '1234567890', '1234567890'],
-          ['two conversations', '1234567890', '9876543210'],
-        ])('creates one draft when a blank copy and a signed copy, which get different numbers, run together in %s', async (_name, firstConversation, secondConversation) => {
+        const runTogether = async (copies: any[], conversations: string[]) => {
           const { processor, workday, registry, reimbursementPacket, invoiceEnrichment } = setup();
           const later = () => new Promise<void>((resolve) => setImmediate(resolve));
-          const copies = [
-            { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: 'NOVEMBER 3-6, 2026' },
-            { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form', eventLastDay: '2026-11-06' },
-          ];
           let decided = 0;
           reimbursementPacket.decideReimbursement.mockImplementation(async () => ({ outcome: 'apply', reimbursement: copies[decided++] }));
           invoiceEnrichment.enrichInvoiceFromAttachments.mockImplementation(async (...args: any[]) => ({
@@ -933,13 +927,101 @@ describe('create_invoice', () => {
             return { workdayInvoiceWid: 'wid-created', appliedFallbacks: [] };
           });
 
-          await Promise.all([
-            processor({ data: [{ ...request, conversationId: firstConversation }] } as any),
-            processor({ data: [{ ...request, conversationId: secondConversation }] } as any),
-          ]);
+          await Promise.all(conversations.map((conversationId) => processor({ data: [{ ...request, conversationId }] } as any)));
+          return { workday, held };
+        };
+        const blankCopy = { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'event_end', eventDatesText: 'NOVEMBER 3-6, 2026' };
+        const signedCopy = { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'form', eventLastDay: '2026-11-06' };
+
+        it.each([
+          ['one conversation', ['1234567890', '1234567890']],
+          ['two conversations', ['1234567890', '9876543210']],
+        ])('creates one draft when a blank copy and a signed copy, which get different numbers, run together in %s', async (_name, conversations) => {
+          const { workday, held } = await runTogether([blankCopy, signedCopy], conversations);
 
           expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
           expect(held.size).toBe(0);
+        });
+
+        it('creates both drafts when two separate events of one payee and amount run together in two conversations', async () => {
+          const laterEvent = { ...reimbursement, invoiceDate: '2026-12-03', invoiceDateSource: 'event_end', eventDatesText: 'DECEMBER 1-3, 2026' };
+          const { workday, held } = await runTogether([blankCopy, laterEvent], ['1234567890', '9876543210']);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(2);
+          expect(held.size).toBe(0);
+        });
+
+        it('creates one draft when two packets with no event day, whose notes gave different dates, run together in two conversations', async () => {
+          const noteDated = (invoiceDate: string) => ({ ...reimbursement, invoiceDate, invoiceDateSource: 'ap_note' });
+          const { workday } = await runTogether([noteDated('2026-11-06'), noteDated('2026-11-10')], ['1234567890', '9876543210']);
+
+          expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      describe('a packet the cross-conversation lookup cannot tie to an event', () => {
+        it('stops identical bytes already held by another conversation under a number from a different AP note date', async () => {
+          const { processor, workday, slack, registry, reimbursementPacket, invoiceEnrichment } = setup();
+          reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: { ...reimbursement, invoiceDate: '2026-11-10', invoiceDateSource: 'ap_note' } });
+          invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-10' });
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG110626', workdayInvoiceWid: 'wid-other' }]);
+          workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.findGeneratedNumberHoldersAcrossConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+            conversationId: '1234567890',
+            numbers: [],
+            documentHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+          }));
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(slackReason(slack)).toContain('already invoiced under supplier invoice number MORG110626');
+        });
+
+        it('holds a reservation with no Workday invoice recorded in another conversation, as when Workday accepted a draft but the registry write failed', async () => {
+          const { processor, workday, slack, registry } = setup();
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG111026', workdayInvoiceWid: null }]);
+
+          await processor({ data: [request] } as any);
+
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+          expect(slackReason(slack)).toContain('held by another run under supplier invoice number MORG111026, with no Workday invoice recorded for it yet');
+          expect(slackReason(slack)).toContain('Workday may have accepted its draft before it was recorded');
+        });
+      });
+
+      describe('a form dated on the last day of the event', () => {
+        const datedOnEventEnd = { ...reimbursement, invoiceDate: '2026-11-06', invoiceDateSource: 'form', eventLastDay: '2026-11-06' };
+
+        it('still looks for a copy signed on another day, which holds a different number', async () => {
+          const { processor, workday, slack, registry, reimbursementPacket, invoiceEnrichment } = setup();
+          reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: datedOnEventEnd });
+          invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-06' });
+          registry.findGeneratedNumberHoldersAcrossConversations.mockResolvedValue([{ assignedNumber: 'MORG111026', workdayInvoiceWid: 'wid-signed' }]);
+          workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.findGeneratedNumberHoldersAcrossConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+            numbers: ['MORG110626'],
+            eventLastDay: '2026-11-06',
+          }));
+          expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          expect(slackReason(slack)).toContain('MORG111026');
+        });
+
+        it('stores the event day, so a copy signed on another day finds it later', async () => {
+          const { processor, registry, reimbursementPacket, invoiceEnrichment } = setup();
+          reimbursementPacket.decideReimbursement.mockResolvedValue({ outcome: 'apply', reimbursement: datedOnEventEnd });
+          invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...payeeEnrichment, extractedInvoiceDate: '2026-11-06' });
+
+          await processor({ data: [request] } as any);
+
+          expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+            candidates: ['MORG110626'],
+            eventLastDay: '2026-11-06',
+          }));
         });
       });
 

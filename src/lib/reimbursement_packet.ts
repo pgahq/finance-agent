@@ -112,7 +112,8 @@ export interface AppliedReimbursement {
   /** The event dates as printed, kept (cleaned) when the invoice date came from them, so the note can quote them. */
   eventDatesText?: string;
   /**
-   * The last day of the event, kept when the form's own date was used and the form also prints readable event dates.
+   * The last day of the event, kept when the form's own date was used and the form also prints readable event dates
+   * (even when that is the form's own date: a copy signed on another day holds a different number).
    * The same claim first sent blank was numbered from this day, so it is the number to look for before creating a draft.
    */
   eventLastDay?: string;
@@ -954,7 +955,7 @@ function resolveInvoiceDate(
   const formDate = formDateOf(packet);
   if (formDate) {
     const eventLastDay = eventLastDayOf(packet.eventDatesText);
-    return { date: formDate, source: 'form', ...(eventLastDay && eventLastDay !== formDate ? { eventLastDay } : {}) };
+    return { date: formDate, source: 'form', ...(eventLastDay ? { eventLastDay } : {}) };
   }
   if (!isBlank(packet.formDate)) {
     return { failure: 'the reimbursement form prints no readable date, so the invoice would have no number to stop a duplicate' };

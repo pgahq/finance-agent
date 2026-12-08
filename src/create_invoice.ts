@@ -846,6 +846,7 @@ interface ClusterInvoiceInput {
 /** Set while processing a cluster so the wrapper can finish the plan row and release the invoice claim. */
 interface ClusterRunState {
   invoiceClaim?: { conversationId: string; supplierInvoiceNumber: string; claimToken: string };
+  extraInvoiceClaims?: Array<{ conversationId: string; supplierInvoiceNumber: string; claimToken: string }>;
   /** Another run held the invoice claim, so this run did no Workday or registry work. */
   invoiceClaimContended?: boolean;
   workdayInvoiceWid?: string;
@@ -899,8 +900,8 @@ async function createInvoiceFromCluster(
     }
     throw error;
   } finally {
-    const claim = run.invoiceClaim;
-    if (claim) {
+    for (const claim of [run.invoiceClaim, ...(run.extraInvoiceClaims ?? [])]) {
+      if (!claim) continue;
       await releaseConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken)
         .catch((error: unknown) => debug('Failed to release conversation invoice claim', { ...claim, error }));
     }
@@ -1229,15 +1230,14 @@ async function processInvoiceCluster(
           documentHash: generatedNumberDocumentHash,
           amountDue: result.extractedAmountDue,
         }),
-        ...(eventBasedNumber && eventDay
-          ? await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
-            supplierWid,
-            numbers: [eventBasedNumber],
-            eventLastDay: eventDay,
-            documentHash: generatedNumberDocumentHash,
-            amountDue: result.extractedAmountDue,
-          })
-          : []),
+        ...await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
+          conversationId,
+          supplierWid,
+          numbers: eventBasedNumber ? [eventBasedNumber] : [],
+          eventLastDay: eventDay,
+          documentHash: generatedNumberDocumentHash,
+          amountDue: result.extractedAmountDue,
+        }),
       ];
       let unconfirmed: LikelyCopy | undefined;
       let missing: LikelyCopy | undefined;
@@ -1262,7 +1262,7 @@ async function processInvoiceCluster(
         ? `already invoiced under supplier invoice number ${copy.assignedNumber}`
         : copy.status === 'missing'
           ? `recorded under supplier invoice number ${copy.assignedNumber} with a Workday invoice that Workday did not return when looked up (it may have been deleted, or the lookup may have failed)`
-          : `held by another run in this conversation under supplier invoice number ${copy.assignedNumber}, with no Workday invoice recorded for it yet (that run may still be working or may have failed)`;
+          : `held by another run under supplier invoice number ${copy.assignedNumber}, with no Workday invoice recorded for it yet (that run may still be working, may have failed, or Workday may have accepted its draft before it was recorded)`;
       await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
         attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
         ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
@@ -1274,14 +1274,25 @@ async function processInvoiceCluster(
       }, conversationId, intercomAppId));
     };
     // Copies of one claim must not check and reserve at the same time, or each sees nothing and both create a draft,
-    // even under different numbers (the event date and the signature date) and in different conversations. The claim is
-    // keyed on the payee and amount alone, under one namespace for every conversation, is held until this run ends, and
-    // is taken over only after the Lambda timeout.
+    // even under different numbers (the event date and the signature date) and in different conversations. Two claims
+    // are held until this run ends (taken over only after the Lambda timeout): one shared by every conversation, on the
+    // payee, amount and event day (a separate event of the same payee and amount does not wait on it; a packet with no
+    // agreed event day shares one key), and one for this conversation on the payee and amount alone, because within a
+    // conversation the amount is what ties a signed copy to a blank one.
     if (reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
-      const claimToken = randomUUID();
-      const claimKey = `${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
-      if (!(await acquireConversationInvoiceClaim(context.dbConnection, REIMBURSEMENT_CLAIM_NAMESPACE, claimKey, claimToken))) {
-        debug('Another run holds the claim for this payee and amount; skipping', { conversationId, claimKey });
+      const payeeAndAmount = `${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
+      const wanted = [
+        { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: `${payeeAndAmount}:${eventDay ?? 'unknown'}` },
+        { conversationId, supplierInvoiceNumber: `reimbursement:${payeeAndAmount}` },
+      ];
+      for (const wantedClaim of wanted) {
+        const claim = { ...wantedClaim, claimToken: randomUUID() };
+        if (await acquireConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken)) {
+          if (run.invoiceClaim) (run.extraInvoiceClaims ??= []).push(claim);
+          else run.invoiceClaim = claim;
+          continue;
+        }
+        debug('Another run holds the claim for this reimbursement; skipping', { conversationId, claim: wantedClaim });
         run.invoiceClaimContended = true;
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
           attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
@@ -1292,7 +1303,6 @@ async function processInvoiceCluster(
         }, conversationId, intercomAppId));
         return;
       }
-      run.invoiceClaim = { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: claimKey, claimToken };
     }
     const likelyCopy = await findLikelyCopy();
     if (likelyCopy) {

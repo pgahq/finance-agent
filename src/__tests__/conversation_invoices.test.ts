@@ -531,31 +531,30 @@ describe('findLikelyDuplicatesOfGeneratedNumber', () => {
 });
 
 describe('findGeneratedNumberHoldersAcrossConversations', () => {
-  const params = { supplierWid: 'wid-payee', numbers: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
+  const params = { conversationId: '123', supplierWid: 'wid-payee', numbers: ['MORG110626'], documentHash: 'hash-new', amountDue: '$1,000.00' };
   const row = (assigned_number: string, amount_due: string | null, workday_invoice_wid: string | null = 'wid-1') => ({ assigned_number, amount_due, workday_invoice_wid });
 
-  it('reads any conversation, other documents only, and only rows with a recorded Workday invoice', async () => {
+  it('reads any conversation, by supplier, and does not require a recorded Workday invoice', async () => {
     const { db, query } = mockDb([]);
     await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
     const sql = query.mock.calls[0][0];
-    expect(sql).not.toContain('conversation_id');
-    expect(sql).toContain('workday_invoice_wid IS NOT NULL');
-    expect(sql).toContain('document_hash <> $3');
-    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new', '2026-11-06']);
+    expect(sql).toContain('supplier_wid = $1');
+    expect(sql).not.toContain('conversation_id = ');
+    expect(sql).not.toContain('workday_invoice_wid IS NOT NULL');
+    expect(query.mock.calls[0][1]).toEqual(['wid-payee', ['MORG110626'], 'hash-new', '2026-11-06', '123']);
   });
 
   it('matches on the base number, so a draft that took a suffix is found, and on the recorded event day, so a signed draft that came first is found', async () => {
     const { db, query } = mockDb([]);
     await findGeneratedNumberHoldersAcrossConversations(db, { ...params, eventLastDay: '2026-11-06' });
     const sql = query.mock.calls[0][0];
-    expect(sql).toContain('base_number = ANY($2::text[])');
-    expect(sql).toContain('event_last_day = $4');
+    expect(sql).toContain('document_hash <> $3 AND (base_number = ANY($2::text[]) OR event_last_day = $4)');
   });
 
-  it('queries with only the event day when there is no number to match', async () => {
+  it('matches the same bytes held by another conversation, whatever number AP notes gave them', async () => {
     const { db, query } = mockDb([]);
-    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [], eventLastDay: '2026-11-06' });
-    expect(query).toHaveBeenCalledTimes(1);
+    await findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [] });
+    expect(query.mock.calls[0][0]).toContain('document_hash = $3 AND conversation_id <> $5');
   });
 
   it('finds a draft with the same amount, or one whose amount was not stored', async () => {
@@ -566,15 +565,27 @@ describe('findGeneratedNumberHoldersAcrossConversations', () => {
     ]);
   });
 
+  it('returns a reservation with no Workday invoice recorded, so the caller can hold it as unconfirmed', async () => {
+    const { db } = mockDb([row('MORG110626', '1000.00', null)]);
+    await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([
+      { assignedNumber: 'MORG110626', workdayInvoiceWid: null },
+    ]);
+  });
+
   it('skips a draft for a different known amount, which is another claim', async () => {
     const { db } = mockDb([row('MORG110626', '250.00')]);
     await expect(findGeneratedNumberHoldersAcrossConversations(db, params)).resolves.toEqual([]);
   });
+});
 
-  it('queries nothing without a number or an event day', async () => {
-    const { db, query } = mockDb([]);
-    await expect(findGeneratedNumberHoldersAcrossConversations(db, { ...params, numbers: [] })).resolves.toEqual([]);
-    expect(query).not.toHaveBeenCalled();
+describe('the cross-conversation lookup indexes', () => {
+  it('cover the supplier plus each column the lookup filters on', () => {
+    const { CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES: indexes } = jest.requireActual('../lib/database.js');
+    expect(indexes).toHaveLength(3);
+    expect(indexes.join(' ')).toContain('(supplier_wid, base_number)');
+    expect(indexes.join(' ')).toContain('(supplier_wid, event_last_day)');
+    expect(indexes.join(' ')).toContain('(supplier_wid, document_hash)');
+    for (const sql of indexes) expect(sql).toContain('IF NOT EXISTS');
   });
 });
 
