@@ -1,5 +1,5 @@
 import { debug } from '@pga/logger';
-import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
+import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceAdjustmentStatus, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, lookupOriginalInvoice, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
 import { isWorkdayValidationError } from '../lib/invoice_validation_failures.js';
 import { normalizeSupplierInvoiceLineAmounts, resolveHeaderChargeAmounts } from '../lib/invoice_lines.js';
@@ -612,6 +612,121 @@ describe('Workday utilities', () => {
       const result = await getSupplierInvoiceWithAttachments(mockContext, mockWorkdayID);
 
       expect(result.invoice.Invoice_Number).toBeUndefined();
+    });
+  });
+
+  describe('credit memo original invoice and adjustment lookups (fictional)', () => {
+    const mockContext = {
+      workdayConfig: { domain: 'test.workday.com', tenant: 'test-tenant', clientId: 'id', clientSecret: 'secret', refreshToken: 'refresh' },
+    };
+    const supplierWid = 's'.repeat(32);
+    const invoiceWid = 'a'.repeat(32);
+    const wid = (value: string) => ({ ID: [{ $attributes: { type: 'WID' }, $value: value }] });
+
+    function mockWorkday(options: { wql?: unknown[]; invoicePages?: any[]; adjustment?: any; adjustmentError?: unknown }) {
+      (global.fetch as jest.Mock).mockImplementation((url: unknown) => Promise.resolve({
+        ok: true,
+        json: jest.fn().mockResolvedValue(String(url).includes('/token')
+          ? { access_token: 'mock-access-token' }
+          : { total: (options.wql ?? []).length, data: options.wql ?? [] }),
+      }));
+      const pages = [...(options.invoicePages ?? [])];
+      const client = {
+        setSecurity: jest.fn(),
+        setEndpoint: jest.fn(),
+        Get_Supplier_Invoices: jest.fn((_request: any, callback: any) => callback(null, pages.shift() ?? { Response_Data: {} })),
+        Get_Supplier_Invoice_Adjustments: jest.fn((_request: any, callback: any) => (
+          options.adjustmentError ? callback(options.adjustmentError, null) : callback(null, options.adjustment ?? { Response_Data: {} })
+        )),
+      };
+      require('strong-soap').soap.createClient.mockImplementation((_wsdl: any, _options: any, callback: any) => callback(null, client));
+      return client;
+    }
+    const invoiceEntry = (id: string, data: Record<string, unknown>) => ({
+      Supplier_Invoice_Reference: wid(id),
+      Supplier_Invoice_Data: [data],
+    });
+    const supplierInvoicePage = (entries: unknown[]) => ({ Response_Data: { Supplier_Invoice: entries }, Response_Results: { Total_Pages: 1 } });
+
+    it('finds a SUPIN of the same supplier and reads its numbers', async () => {
+      mockWorkday({
+        wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: false }],
+        invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210', Supplier_Reference: wid(supplierWid) })])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'found', original: { workdayId: invoiceWid, invoiceNumber: 'SUPIN-400001', suppliersInvoiceNumber: 'LNS-90210' } });
+    });
+
+    it('does not link a SUPIN that belongs to another supplier', async () => {
+      mockWorkday({
+        wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: false }],
+        invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Supplier_Reference: wid('o'.repeat(32)) })])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'other_supplier' });
+    });
+
+    it('does not link a SUPIN that is canceled or unknown', async () => {
+      mockWorkday({ wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: true }] });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'not_found' });
+      mockWorkday({ wql: [] });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'not_found' });
+    });
+
+    it('rejects a malformed SUPIN without querying Workday', async () => {
+      const client = mockWorkday({});
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: "SUPIN-1' OR 1=1" } }))
+        .resolves.toEqual({ status: 'not_found' });
+      expect(client.Get_Supplier_Invoices).not.toHaveBeenCalled();
+    });
+
+    it('matches a supplier invoice number among the supplier invoices, skipping canceled ones', async () => {
+      mockWorkday({
+        invoicePages: [supplierInvoicePage([
+          invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'lns-90210' }),
+          invoiceEntry('c'.repeat(32), { Invoice_Number: 'SUPIN-400005', Suppliers_Invoice_Number: 'LNS-90210', Invoice_Cancel_Reason_Reference: wid('r'.repeat(32)) }),
+          invoiceEntry('d'.repeat(32), { Invoice_Number: 'SUPIN-400006', Suppliers_Invoice_Number: 'LNS-11111' }),
+        ])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toMatchObject({ status: 'found', original: { workdayId: invoiceWid, invoiceNumber: 'SUPIN-400001' } });
+    });
+
+    it('calls a supplier invoice number ambiguous when two live invoices carry it', async () => {
+      mockWorkday({
+        invoicePages: [supplierInvoicePage([
+          invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210' }),
+          invoiceEntry('d'.repeat(32), { Invoice_Number: 'SUPIN-400006', Suppliers_Invoice_Number: 'LNS-90210' }),
+        ])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toEqual({ status: 'ambiguous' });
+    });
+
+    it('reports a live adjustment with its number', async () => {
+      mockWorkday({ adjustment: { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010', Invoice_Document_Status_Reference: { ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'DRAFT' }] } }] }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid))
+        .resolves.toMatchObject({ found: true, isCanceled: false, adjustmentNumber: 'SUPIN-400010' });
+    });
+
+    it('reports a canceled adjustment as canceled, and a missing one as not found', async () => {
+      mockWorkday({ adjustment: { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010', Invoice_Cancel_Reason_Reference: wid('r'.repeat(32)) }] }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toMatchObject({ found: true, isCanceled: true });
+      mockWorkday({});
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toEqual({ found: false, isCanceled: false });
+    });
+
+    it('treats a validation fault as not found but lets other Workday errors through', async () => {
+      mockWorkday({ adjustmentError: { Validation_Fault: { Validation_Error: [{ Message: 'Invalid ID value.', Detail_Message: 'Invalid ID value.', Xpath: '/x' }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toEqual({ found: false, isCanceled: false });
+      mockWorkday({ adjustmentError: new Error('connection reset') });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toThrow('connection reset');
+    });
+
+    it('rejects a malformed adjustment id', async () => {
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, 'not-a-wid')).rejects.toThrow('Invalid adjustment Workday ID');
     });
   });
 
@@ -5767,6 +5882,160 @@ describe('Workday utilities', () => {
 
       return mockClient;
     };
+
+    describe('credit memo booked as a Supplier Invoice Adjustment (fictional)', () => {
+      const original = { workdayId: 'a'.repeat(32), invoiceNumber: 'SUPIN-400001', suppliersInvoiceNumber: 'LNS-90210' };
+      const creditLines = [{ lineOrder: 1, description: 'Credit for overbilled circuit', quantity: 1, unitCost: -1250, extendedAmount: -1250 }];
+      const newInvoiceResponse = { Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] } };
+      const adjustmentResponse = { Supplier_Invoice_Adjustment_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-adjustment-wid' }] } };
+      const readBack = { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010' }] }] } };
+      const rejectedOriginal = {
+        Validation_Fault: {
+          Validation_Error: [{
+            Message: 'The original invoice must have the same company as the adjustment.',
+            Detail_Message: 'The original invoice must have the same company as the adjustment.',
+            Xpath: '/wd:Submit_Supplier_Invoice_Adjustment_Request[1]/wd:Supplier_Invoice_Adjustment_Data[1]/wd:Original_Invoice_Reference[1]',
+          }],
+        },
+      };
+      const adjustmentClient = () => {
+        const mockClient = mockSoapClient() as ReturnType<typeof mockSoapClient> & Record<string, jest.Mock>;
+        mockClient.Submit_Supplier_Invoice_Adjustment = jest.fn();
+        mockClient.Get_Supplier_Invoice_Adjustments = jest.fn((_request: any, callback: any) => callback(null, readBack));
+        return mockClient;
+      };
+      const dataOf = (request: any) => request.Submit_Supplier_Invoice_Adjustment_Request.Supplier_Invoice_Adjustment_Data;
+
+      const bookCredit = (overrides: Partial<Parameters<typeof submitNewSupplierInvoice>[1]> = {}) => submitNewSupplierInvoiceForTest({
+        finalLines: creditLines as any,
+        extractedAmountDue: '-$1,250.00',
+        suppliersInvoiceNumber: 'CM-20417',
+        invoiceDate: '2026-11-17',
+        creditAdjustment: { reasonId: 'Credit_Memo', original },
+        ...overrides,
+      });
+
+      it('sends a draft adjustment with positive credit amounts, the reason, and the original invoice', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+        const buildNotes = jest.fn().mockReturnValue('Base notes');
+
+        const result = await bookCredit({ buildNotes });
+
+        expect(result).toMatchObject({ success: true, invoiceWID: 'new-adjustment-wid', invoiceNumber: 'SUPIN-400010', creditAdjustment: { original } });
+        expect(result.message).toContain('credit adjustment SUPIN-400010');
+        expect(mockClient.Submit_Supplier_Invoice).not.toHaveBeenCalled();
+        expect(captured).toHaveLength(1);
+        expect(captured[0].Submit_Supplier_Invoice_Request).toBeUndefined();
+        const data = dataOf(captured[0]);
+        expect(data).toMatchObject({
+          Submit: false,
+          Increase_Liability: false,
+          Control_Total_Amount: 1250,
+          Suppliers_Invoice_Number: 'CM-20417',
+          Adjustment_Reason_Reference: { ID: [{ $attributes: { type: 'Adjustment_Reason_ID' }, $value: 'Credit_Memo' }] },
+          Original_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: original.workdayId }] },
+        });
+        expect(data.Adjustment_Date).toBeDefined();
+        expect(data.Control_Amount_Total).toBeUndefined();
+        expect(data.Invoice_Date).toBeUndefined();
+        expect(data.Memo).toBeUndefined();
+        const lines = ([] as any[]).concat(data.Invoice_Line_Replacement_Data);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatchObject({ Quantity: 0, Unit_Cost: 0, Extended_Amount: 1250 });
+        expect(lines[0].Purchase_Order_Line_Reference).toBeUndefined();
+        expect(JSON.stringify(data)).toContain('Adjusts SUPIN-400001 (supplier invoice number LNS-90210).');
+      });
+
+      it('only sends top-level fields the adjustment type in the bundled WSDL defines', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+        await bookCredit({ memo: 'Memo text', dueDate: '2026-12-17', extractedTaxAmount: '$0.00' });
+
+        const wsdl = require('fs').readFileSync(`${__dirname}/../soap/Resource_Management.wsdl`, 'utf8') as string;
+        const start = wsdl.search(/complexType name="Supplier_Invoice_Adjustment_DataType"/);
+        const body = wsdl.slice(start, wsdl.indexOf('complexType>', start));
+        const defined = new Set([...body.matchAll(/element[^>]*?name="([^"]+)"/g)].map(match => match[1]));
+        expect(defined.has('Original_Invoice_Reference')).toBe(true);
+        const sent = Object.keys(dataOf(captured[0]));
+        expect(sent.filter(key => !defined.has(key))).toEqual([]);
+      });
+
+      it('books the credit unlinked and says why when no original was linked', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+
+        const result = await bookCredit({ creditAdjustment: { reasonId: 'Credit_Memo', unlinkedReason: 'the credit memo and the conversation do not name an original invoice' } });
+
+        expect(result.creditAdjustment).toEqual({ unlinkedReason: 'the credit memo and the conversation do not name an original invoice' });
+        const data = dataOf(captured[0]);
+        expect(data.Original_Invoice_Reference).toBeUndefined();
+        expect(JSON.stringify(data)).toContain('No original invoice was linked: the credit memo and the conversation do not name an original invoice.');
+      });
+
+      it('retries once unlinked when Workday rejects the original invoice reference', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(rejectedOriginal, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, adjustmentResponse);
+          });
+
+        const result = await bookCredit();
+
+        expect(result.success).toBe(true);
+        expect(captured).toHaveLength(2);
+        expect(dataOf(captured[0]).Original_Invoice_Reference).toBeDefined();
+        expect(dataOf(captured[1]).Original_Invoice_Reference).toBeUndefined();
+        expect(JSON.stringify(dataOf(captured[1]))).toContain('No original invoice was linked: Workday rejected the link to SUPIN-400001');
+        expect(result.creditAdjustment?.original).toBeUndefined();
+        expect(result.creditAdjustment?.unlinkedReason).toContain('Workday rejected the link to SUPIN-400001');
+      });
+
+      it('does not retry unlinked on an unrelated Workday rejection', async () => {
+        const mockClient = adjustmentClient();
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((_request: any, callback: any) => callback({
+          Validation_Fault: { Validation_Error: [{ Message: 'The adjustment reason is not valid.', Detail_Message: 'The adjustment reason is not valid.', Xpath: '/wd:Adjustment_Reason_Reference' }] },
+        }, null));
+
+        await expect(bookCredit()).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice_Adjustment).toHaveBeenCalledTimes(1);
+      });
+
+      it('leaves an ordinary invoice on Submit_Supplier_Invoice with no adjustment fields', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, newInvoiceResponse);
+        });
+
+        await submitNewSupplierInvoiceForTest({ extractedAmountDue: '$100.00' });
+
+        expect(mockClient.Submit_Supplier_Invoice_Adjustment).not.toHaveBeenCalled();
+        const data = captured[0].Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+        expect(data.Increase_Liability).toBeUndefined();
+        expect(data.Adjustment_Reason_Reference).toBeUndefined();
+        expect(data.Control_Amount_Total).toBe(100);
+      });
+    });
 
     describe('PO-414088 amount-only surcharge on a quantity-based PO line', () => {
       const PO_LINE = 'ITEM_ORDER_LINE-3-28584';

@@ -1,0 +1,151 @@
+import {
+  creditAdjustmentNote,
+  creditAdjustmentSlackLine,
+  detectCreditMemo,
+  findOriginalInvoiceCandidates,
+  resolveOriginalInvoice,
+  toCreditAdjustmentLines,
+} from '../lib/credit_memo.js';
+import { creditMemoOriginal } from './fixtures/credit_memo.js';
+
+const creditLine = { lineOrder: 1, description: 'Credit for overbilled circuit', quantity: 1, unitCost: -1250, extendedAmount: -1250 };
+
+describe('detectCreditMemo', () => {
+  it('detects a credit memo from the document title', () => {
+    expect(detectCreditMemo({ fileNames: ['Credit Memo CM-20417.pdf'], extractedAmountDue: '$1,250.00', lines: [], extractedLineCount: 1 }))
+      .toEqual({ isCreditMemo: true, basis: 'title' });
+    expect(detectCreditMemo({ fileNames: ['lakeside_credit_note.pdf'], extractedAmountDue: null, lines: [], extractedLineCount: 0 }).isCreditMemo).toBe(true);
+  });
+
+  it('requires every document in the cluster to be titled a credit memo', () => {
+    expect(detectCreditMemo({ fileNames: ['Credit Memo.pdf', 'Invoice 9.pdf'], extractedAmountDue: '$10.00', lines: [{ quantity: 1, unitCost: 10, extendedAmount: 10 }], extractedLineCount: 1 }).isCreditMemo).toBe(false);
+  });
+
+  it('detects a negative amount due whose lines agree', () => {
+    expect(detectCreditMemo({ fileNames: ['scan.pdf'], extractedAmountDue: '-$1,250.00', lines: [creditLine], extractedLineCount: 1 }))
+      .toEqual({ isCreditMemo: true, basis: 'negative_total' });
+    expect(detectCreditMemo({ fileNames: ['scan.pdf'], extractedAmountDue: '($1,250.00)', lines: [], extractedLineCount: 0 }).isCreditMemo).toBe(true);
+  });
+
+  it('keeps an invoice an invoice when a stray minus does not agree with its lines', () => {
+    const lines = [{ quantity: 1, unitCost: 400, extendedAmount: 400 }, { quantity: 1, unitCost: -25, extendedAmount: -25 }];
+    expect(detectCreditMemo({ fileNames: ['invoice.pdf'], extractedAmountDue: '-$375.00', lines, extractedLineCount: 2 }).isCreditMemo).toBe(false);
+  });
+
+  it('keeps an invoice with a discount line an invoice', () => {
+    const lines = [{ quantity: 1, unitCost: 400, extendedAmount: 400 }, { quantity: 1, unitCost: -25, extendedAmount: -25 }];
+    expect(detectCreditMemo({ fileNames: ['invoice.pdf'], extractedAmountDue: '$375.00', lines, extractedLineCount: 2 }).isCreditMemo).toBe(false);
+  });
+
+  it('does not flag a missing amount due', () => {
+    expect(detectCreditMemo({ fileNames: ['invoice.pdf'], extractedAmountDue: null, lines: [], extractedLineCount: 0 }).isCreditMemo).toBe(false);
+  });
+});
+
+describe('toCreditAdjustmentLines', () => {
+  it('flips lines printed as credits to positive amounts and marks them as credit lines', () => {
+    const [line] = toCreditAdjustmentLines([creditLine]);
+    expect(line).toMatchObject({ quantity: 1, unitCost: 1250, extendedAmount: 1250, creditAdjustmentLine: true });
+  });
+
+  it('keeps lines already printed positive', () => {
+    const [line] = toCreditAdjustmentLines([{ ...creditLine, unitCost: 1250, extendedAmount: 1250 }]);
+    expect(line).toMatchObject({ unitCost: 1250, extendedAmount: 1250, creditAdjustmentLine: true });
+  });
+
+  it('does not produce negative zero', () => {
+    const [line] = toCreditAdjustmentLines([{ ...creditLine, unitCost: 0, extendedAmount: 0 }, creditLine]);
+    expect(Object.is(line.extendedAmount, -0)).toBe(false);
+  });
+});
+
+describe('findOriginalInvoiceCandidates', () => {
+  it('reads a SUPIN named in the AP note about the adjustment', () => {
+    expect(findOriginalInvoiceCandidates(['This credit memo will be an invoice adjustment against SUPIN-400001.']))
+      .toEqual([{ kind: 'supin', value: 'SUPIN-400001' }]);
+  });
+
+  it('ignores a SUPIN mentioned only for coding', () => {
+    expect(findOriginalInvoiceCandidates(['Please code this like SUPIN-400002, same cost center and worktags.'])).toEqual([]);
+  });
+
+  it('reads the supplier invoice number a credit memo says it credits', () => {
+    expect(findOriginalInvoiceCandidates(['Credit for invoice LNS-90210 dated 2026-10-02'], ['CM-20417']))
+      .toEqual([{ kind: 'supplier_number', value: 'LNS-90210' }]);
+  });
+
+  it('drops the credit memo own number and values without a digit', () => {
+    expect(findOriginalInvoiceCandidates(['Original invoice CM-20417', 'Applies to invoice number pending'], ['CM-20417'])).toEqual([]);
+  });
+
+  it('returns nothing when no original is named', () => {
+    expect(findOriginalInvoiceCandidates(['Please process this credit.', null, undefined])).toEqual([]);
+  });
+
+  it('does not list the same candidate twice', () => {
+    expect(findOriginalInvoiceCandidates(['Adjustment against SUPIN-400001', 'Credit against supin-400001'])).toHaveLength(1);
+  });
+});
+
+describe('resolveOriginalInvoice', () => {
+  const supin = { kind: 'supin' as const, value: 'SUPIN-400001' };
+  const number = { kind: 'supplier_number' as const, value: 'LNS-90210' };
+
+  it('links one exact match', async () => {
+    const lookup = jest.fn().mockResolvedValue({ status: 'found', original: creditMemoOriginal });
+    expect(await resolveOriginalInvoice([supin], lookup)).toEqual({ status: 'linked', original: creditMemoOriginal });
+  });
+
+  it('links when two references name the same invoice', async () => {
+    const lookup = jest.fn().mockResolvedValue({ status: 'found', original: creditMemoOriginal });
+    expect(await resolveOriginalInvoice([supin, number], lookup)).toMatchObject({ status: 'linked' });
+  });
+
+  it('does not link when the references name different invoices', async () => {
+    const lookup = jest.fn()
+      .mockResolvedValueOnce({ status: 'found', original: creditMemoOriginal })
+      .mockResolvedValueOnce({ status: 'found', original: { ...creditMemoOriginal, workdayId: 'b'.repeat(32), invoiceNumber: 'SUPIN-400002' } });
+    const result = await resolveOriginalInvoice([supin, number], lookup);
+    expect(result).toMatchObject({ status: 'unlinked' });
+    expect((result as { reason: string }).reason).toContain('SUPIN-400001, SUPIN-400002');
+  });
+
+  it('does not link a partial match', async () => {
+    const lookup = jest.fn()
+      .mockResolvedValueOnce({ status: 'found', original: creditMemoOriginal })
+      .mockResolvedValueOnce({ status: 'not_found' });
+    expect(await resolveOriginalInvoice([supin, number], lookup)).toMatchObject({ status: 'unlinked' });
+  });
+
+  it.each([
+    ['not_found', 'was not found in Workday for this supplier'],
+    ['ambiguous', 'matches more than one invoice in Workday'],
+    ['other_supplier', 'is on a different supplier in Workday'],
+    ['error', 'the Workday lookup for SUPIN-400001 failed'],
+  ])('leaves the credit unlinked on %s', async (status, reason) => {
+    const result = await resolveOriginalInvoice([supin], jest.fn().mockResolvedValue({ status }));
+    expect(result).toMatchObject({ status: 'unlinked' });
+    expect((result as { reason: string }).reason).toContain(reason);
+  });
+
+  it('leaves the credit unlinked, without a lookup, when nothing is named or too much is', async () => {
+    const lookup = jest.fn();
+    expect(await resolveOriginalInvoice([], lookup)).toMatchObject({ status: 'unlinked', reason: expect.stringContaining('do not name an original invoice') });
+    const many = ['A-1111', 'B-2222', 'C-3333', 'D-4444'].map(value => ({ kind: 'supplier_number' as const, value }));
+    expect(await resolveOriginalInvoice(many, lookup)).toMatchObject({ status: 'unlinked' });
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe('credit adjustment wording', () => {
+  it('names the original in the note and the Slack line', () => {
+    expect(creditAdjustmentNote({ original: creditMemoOriginal })).toContain('Adjusts SUPIN-400001 (supplier invoice number LNS-90210).');
+    expect(creditAdjustmentSlackLine({ original: creditMemoOriginal })).toBe('Entered as a credit adjustment against SUPIN-400001 (supplier invoice number LNS-90210).');
+  });
+
+  it('says no original was linked, and why', () => {
+    const outcome = { unlinkedReason: 'the credit memo and the conversation do not name an original invoice' };
+    expect(creditAdjustmentNote(outcome)).toContain('No original invoice was linked: the credit memo and the conversation do not name an original invoice.');
+    expect(creditAdjustmentSlackLine(outcome)).toContain('No original invoice was linked');
+  });
+});

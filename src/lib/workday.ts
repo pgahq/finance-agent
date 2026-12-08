@@ -5,6 +5,7 @@ import { classifyWorkdayValidationField } from './workday_validation_field_agent
 import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
+import { creditAdjustmentNote, toCreditAdjustmentLines, type CreditAdjustmentOutcome, type OriginalInvoiceCandidate, type OriginalInvoiceLink, type OriginalInvoiceLookup } from './credit_memo.js';
 import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines } from './invoice_lines.js';
 import {
   DEFAULT_LINE_OF_BUSINESS_ID,
@@ -580,6 +581,14 @@ interface buildSubmitInvoiceDataOptions {
   omitShipToAddressPositions?: number[];
   conversationUrl?: string;
   omitConversationUrlField?: boolean;
+  /** Submit as a Supplier Invoice Adjustment (a credit) instead of a Supplier Invoice. */
+  creditAdjustment?: CreditAdjustmentSubmission;
+}
+
+/** A credit memo submitted as a Supplier Invoice Adjustment. Amounts are positive; Increase_Liability stays false. */
+interface CreditAdjustmentSubmission {
+  reasonId: string;
+  original?: OriginalInvoiceLink;
 }
 
 type FallbackField = 'supplier' | 'invoiceDate' | 'dueDate' | 'paymentTerms' | 'worktag:fund' | 'worktag:costCenter' | 'worktag:spendCategory' | 'worktag:event' | 'worktag:lob' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation' | 'currency';
@@ -2190,9 +2199,21 @@ interface SubmitSupplierInvoiceRequest {
   };
 }
 
+interface SubmitSupplierInvoiceAdjustmentRequest {
+  Submit_Supplier_Invoice_Adjustment_Request: {
+    Supplier_Invoice_Adjustment_Data: Record<string, unknown>;
+  };
+}
+
+type SupplierInvoiceSubmitRequest = SubmitSupplierInvoiceRequest | SubmitSupplierInvoiceAdjustmentRequest;
+
 interface ResourceManagementClient {
   Submit_Supplier_Invoice: (
     request: SubmitSupplierInvoiceRequest,
+    callback: (err: unknown, result: unknown) => void
+  ) => void;
+  Submit_Supplier_Invoice_Adjustment: (
+    request: SubmitSupplierInvoiceAdjustmentRequest,
     callback: (err: unknown, result: unknown) => void
   ) => void;
   lastRequest?: string;
@@ -2211,11 +2232,38 @@ interface SubmitSupplierInvoiceWithRepairOptions {
   requestDebugLabel?: string;
 }
 
-// invoiceWorkdayID undefined => create a new Supplier Invoice; provided => update the existing one
+// Invoice-only header fields are renamed to their adjustment equivalents; the rest of the payload is shared.
+function toSupplierInvoiceAdjustmentData(
+  invoiceData: Record<string, unknown>,
+  credit: CreditAdjustmentSubmission
+): Record<string, unknown> {
+  const { Invoice_Date, Invoice_Received_Date, Control_Amount_Total, Memo, Prepaid: _prepaid, ...shared } = invoiceData;
+  return {
+    ...shared,
+    Increase_Liability: false,
+    Adjustment_Reason_Reference: createReference('Adjustment_Reason_ID', credit.reasonId),
+    ...(Invoice_Date ? { Adjustment_Date: Invoice_Date } : {}),
+    ...(Invoice_Received_Date ? { Adjustment_Received_Date: Invoice_Received_Date } : {}),
+    ...(Control_Amount_Total != null ? { Control_Total_Amount: Control_Amount_Total } : {}),
+    ...(Memo ? { Document_Memo: Memo } : {}),
+    ...(credit.original ? { Original_Invoice_Reference: createReference('WID', credit.original.workdayId) } : {}),
+  };
+}
+
+// invoiceWorkdayID undefined => create a new Supplier Invoice; provided => update the existing one.
+// A credit adjustment is only ever created, never updated.
 function createSubmitSupplierInvoiceRequest(
   invoiceWorkdayID: string | undefined,
-  invoiceData: Record<string, unknown>
-): SubmitSupplierInvoiceRequest {
+  invoiceData: Record<string, unknown>,
+  credit?: CreditAdjustmentSubmission
+): SupplierInvoiceSubmitRequest {
+  if (credit) {
+    return {
+      Submit_Supplier_Invoice_Adjustment_Request: {
+        Supplier_Invoice_Adjustment_Data: toSupplierInvoiceAdjustmentData(invoiceData, credit)
+      }
+    };
+  }
   return {
     Submit_Supplier_Invoice_Request: {
       ...(invoiceWorkdayID && {
@@ -2228,7 +2276,7 @@ function createSubmitSupplierInvoiceRequest(
   };
 }
 
-function serializeSubmitSupplierInvoiceRequest(request: SubmitSupplierInvoiceRequest): string {
+function serializeSubmitSupplierInvoiceRequest(request: SupplierInvoiceSubmitRequest): string {
   return JSON.stringify(request);
 }
 
@@ -2348,8 +2396,14 @@ function sanitizeSoapError(
   return sanitizedError;
 }
 
-function submitRequestHasAttachmentData(request: SubmitSupplierInvoiceRequest): boolean {
-  return Boolean(request.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Attachment_Data);
+function isAdjustmentRequest(request: SupplierInvoiceSubmitRequest): request is SubmitSupplierInvoiceAdjustmentRequest {
+  return 'Submit_Supplier_Invoice_Adjustment_Request' in request;
+}
+
+function submitRequestHasAttachmentData(request: SupplierInvoiceSubmitRequest): boolean {
+  return Boolean(isAdjustmentRequest(request)
+    ? request.Submit_Supplier_Invoice_Adjustment_Request.Supplier_Invoice_Adjustment_Data.Attachment_Data
+    : request.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Attachment_Data);
 }
 
 function redactOutboundHttpHeaders(
@@ -2371,7 +2425,7 @@ function extractSoapEnvelopeHeaderXml(envelopeXml: string | undefined): string |
 
 function logAttachmentSubmitDiagnostics(
   client: ResourceManagementClient,
-  request: SubmitSupplierInvoiceRequest
+  request: SupplierInvoiceSubmitRequest
 ): void {
   if (!submitRequestHasAttachmentData(request)) return;
 
@@ -2387,23 +2441,26 @@ function logAttachmentSubmitDiagnostics(
 
 async function submitSupplierInvoiceSoap(
   client: ResourceManagementClient,
-  request: SubmitSupplierInvoiceRequest,
+  request: SupplierInvoiceSubmitRequest,
   submitLogMessage: string
 ): Promise<unknown> {
+  const operation = isAdjustmentRequest(request) ? 'Submit_Supplier_Invoice_Adjustment' : 'Submit_Supplier_Invoice';
   return new Promise((resolve, reject) => {
     debug(submitLogMessage);
-    client.Submit_Supplier_Invoice(request, (err: unknown, result: unknown) => {
+    const callback = (err: unknown, result: unknown) => {
       logAttachmentSubmitDiagnostics(client, request);
-      debug('Submit_Supplier_Invoice request sent', {
+      debug(`${operation} request sent`, {
         requestBytes: Buffer.byteLength(client.lastRequest ?? '', 'utf8')
       });
       if (err) {
-        debug('Error from Workday SOAP (Submit_Supplier_Invoice)', summarizeSoapError(err));
+        debug(`Error from Workday SOAP (${operation})`, summarizeSoapError(err));
         return reject(err);
       }
       debug('Workday SOAP update response received');
       resolve(result);
-    });
+    };
+    if (isAdjustmentRequest(request)) client.Submit_Supplier_Invoice_Adjustment(request, callback);
+    else client.Submit_Supplier_Invoice(request, callback);
   });
 }
 
@@ -2441,7 +2498,7 @@ async function submitSupplierInvoiceWithRepair({
     const optionsWithNotes = { ...attemptBuildOptions, notes: buildNotes(appliedFallbacks, [...priorFailures]) };
     const diagnostics: SubmitInvoiceDataDiagnostics = { droppedWorktags: [], droppedTags: [] };
     const invoiceData = buildSubmitInvoiceData(optionsWithNotes, diagnostics, submittedCharges) as Record<string, unknown>;
-    const request = createSubmitSupplierInvoiceRequest(invoiceWorkdayID, invoiceData);
+    const request = createSubmitSupplierInvoiceRequest(invoiceWorkdayID, invoiceData, attemptBuildOptions.creditAdjustment);
 
     if (diagnostics.droppedWorktags.length) {
       debug(`Dropped duplicate worktag types before submitting invoice ${invoiceLabel}: ${JSON.stringify(diagnostics.droppedWorktags)}`);
@@ -2505,7 +2562,7 @@ async function submitSupplierInvoiceWithRepair({
 
       const nextBuildOptions = fallbackRetry.buildOptions;
       const nextInvoiceData = buildSubmitInvoiceData(nextBuildOptions) as Record<string, unknown>;
-      const nextRequest = createSubmitSupplierInvoiceRequest(invoiceWorkdayID, nextInvoiceData);
+      const nextRequest = createSubmitSupplierInvoiceRequest(invoiceWorkdayID, nextInvoiceData, nextBuildOptions.creditAdjustment);
       const nextRequestFingerprint = serializeSubmitSupplierInvoiceRequest(nextRequest);
 
       if (failedRequestFingerprints.has(nextRequestFingerprint)) {
@@ -2799,6 +2856,156 @@ export async function findSupplierInvoiceNumbersByTotal(
     if (numbers.length) break;
   }
   return numbers;
+}
+
+const ORIGINAL_INVOICE_SUPIN = /^SUPIN-\d{4,}$/;
+
+function isSoapTrueLike(value: unknown): boolean {
+  return value === true || value === 'true' || value === 1 || value === '1';
+}
+
+function invoiceIsCanceledOrDenied(data: any): boolean {
+  if (data?.Invoice_Cancel_Reason_Reference) return true;
+  const status = parseStatusReference(data?.Invoice_Document_Status_Reference, 'Document_Status_ID');
+  return NOT_A_BILL_STATUS.test(`${status?.id ?? ''} ${status?.descriptor ?? ''}`);
+}
+
+function originalInvoiceLink(workdayId: string, data: any, fallbackNumber?: string): OriginalInvoiceLink {
+  const suppliersNumber = typeof data?.Suppliers_Invoice_Number === 'string' ? data.Suppliers_Invoice_Number.trim() : '';
+  return {
+    workdayId,
+    invoiceNumber: readInvoiceNumber(data) ?? fallbackNumber,
+    ...(suppliersNumber ? { suppliersInvoiceNumber: suppliersNumber } : {}),
+  };
+}
+
+/**
+ * Finds the invoice a credit memo names, for the same supplier. A SUPIN is read from Workday by invoice number; a
+ * supplier invoice number is matched across the supplier's invoices. Only one live, same-supplier invoice is a match.
+ * A Workday error propagates so the run does not book an unlinked credit it could have linked.
+ */
+export async function lookupOriginalInvoice(
+  context: { workdayConfig: WorkdayConfig },
+  options: { supplierWID: string; candidate: OriginalInvoiceCandidate }
+): Promise<OriginalInvoiceLookup> {
+  const { supplierWID, candidate } = options;
+  if (candidate.kind === 'supin') {
+    if (!ORIGINAL_INVOICE_SUPIN.test(candidate.value)) return { status: 'not_found' };
+    const result = await executeWorkdayQuery(
+      context.workdayConfig,
+      `SELECT workdayID, invoiceNumber, isCanceled
+       FROM supplierInvoices (dataSourceFilter = supplierInvoicesFilter)
+       WHERE invoiceNumber = '${candidate.value.replace(/'/g, "''")}'`
+    );
+    const rows = ((result.data ?? []) as Array<Record<string, unknown>>)
+      .filter(row => typeof row.workdayID === 'string' && !isSoapTrueLike(row.isCanceled));
+    if (rows.length === 0) return { status: 'not_found' };
+    if (rows.length > 1) return { status: 'ambiguous' };
+    const workdayId = String(rows[0].workdayID);
+    const data = await getSupplierInvoice(context, workdayId);
+    if (invoiceIsCanceledOrDenied(data)) return { status: 'not_found' };
+    if (!extractIdsByType(data?.Supplier_Reference, 'WID').includes(supplierWID)) return { status: 'other_supplier' };
+    return { status: 'found', original: originalInvoiceLink(workdayId, data, candidate.value) };
+  }
+
+  const client = await buildResourceManagementClient(context);
+  const wanted = candidate.value.trim().toLowerCase();
+  const matches = new Map<string, OriginalInvoiceLink>();
+  let totalPages = 1;
+  for (let page = 1; page <= Math.min(totalPages, EARLIER_INVOICE_MAX_PAGES); page++) {
+    const response = await new Promise<any>((resolve, reject) => {
+      client.Get_Supplier_Invoices({
+        Get_Supplier_Invoices_Request: {
+          Request_Criteria: { Supplier_Reference: [createReference('WID', supplierWID)] },
+          Response_Filter: { Page: page, Count: EARLIER_INVOICE_PAGE_SIZE },
+          Response_Group: { Include_Reference: true, Include_Attachment_Data: false },
+        },
+      }, (err: any, result: any) => {
+        if (err) {
+          debug('Error from Workday SOAP (Get_Supplier_Invoices):', summarizeSoapError(err));
+          return reject(err);
+        }
+        resolve(result);
+      });
+    });
+    totalPages = relatedWorktagsTotalPages(response);
+    for (const entry of ([] as any[]).concat(response?.Response_Data?.Supplier_Invoice ?? [])) {
+      const data = ([] as any[]).concat(entry?.Supplier_Invoice_Data ?? [])[0];
+      if (!data || String(data.Suppliers_Invoice_Number ?? '').trim().toLowerCase() !== wanted) continue;
+      if (invoiceIsCanceledOrDenied(data)) continue;
+      const workdayId = extractIdsByType(entry.Supplier_Invoice_Reference, 'WID')[0];
+      if (workdayId) matches.set(workdayId, originalInvoiceLink(workdayId, data));
+    }
+  }
+  if (matches.size > 1) return { status: 'ambiguous' };
+  const [match] = [...matches.values()];
+  return match ? { status: 'found', original: match } : { status: 'not_found' };
+}
+
+async function readSupplierInvoiceAdjustment(
+  context: { workdayConfig: WorkdayConfig },
+  workdayID: string
+): Promise<any | undefined> {
+  const client = await buildResourceManagementClient(context);
+  const response = await new Promise<any>((resolve, reject) => {
+    client.Get_Supplier_Invoice_Adjustments({
+      Get_Supplier_Invoice_Adjustments_Request: {
+        Request_References: {
+          Supplier_Invoice_Adjustment_Reference: [createReference('WID', workdayID)],
+        },
+        Response_Group: { Include_Reference: true, Include_Attachment_Data: false },
+      },
+    }, (err: any, result: any) => {
+      if (err) {
+        debug('Error from Workday SOAP (Get_Supplier_Invoice_Adjustments):', summarizeSoapError(err));
+        return reject(err);
+      }
+      resolve(result);
+    });
+  });
+  const entry = ([] as any[]).concat(response?.Response_Data?.Supplier_Invoice_Adjustment ?? [])[0];
+  return ([] as any[]).concat(entry?.Supplier_Invoice_Adjustment_Data ?? [])[0];
+}
+
+function readAdjustmentNumber(adjustment: any): string | undefined {
+  const number = adjustment?.Invoice_Number ?? adjustment?.Supplier_Invoice_Adjustment_ID;
+  return typeof number === 'string' && number ? number : undefined;
+}
+
+export interface SupplierInvoiceAdjustmentStatus {
+  found: boolean;
+  isCanceled: boolean;
+  status?: string;
+  adjustmentNumber?: string;
+}
+
+/** Whether a Supplier Invoice Adjustment this agent created still exists and is not canceled (a canceled one is not a duplicate). */
+export async function getSupplierInvoiceAdjustmentStatus(
+  context: { workdayConfig: WorkdayConfig },
+  workdayID: string
+): Promise<SupplierInvoiceAdjustmentStatus> {
+  if (!WORKDAY_WID_PATTERN.test(workdayID)) {
+    throw new Error(`Invalid adjustment Workday ID for status lookup: ${workdayID}`);
+  }
+  let adjustment: any;
+  try {
+    adjustment = await readSupplierInvoiceAdjustment(context, workdayID);
+  } catch (error) {
+    // A WID that is not an adjustment is a validation fault, not an outage.
+    if (isWorkdayValidationError(error)) return { found: false, isCanceled: false };
+    throw error;
+  }
+  if (!adjustment) return { found: false, isCanceled: false };
+  const status = parseStatusReference(adjustment.Invoice_Document_Status_Reference, 'Document_Status_ID');
+  const statusText = status?.descriptor ?? status?.id;
+  const isCanceled = Boolean(adjustment.Invoice_Cancel_Reason_Reference) || /cancel/i.test(`${status?.id ?? ''} ${status?.descriptor ?? ''}`);
+  const adjustmentNumber = readAdjustmentNumber(adjustment);
+  return {
+    found: true,
+    isCanceled,
+    ...(statusText ? { status: statusText } : {}),
+    ...(adjustmentNumber ? { adjustmentNumber } : {}),
+  };
 }
 
 export interface SupplierInvoiceEditability {
@@ -3155,6 +3362,8 @@ export interface SubmitNewSupplierInvoiceParams {
   keepSupplier?: boolean;
   /** The documents print supplier bank details; adds the banking-info work queue tag when one is configured. */
   bankingInfoIncluded?: boolean;
+  /** Book a credit memo as a Supplier Invoice Adjustment; `original` is the invoice it adjusts, when one was matched. */
+  creditAdjustment?: { reasonId: string; original?: OriginalInvoiceLink; unlinkedReason?: string };
 }
 
 // Creates a brand-new Supplier Invoice in Workday (no Supplier_Invoice_Reference on the request)
@@ -3191,6 +3400,7 @@ export async function submitNewSupplierInvoice(
     conversationUrl,
     keepSupplier,
     bankingInfoIncluded,
+    creditAdjustment,
   }: SubmitNewSupplierInvoiceParams
 ): Promise<{
   success: boolean;
@@ -3202,6 +3412,8 @@ export async function submitNewSupplierInvoice(
   suppliersInvoiceNumber?: string;
   /** The invoice as Workday returned it right after create, when that read succeeded. */
   createdInvoice?: unknown;
+  /** Set when the document was booked as a credit adjustment: the original it adjusts, or why none is linked. */
+  creditAdjustment?: CreditAdjustmentOutcome;
 }> {
   debug('Creating new Supplier Invoice via SOAP');
   debug(`Supplier WID: ${supplierWID ?? '(none - using default)'}`);
@@ -3209,6 +3421,7 @@ export async function submitNewSupplierInvoice(
 
   const client = await buildResourceManagementClient(context);
 
+  const submitLines = creditAdjustment ? toCreditAdjustmentLines(finalLines) : finalLines;
   const agentModifiedTagID = process.env.WORKDAY_AGENT_MODIFIED_TAG_WID;
   const amountMismatchTagID = process.env.WORKDAY_AMOUNT_MISMATCH_TAG_WID;
   const hasAmountMismatch = Boolean(amountMismatchTagID) && resolveSubmittedCharges({
@@ -3219,7 +3432,7 @@ export async function submitNewSupplierInvoice(
     extractedTaxAmount,
     freightCleared,
     taxCleared,
-    finalLines,
+    finalLines: submitLines,
   }).reconciliations.some(reconciliation => reconciliation.unreconciled);
   const tagIDs = [agentModifiedTagID, hasAmountMismatch ? amountMismatchTagID : undefined]
     .filter((tagID): tagID is string => Boolean(tagID));
@@ -3233,7 +3446,12 @@ export async function submitNewSupplierInvoice(
     debug(`Adding amount-mismatch work queue tag: ${amountMismatchTagID}`);
   }
 
-  const { result, finalBuildOptions, priorFailures, validationTriggeredFields } = await submitSupplierInvoiceWithRepair({
+  // The adjustment notes name the original invoice actually in the payload, so a rejected link updates this
+  // before the retry builds its notes.
+  const creditOutcome: CreditAdjustmentOutcome | undefined = creditAdjustment
+    ? { ...(creditAdjustment.original ? { original: creditAdjustment.original } : {}), ...(creditAdjustment.unlinkedReason ? { unlinkedReason: creditAdjustment.unlinkedReason } : {}) }
+    : undefined;
+  const submit = () => submitSupplierInvoiceWithRepair({
     client: client as ResourceManagementClient,
     workdayConfig: context.workdayConfig,
     invoiceWorkdayID: undefined,
@@ -3258,7 +3476,7 @@ export async function submitNewSupplierInvoice(
       freightCleared,
       taxCleared,
       unitemizedSummaryCents,
-      finalLines,
+      finalLines: submitLines,
       invoiceLineQuantityDisplayed,
       relatedLobByCostCenter,
       resolveCostCenterWorkdayIds,
@@ -3269,11 +3487,33 @@ export async function submitNewSupplierInvoice(
       omitPurchaseOrderLineReference,
       conversationUrl,
       ...(keepSupplier ? { keepSupplier } : {}),
+      ...(creditAdjustment ? { creditAdjustment: { reasonId: creditAdjustment.reasonId, ...(creditOutcome?.original ? { original: creditOutcome.original } : {}) } } : {}),
     },
-    buildNotes,
-    operationName: 'submitNewSupplierInvoice',
-    submitLogMessage: 'Submitting new Supplier Invoice to Workday',
+    buildNotes: creditOutcome
+      ? (fallbacks, failures) => `${buildNotes(fallbacks, failures)}\n\n${creditAdjustmentNote(creditOutcome)}`
+      : buildNotes,
+    operationName: creditAdjustment ? 'submitNewCreditAdjustment' : 'submitNewSupplierInvoice',
+    submitLogMessage: creditAdjustment ? 'Submitting new Supplier Invoice Adjustment (credit memo) to Workday' : 'Submitting new Supplier Invoice to Workday',
   });
+
+  let submitted: Awaited<ReturnType<typeof submit>>;
+  try {
+    submitted = await submit();
+  } catch (error) {
+    // Workday checks the original invoice against the adjustment (supplier, company, currency). A rejected link must
+    // not stop the credit from being entered: it goes in unlinked and the notes say so.
+    const rejection = creditOutcome?.original && isWorkdayValidationError(error)
+      && /original\s+invoice/i.test(`${summarizeValidationError(error)} ${soapFaultMessage(error)}`)
+      ? humanWorkdayValidationMessage(error)
+      : undefined;
+    if (!creditOutcome || !rejection) throw error;
+    debug('Workday rejected the original invoice reference; submitting the credit adjustment unlinked', { rejection });
+    const rejected = creditOutcome.original;
+    delete creditOutcome.original;
+    creditOutcome.unlinkedReason = `Workday rejected the link to ${rejected ? (rejected.invoiceNumber ?? rejected.workdayId) : 'the original invoice'} (${rejection})`;
+    submitted = await submit();
+  }
+  const { result, finalBuildOptions, priorFailures, validationTriggeredFields } = submitted;
 
   const appliedFallbacks = getAppliedFallbacks(finalBuildOptions).map(fallback =>
     validationTriggeredFields.has(fallback.field) ? { ...fallback, dueToValidationError: true as const } : fallback
@@ -3283,23 +3523,30 @@ export async function submitNewSupplierInvoice(
   let createdInvoice: unknown;
   if (invoiceWID) {
     try {
-      createdInvoice = await getSupplierInvoice(context, invoiceWID);
-      invoiceNumber = readInvoiceNumber(createdInvoice);
+      if (creditAdjustment) {
+        const adjustment = await readSupplierInvoiceAdjustment(context, invoiceWID);
+        invoiceNumber = adjustment ? readAdjustmentNumber(adjustment) : undefined;
+      } else {
+        createdInvoice = await getSupplierInvoice(context, invoiceWID);
+        invoiceNumber = readInvoiceNumber(createdInvoice);
+      }
     } catch (error) {
       debug('Could not load Invoice_Number after create', { invoiceWID, error });
     }
   }
-  debug('Supplier invoice created successfully', { invoiceWID, invoiceNumber, appliedFallbacks, priorFailures });
+  debug(creditAdjustment ? 'Supplier invoice adjustment created successfully' : 'Supplier invoice created successfully', { invoiceWID, invoiceNumber, appliedFallbacks, priorFailures });
 
+  const documentLabel = creditAdjustment ? 'credit adjustment' : 'invoice';
   return {
     success: true,
-    message: `Successfully created new invoice${invoiceNumber ? ` ${invoiceNumber}` : invoiceWID ? ` ${invoiceWID}` : ''} with supplier ${supplierWID ?? '(default)'}`,
+    message: `Successfully created new ${documentLabel}${invoiceNumber ? ` ${invoiceNumber}` : invoiceWID ? ` ${invoiceWID}` : ''} with supplier ${supplierWID ?? '(default)'}`,
     invoiceWID,
     invoiceNumber,
     appliedFallbacks,
     suppliersInvoiceNumber: finalBuildOptions.suppliersInvoiceNumber,
     ...(priorFailures.length ? { priorFailures } : {}),
     ...(createdInvoice ? { createdInvoice } : {}),
+    ...(creditOutcome ? { creditAdjustment: creditOutcome } : {}),
   };
 }
 

@@ -89,6 +89,12 @@ export const CREATE_CONVERSATION_SUPPLIER_INVOICES_TABLE = `
   );
 `;
 
+// A credit memo is booked as a Supplier Invoice Adjustment, which resend and duplicate checks must read differently
+// from a supplier invoice.
+export const ADD_CONVERSATION_SUPPLIER_INVOICES_DOCUMENT_KIND = `
+  ALTER TABLE conversation_supplier_invoices ADD COLUMN IF NOT EXISTS document_kind VARCHAR(32) NOT NULL DEFAULT 'invoice';
+`;
+
 // Supplier invoice numbers the agent made up for invoices that print none, one row per source document in a
 // conversation. The assigned number is stable across re-triggers (same document hash, same number) and a sibling
 // invoice that generates the same number takes the supplier-plus-service-date number, then -2, -3 ... suffixes.
@@ -353,6 +359,7 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
 
       // Conversation invoice registry (create-invoice resend dedupe); its UNIQUE key is the lookup index
       await pool.query(CREATE_CONVERSATION_SUPPLIER_INVOICES_TABLE);
+      await pool.query(ADD_CONVERSATION_SUPPLIER_INVOICES_DOCUMENT_KIND);
       await pool.query(CREATE_CONVERSATION_INVOICE_CLAIMS_TABLE);
       await pool.query(CREATE_CONVERSATION_GENERATED_INVOICE_NUMBERS_TABLE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);

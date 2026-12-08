@@ -167,6 +167,7 @@ describe('Database Library', () => {
       expect(mockRelease).toHaveBeenCalledTimes(1);
       const initSql = mockQuery.mock.calls.map(([sql]) => String(sql));
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_supplier_invoices'))).toBe(true);
+      expect(initSql.some((sql) => sql.includes('ALTER TABLE conversation_supplier_invoices ADD COLUMN IF NOT EXISTS document_kind'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_invoice_claims'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS invoice_cluster_plans'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_generated_invoice_numbers'))).toBe(true);
