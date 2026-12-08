@@ -262,12 +262,12 @@ invoice number, and concurrent double-fires.
   decides (a failed read stops the run; the claim is released at the end); a
   saved credit adjustment under its number puts it on the credit path, and
   otherwise the run is a plain per-file invoice that is never updated by a
-  resend. Because the claim key has no supplier, a per-file run that finds the
+  resend. Because the claim key has no supplier, a per-file run (credit or not) that finds the
   claim held waits (2s polls, up to 120s) rather than skipping, since per-file
   events are never retried; past that it fails with a Slack error and creates
   nothing. The created invoice is recorded in the registry (kind `invoice`), so
   a later run that reads the same document as a credit memo finds it and skips
-  with manual review instead of booking an adjustment beside it. A canceled credit adjustment is
+  with manual review instead of booking an adjustment beside it. The row key has no supplier either: a credit (or a credit-kind row) that meets a row saved for a different supplier skips with manual review and does not tell AP to cancel either document, and a plain per-file invoice beside another supplier's credit row is booked as usual without overwriting that row. A canceled credit adjustment is
   replaced only by a file known to be newer than the saved watermark (the
   per-file request carries `receivedAt`); an unknown date or watermark never
   revives it. The

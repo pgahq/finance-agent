@@ -2177,12 +2177,13 @@ async function processInvoiceCluster(
     const legacyDocument = !clusteringEnabled && !creditMemo.isCreditMemo;
     const registryActive = Boolean(conversationId && registryNumber);
     let legacyPath = false;
+    let otherSupplierRow = false;
     if (registryActive && conversationId && registryNumber) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
       let claimed = await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken);
-      if (!claimed && legacyDocument) {
-        // The claim key has no supplier, so a per-file run for another supplier's invoice with this number can hold it.
+      if (!claimed && !clusteringEnabled) {
+        // The claim key has no supplier, so a per-file run for another supplier's document with this number can hold it.
         // That run is not a duplicate of this one, and a per-file event is never retried, so wait for it instead of skipping.
         const deadline = Date.now() + LEGACY_CLAIM_WAIT_MS;
         while (!claimed && Date.now() < deadline) {
@@ -2207,8 +2208,13 @@ async function processInvoiceCluster(
       }
       run.invoiceClaim = { conversationId, supplierInvoiceNumber: registryNumber, claimToken };
       const savedRow = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
-      legacyPath = legacyDocument && savedRow?.documentKind !== 'credit_adjustment';
+      // The key has no supplier, so the row can belong to another supplier's document with the same number.
+      otherSupplierRow = Boolean(
+        isRealSupplier(savedRow?.supplierWid) && resolvedSupplierWID && savedRow.supplierWid !== resolvedSupplierWID
+      );
+      legacyPath = legacyDocument && (savedRow?.documentKind !== 'credit_adjustment' || otherSupplierRow);
       const existing = legacyPath ? undefined : savedRow;
+      otherSupplierRow = otherSupplierRow && Boolean(savedRow);
       const registeredSupplierWID = isRealSupplier(existing?.supplierWid) ? existing.supplierWid : undefined;
       const supplierChanged = Boolean(
         registeredSupplierWID && resolvedSupplierWID && registeredSupplierWID !== resolvedSupplierWID
@@ -2266,6 +2272,20 @@ async function processInvoiceCluster(
           ...(skipRegistrySyncFailed ? { registrySync: 'failed' } : {}),
         }, conversationId, intercomAppId));
       };
+
+      if (existing && creditDocument && supplierChanged) {
+        // Another supplier's document under the same number: neither side may be treated as the other's duplicate or
+        // replacement, and AP is not told to cancel either one.
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          ...sharedSlackDetails,
+          invoiceWID: existing.workdayInvoiceWid,
+          invoiceNumber: existing.workdayInvoiceNumber,
+          skipped: true,
+          needsManualReview: true,
+          skipReason: `Supplier invoice number ${extractedSuppliersInvoiceNumber} is already recorded in this conversation for ${invoiceLabel} on a different supplier, so no ${creditMemo.isCreditMemo ? 'credit adjustment' : 'invoice'} was created. Enter this document in Workday by hand if it is separate; leave ${invoiceLabel} as it is.`,
+        }, conversationId, intercomAppId));
+        return;
+      }
 
       if (existing && creditDocument) {
         const prior = await priorCreditMemoDocument(context, existing);
@@ -2463,8 +2483,9 @@ async function processInvoiceCluster(
       ? replacedInvoice.workdayInvoiceNumber ?? replacedInvoice.workdayInvoiceWid
       : undefined;
     // A plain per-file create is recorded too, so a later run that reads the same document as a credit finds it; the
-    // registry row never drives an update for it (a legacy document reads no existing row).
-    const trackResends = registryActive;
+    // registry row never drives an update for it (a legacy document reads no existing row). A row that belongs to another
+    // supplier's document is left as it is.
+    const trackResends = registryActive && !(legacyPath && otherSupplierRow);
     const createCurrency = await decideCurrency(submitSupplierWID, false);
     const createOutcome = await submitNewSupplierInvoice(context, {
       supplierWID: submitSupplierWID,

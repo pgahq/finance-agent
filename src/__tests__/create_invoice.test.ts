@@ -7944,6 +7944,56 @@ describe('create_invoice', () => {
           expect(second.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
         });
 
+        it('waits for the claim when a detected credit loses the first attempt, instead of skipping', async () => {
+          jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+          try {
+            const modules = creditRequire();
+            modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+            modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+            modules.registry.acquireConversationInvoiceClaim.mockResolvedValueOnce(false).mockResolvedValue(true);
+            modules.registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+            modules.workday.submitNewSupplierInvoice.mockResolvedValue(booked({ unlinkedReason: 'none named' }));
+
+            const processing = modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+            await jest.advanceTimersByTimeAsync(10_000);
+            await processing;
+
+            expect(modules.registry.acquireConversationInvoiceClaim).toHaveBeenCalledTimes(2);
+            expect(modules.workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+
+        it('does not tell AP to cancel another supplier\'s invoice when a credit finds the same number on a different supplier', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(creditEnrichment());
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(creditLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ documentKind: 'invoice', supplierWid: 'another-supplier-wid' }));
+          modules.workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, isCanceled: false, status: 'Draft', editable: true });
+
+          await modules.processor({ data: [{ ...creditRequest(), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+          const details = modules.slack.notifyResult.mock.calls[0][3];
+          expect(details).toMatchObject({ skipped: true, needsManualReview: true });
+          expect(details.skipReason).toContain('different supplier');
+          expect(details.skipReason).not.toMatch(/cancel it/i);
+        });
+
+        it('books a plain per-file invoice beside another supplier\'s credit adjustment with the same number, and leaves that row alone', async () => {
+          const modules = creditRequire();
+          modules.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(baseEnrichmentResult);
+          modules.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+          modules.registry.getConversationSupplierInvoice.mockResolvedValue(registered({ supplierInvoiceNumber: 'INV-001', supplierWid: 'another-supplier-wid' }));
+
+          await modules.processor({ data: [{ ...attachmentRequest('new-invoices/req-scan/scan.pdf', 'scan.pdf'), conversationId: '1234567890' }] } as any);
+
+          expect(modules.workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+          expect(modules.workday.getSupplierInvoiceAdjustmentStatus).not.toHaveBeenCalled();
+          expect(modules.registry.upsertConversationSupplierInvoice).not.toHaveBeenCalled();
+        });
+
         it('waits for a run on another supplier that holds the claim for the same number, then books its own invoice', async () => {
           jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
           try {
