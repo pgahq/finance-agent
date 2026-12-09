@@ -2279,7 +2279,8 @@ async function processInvoiceCluster(
     const chargesInLines = Boolean(emailBudgetSplit?.headerChargesRolledIn);
     const submitFreightAmount = chargesInLines ? undefined : extractedFreightAmount;
     const submitTaxAmount = chargesInLines ? undefined : billedTaxAmount;
-    const submitFreightCleared = chargesInLines || freightCleared;
+    // A settled final balance bills no freight, so a resend must not leave the saved draft's freight on top of it.
+    const submitFreightCleared = chargesInLines || freightCleared || Boolean(balanceTax?.settled);
     const submitTaxCleared = chargesInLines || billedTaxCleared;
     if (chargesInLines) chargeCheck = [];
 

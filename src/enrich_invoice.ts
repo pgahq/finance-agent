@@ -672,7 +672,7 @@ async function processInvoice(
       retainage: result.extractedRetainage,
       emailBalanceDue: result.emailBalanceDue,
       balanceReason: verifiedBalanceReason(result.emailBalanceDue?.reason, invoiceData.emailContext?.plainTextBody),
-      savedFreightAmount: savedInvoiceFreightAmount(detailedInvoice),
+      savedFreightAmount: freightCleared ? 0 : savedInvoiceFreightAmount(detailedInvoice),
       lineSubtotal: result.extractedLineSubtotal,
       amountDue: extractedAmountDue,
       freightAmount: extractedFreightAmount,

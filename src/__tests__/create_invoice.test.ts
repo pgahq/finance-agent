@@ -9764,6 +9764,43 @@ describe('create_invoice', () => {
       expect(updateArgs.buildNotes([])).toContain('Balance invoice: "Total Contract Price" is $23,887.00 but the amount due is $5,909.50');
     });
 
+    it('clears the saved draft freight on a resend update of a settled final balance, so the draft totals the amount due (fictional fixture)', async () => {
+      const { processor, workday, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
+      enableClustering(loadEnv);
+      invoiceLines.buildFinalInvoiceLines.mockImplementation((lines: any[]) => Promise.resolve({
+        lines: lines.map((line, index) => ({
+          lineOrder: index + 1,
+          description: line.description,
+          quantity: line.quantity,
+          unitCost: Number(String(line.unitCost).replace(/[$,]/g, '')),
+          extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+        })),
+        appliedFallbacks: {},
+      }));
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        ...smallDueHeader,
+        extractedInvoiceLines: smallDueRows,
+      });
+      registry.getConversationSupplierInvoice.mockResolvedValue(registeredInvoice());
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor({
+        data: [{
+          conversationId: '1234567890',
+          clustered: true,
+          attachments: [{ ...attachmentRequest('new-invoices/req-2/v2.pdf', 'v2.pdf'), receivedAt: 200 }],
+        }],
+      } as any);
+
+      const updateArgs = workday.submitSupplierInvoiceUpdate.mock.calls[0][1];
+      expect(updateArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 200 })]);
+      expect(updateArgs.extractedAmountDue).toBe('$200.00');
+      expect(updateArgs.extractedFreightAmount).toBeUndefined();
+      expect(updateArgs.freightCleared).toBe(true);
+      expect(updateArgs.taxCleared).toBe(true);
+    });
+
     it('builds a pay-application line at the current payment due on a resend update (SUPIN-474922)', async () => {
       const { processor, workday, invoiceEnrichment, invoiceLines, registry, loadEnv } = freshRequire();
       enableClustering(loadEnv);
