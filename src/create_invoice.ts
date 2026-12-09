@@ -190,6 +190,7 @@ import {
   getSupplierInvoiceSupplierWid,
   isPurchaseOrderClosedForInvoicing,
   isPurchaseOrderLineFallback,
+  isPurchaseOrderLineNoteFallback,
   loadPurchaseOrder,
   lookupOriginalInvoice,
   markPurchaseOrderLineAvailability,
@@ -2202,7 +2203,7 @@ async function processInvoiceCluster(
     };
     const isDueDateFallback = (f: AppliedFallback) => f.field === 'dueDate';
     const isCurrencyFallback = (f: AppliedFallback) => f.field === 'currency';
-    const isListedInNotes = (f: AppliedFallback) => !isPurchaseOrderLineFallback(f) && !isAmountCheck(f) && !isDueDateFallback(f);
+    const isListedInNotes = (f: AppliedFallback) => !isPurchaseOrderLineNoteFallback(f) && !isAmountCheck(f) && !isDueDateFallback(f);
     const buildNotes = (appliedFallbacks: AppliedFallback[]) => {
       const assigneeOmitted = appliedFallbacks.some((f) => f.label === 'omitted assignee');
       const listedFallbacks = appliedFallbacks.filter(isListedInNotes);

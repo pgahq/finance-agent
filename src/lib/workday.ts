@@ -1129,9 +1129,12 @@ function savedLinesKeepingPoWording(charges: SubmittedCharges): string[] {
     .map((line: any) => String(line.Item_Description));
 }
 
+const SAVED_DESCRIPTION_LABEL_PREFIX = 'Kept the saved description of ';
+
 function keptPoWordingLabel(descriptions: string[]): string {
+  const plural = descriptions.length > 1;
   const named = descriptions.map(description => `"${description}"`).join(', ');
-  return `kept the PO line's wording on ${named} after removing its PO line reference; the supplier's wording is not saved on the draft, so a later update may read ${descriptions.length > 1 ? 'these lines' : 'this line'} as freight or tax and move ${descriptions.length > 1 ? 'them' : 'it'} to the header. Check ${descriptions.length > 1 ? 'their' : 'its'} description and coding`;
+  return `${SAVED_DESCRIPTION_LABEL_PREFIX}${named} after removing ${plural ? 'their' : 'its'} PO line reference. The draft holds no fresh supplier text to check ${plural ? 'them' : 'it'} against, and a saved description can be the supplier's own or the PO line's. If ${plural ? 'they read' : 'it reads'} as freight or tax, a later update may move ${plural ? 'them' : 'the line'} to the header. Check ${plural ? 'their' : 'its'} description and coding.`;
 }
 
 function fallbackLobExcludeIds(): string[] {
@@ -3897,6 +3900,7 @@ export function purchaseOrderLineFallbackNote(label: string, purchaseOrderNumber
   if (label === QUANTITY_PO_LINE_REFERENCE_LABEL) return quantityPurchaseOrderLineNote(purchaseOrderNumber);
   if (label === OMITTED_PO_LINE_REFERENCE_LABEL) return closedPurchaseOrderLineNote(purchaseOrderNumber);
   if (label === CONSUMED_PO_LINE_REFERENCE_LABEL) return consumedPurchaseOrderLinesNote(purchaseOrderNumber);
+  if (label.startsWith(SAVED_DESCRIPTION_LABEL_PREFIX)) return label;
   return undefined;
 }
 
@@ -3904,9 +3908,15 @@ export function isPurchaseOrderLineFallback(fallback: Pick<AppliedFallback, 'fie
   return fallback.field === 'purchaseOrderLine' || fallback.field === 'consumedPurchaseOrderLine' || fallback.field === 'quantityPurchaseOrderLine';
 }
 
+// Fallbacks whose sentence goes in the PO-lines note and the Slack PO notes. The saved-description warning is not an
+// isPurchaseOrderLineFallback: it does not mean the invoice was coded without PO line links.
+export function isPurchaseOrderLineNoteFallback(fallback: Pick<AppliedFallback, 'field'>): boolean {
+  return isPurchaseOrderLineFallback(fallback) || fallback.field === 'purchaseOrderLineWording';
+}
+
 export function formatPurchaseOrderLineFallbackNotes(fallbacks: AppliedFallback[], purchaseOrderNumber?: string): string {
   const notes = [...new Set(fallbacks
-    .filter(isPurchaseOrderLineFallback)
+    .filter(isPurchaseOrderLineNoteFallback)
     .map((fallback) => purchaseOrderLineFallbackNote(fallback.label, purchaseOrderNumber))
     .filter((note): note is string => !!note))];
   return notes.map((note) => `\n\nPurchase order lines: ${note}`).join('');
