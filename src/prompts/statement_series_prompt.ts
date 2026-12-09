@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const StatementSeriesPaymentSchema = z.object({
   label: z.string().describe('The printed label of the payment row (for example "Payment - Thank You", "ACH Payment").'),
   date: z.string().nullable().describe('The date printed on the payment row, normalized to YYYY-MM-DD. Null when no date is printed.'),
-  amount: z.string().describe('The payment amount as printed, without a minus sign or parentheses (for example "93,254.53").'),
+  amount: z.string().describe('The payment amount as printed, without a minus sign or parentheses (for example "1,234.56").'),
 });
 
 export const StatementSeriesFigureSchema = z.object({

@@ -120,6 +120,7 @@ import {
   freightFromRowsMessage,
   splitFreightLines,
   withComposedLineDescriptions,
+  formatChargeDollars,
   type FinalInvoiceLine,
 } from './lib/invoice_lines.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
@@ -655,6 +656,31 @@ async function resolveStatementSeries(
   return { status: 'ok', contexts: plan.statements.map((_, index) => statementSeriesContext(plan, index)) };
 }
 
+/**
+ * A statement an earlier submission already booked keeps its number (account plus statement month), so a draft for it
+ * can still be live when a later statement shows it paid. Never blocks: a failed lookup is said, not skipped.
+ */
+async function earlierStatementDraftNote(
+  context: ProcessingContext,
+  conversationId: string | undefined,
+  accountNumber: string | null,
+  statementDate: string
+): Promise<string> {
+  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber, invoiceDate: statementDate }).number;
+  if (!conversationId || !number) return ' Check Workday for a draft already booked for this statement from an earlier submission: it could not be looked up here.';
+  try {
+    const row = await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
+    if (row && await supplierDocumentIsLive(context, row.workdayInvoiceWid)) {
+      const label = row.workdayInvoiceNumber ?? row.workdayInvoiceWid;
+      return ` An earlier draft for it, ${label} (supplier invoice number ${number}), is still live in Workday and was left as it is: review it and cancel or correct it, because the payment means it should no longer bill the full balance.`;
+    }
+    return '';
+  } catch (error) {
+    debug('Could not look for an earlier draft of a settled statement', { error });
+    return ' Check Workday for a draft already booked for this statement from an earlier submission: the lookup failed.';
+  }
+}
+
 async function processNewInvoice(
   context: ProcessingContext,
   request: CreateInvoiceRequest,
@@ -743,10 +769,11 @@ async function processNewInvoice(
         }
         const settled = clusters.flatMap((cluster, index) => resolved.contexts[index].statements[index].owedCents <= 0 ? [{ cluster, index }] : []);
         if (settled.length) {
-          const lines = settled.map(({ cluster, index }) => {
+          const lines = await Promise.all(settled.map(async ({ cluster, index }) => {
             const statement = resolved.contexts[index].statements[index];
-            return `${cluster.primary.fileName} (statement dated ${statement.statementDate}) is fully covered by payments on a later statement, so no invoice was created for it.`;
-          });
+            const base = `${cluster.primary.fileName} (statement dated ${statement.statementDate}) is fully covered by payments on a later statement, so no invoice was created for it.`;
+            return base + await earlierStatementDraftNote(context, conversationId, statement.accountNumber, statement.statementDate);
+          }));
           await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
             attachments: requestFilenames(request),
             statementSeriesSettled: lines,
@@ -849,6 +876,25 @@ async function processNewInvoice(
         );
       }
     }
+    return;
+  }
+
+  // A statement-series job carries the plan of its siblings. The per-file path below would treat each backup
+  // statement as its own bill, so a processor that cannot honor the plan writes nothing and says so.
+  if (requestStatementSeries && attachments?.length && !clusteringEnabled) {
+    await notifyResult(
+      'create_invoice',
+      'error',
+      Date.now() - startTime,
+      slackInvoiceDetails({
+        attachments: requestFilenames(request),
+        ...(requestPlanId ? { planId: requestPlanId } : {}),
+      }, conversationId, intercomAppId, { email: assigneeEmail }),
+      new Error(
+        'A statement series job reached a processor with INVOICE_ATTACHMENT_CLUSTERING_ENABLED off, so nothing was created for it. ' +
+        'Turn the flag on and re-trigger the conversation; invoices already created for this conversation are not duplicated.'
+      )
+    );
     return;
   }
 
@@ -2466,6 +2512,7 @@ async function processInvoiceCluster(
         invoiceWID: skipForInvoice.workdayInvoiceWid,
         skipped: true,
         skipReason: `This document already has supplier invoice ${skipForInvoice.assignedNumber} in Workday from an earlier run for this conversation, so no new invoice was created.`
+          + (statementSeries ? ` This statement now bills ${formatChargeDollars(statementSeries.statements[statementSeries.index].owedCents / 100)} once the other statements are counted, and that draft was left as booked earlier: check its amount and correct it in Workday if it differs.` : '')
           + (skipForInvoice.otherSupplier ? ' That invoice is on a different supplier than this run resolved; move it to the right supplier in Workday if needed.' : ''),
       }, conversationId, intercomAppId));
       return;
@@ -2866,6 +2913,7 @@ async function processInvoiceCluster(
       ...(poClosedForInvoicing ? { omitPurchaseOrderLineReference: true } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
       ...(reimbursement ? { keepSupplier: true } : {}),
+      ...(statementSeries ? { requireTotalCents: statementSeries.statements[statementSeries.index].owedCents } : {}),
       ...(bookAsCredit && creditAdjustmentReasonId ? {
         creditAdjustment: {
           reasonId: creditAdjustmentReasonId,

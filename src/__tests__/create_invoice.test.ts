@@ -7874,7 +7874,7 @@ describe('create_invoice', () => {
       const [, submitArgs] = workday.submitNewSupplierInvoice.mock.calls[0];
       expect(submitArgs.attachments.map((att: { fileName: string }) => att.fileName)).toEqual(['sep.pdf', 'oct.pdf']);
       expect(submitArgs.buildNotes([])).toContain('Statement series: Statement 1 of 2 from account 40417 sent together');
-      expect(submitArgs.buildNotes([])).toContain('Only the $20,000.00 still owed was booked, as one line.');
+      expect(submitArgs.buildNotes([])).toContain('Only the $20,000.00 still owed was billed.');
       expect(submitArgs.buildNotes([])).toContain('Possible double payment');
 
       expect(lambda.InvokeCommand).toHaveBeenCalledTimes(1);
@@ -7906,6 +7906,76 @@ describe('create_invoice', () => {
       expect(submitArgs.buildNotes([])).toContain("includes $20,000.00 carried forward from earlier statements in this series");
       expect(submitArgs.buildNotes([])).toContain("Only this statement's $25,000.00 of charges was booked.");
       expect(submitArgs.extractedAmountDue).toBe('$25,000.00');
+    });
+
+    it('requires every attempt of a series draft to carry exactly what the statement bills', async () => {
+      const { processor, workday } = arrange([september, october]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].requireTotalCents).toBe(2_000_000);
+    });
+
+    it('leaves a live draft from an earlier submission alone and says what the statement now bills', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.reserveGeneratedInvoiceNumber.mockResolvedValue({ assignedNumber: '40417SEP26', reused: true, workdayInvoiceWid: 'wid-sep-draft' });
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipped: true, skipReason: expect.stringContaining('This statement now bills $20,000.00') })
+      );
+    });
+
+    it('writes nothing for a series job that reaches a worker with clustering off, instead of billing each backup statement', async () => {
+      const { processor, workday, slack, loadEnv, statementSeries, invoiceEnrichment } = arrange([september, october]);
+      const actual = jest.requireActual('../lib/statement_series.js');
+      const context = actual.statementSeriesContext(actual.planStatementSeries([september, october]), 1);
+      loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'false' });
+
+      await processor({
+        data: [{ conversationId: '1234567890', attachments: [octoberFile, septemberFile], clustered: true, planId: 'plan-1', clusterIndex: 1, clusterCount: 2, statementSeries: context }],
+      } as any);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(invoiceEnrichment.enrichInvoiceFromAttachments).not.toHaveBeenCalled();
+      expect(statementSeries.readStatementSeries).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'error',
+        expect.any(Number),
+        expect.anything(),
+        expect.objectContaining({ message: expect.stringContaining('INVOICE_ATTACHMENT_CLUSTERING_ENABLED off') })
+      );
+    });
+
+    it('names a live earlier draft of a statement a later statement shows paid in full', async () => {
+      const { processor, workday, slack, registry, invoiceEnrichment } = arrange([settledSeptember, figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 6_000_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 6_000_000 }],
+        newChargesCents: 2_500_000,
+        balanceDueCents: 2_500_000,
+      })]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAmountDue: '$25,000.00' });
+      registry.getConversationSupplierInvoice.mockResolvedValue({ workdayInvoiceWid: 'wid-sep-draft', workdayInvoiceNumber: 'SUPIN-500001' });
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(registry.getConversationSupplierInvoice).toHaveBeenCalledWith(expect.anything(), '1234567890', '40417SEP26');
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ statementSeriesSettled: [expect.stringContaining('SUPIN-500001 (supplier invoice number 40417SEP26), is still live in Workday and was left as it is')] })
+      );
     });
 
     it('creates nothing and asks AP to enter the statements when the two reads of them disagree', async () => {
