@@ -480,6 +480,45 @@ describe('selectSeriesBudgets', () => {
     }
   });
 
+  it('keeps a heading that names no statement apart from an unheaded budget', () => {
+    const absentMonth = [
+      { label: 'A', amount: '$20,000.00', sourceHeading: 'November Statement' },
+      { label: 'B', amount: '$25,000.00', sourceHeading: null },
+    ];
+
+    for (const index of [0, 1]) {
+      const selection = selectSeriesBudgets(absentMonth, contextFor([september, october], index), []);
+      expect(selection.splits).toEqual([]);
+      expect(selection.review).toContain('does not name exactly one of these statements');
+    }
+  });
+
+  describe('a single dollar budget when only one statement is billed', () => {
+    const settled = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, payments: [{ label: 'Payment', date: null, amountCents: 10_000 }], newChargesCents: 10_000, balanceDueCents: 10_000 }),
+    ];
+    const lone = (amount: string) => [{ label: 'A', amount, sourceHeading: null }];
+
+    it('codes the statement when the budget matches what it bills', () => {
+      expect(selectSeriesBudgets(lone('$100.00'), contextFor(settled, 1), []).splits).toHaveLength(1);
+    });
+
+    it('codes it with the remainder uncoded when a printed row explains the gap', () => {
+      const selection = selectSeriesBudgets(lone('$60.00'), contextFor(settled, 1), [4_000]);
+
+      expect(selection.splits).toHaveLength(1);
+      expect(selection.uncodedResidualCents).toBe(4_000);
+    });
+
+    it('applies no budget when no printed row explains the gap', () => {
+      const selection = selectSeriesBudgets(lone('$60.00'), contextFor(settled, 1), [1_500]);
+
+      expect(selection.splits).toEqual([]);
+      expect(selection.review).toBeDefined();
+    });
+  });
+
   it('gives a budget headed to a statement that is not billed to nobody', () => {
     const settled = [
       figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),

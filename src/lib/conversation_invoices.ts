@@ -156,6 +156,7 @@ interface GeneratedInvoiceNumberRow {
   supplier_wid?: string;
   amount_due?: string | null;
   same_document?: boolean;
+  statement_date?: string | null;
 }
 
 /** A comparable form of the printed amount due ("$1,350.00" and "1350" are the same), or null when unreadable. */
@@ -281,11 +282,11 @@ export async function findGeneratedNumberHoldersAcrossConversations(
 export async function findGeneratedInvoicesByBaseNumber(
   db: DatabaseConnection,
   params: { conversationId: string; numbers: string[]; excludeDocumentHash?: string }
-): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string }>> {
+): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string; statementDate: string | null }>> {
   const numbers = [...new Set(params.numbers.filter(Boolean))];
   if (numbers.length === 0) return [];
   const rows = (await db.query(
-    `SELECT supplier_wid, assigned_number, workday_invoice_wid
+    `SELECT supplier_wid, assigned_number, workday_invoice_wid, statement_date
        FROM conversation_generated_invoice_numbers
       WHERE conversation_id = $1 AND base_number = ANY($2::text[]) AND workday_invoice_wid IS NOT NULL
         AND ($3::text IS NULL OR document_hash <> $3)`,
@@ -295,6 +296,7 @@ export async function findGeneratedInvoicesByBaseNumber(
     supplierWid: row.supplier_wid ?? '',
     assignedNumber: row.assigned_number,
     workdayInvoiceWid: row.workday_invoice_wid ?? '',
+    statementDate: row.statement_date ?? null,
   }));
 }
 
@@ -328,7 +330,7 @@ const MAX_GENERATED_NUMBER_SUFFIX = 50;
  */
 export async function reserveGeneratedInvoiceNumber(
   db: DatabaseConnection,
-  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null }
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null; statementDate?: string | null }
 ): Promise<GeneratedInvoiceNumberReservation> {
   const { conversationId, supplierWid, documentHash } = params;
   const eventLastDay = params.eventLastDay ?? null;
@@ -378,11 +380,11 @@ export async function reserveGeneratedInvoiceNumber(
   ): Promise<{ reserved: true } | { reserved: false; raced?: GeneratedInvoiceNumberReservation }> => {
     const inserted = (await db.query(
       `INSERT INTO conversation_generated_invoice_numbers
-         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day, statement_date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT DO NOTHING
        RETURNING assigned_number`,
-      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay]
+      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay, params.statementDate ?? null]
     )) as GeneratedInvoiceNumberRow[];
     if (inserted.length) return { reserved: true };
     const raced = await findByDocument();

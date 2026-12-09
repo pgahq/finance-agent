@@ -131,6 +131,12 @@ export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY = `
   ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS event_last_day VARCHAR(10);
 `;
 
+// The date of the statement a generated number was reserved for, so a later copy of that statement is told apart from a
+// different statement of the same account in the same month.
+export const ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_STATEMENT_DATE = `
+  ALTER TABLE conversation_generated_invoice_numbers ADD COLUMN IF NOT EXISTS statement_date VARCHAR(10);
+`;
+
 // The cross-conversation duplicate lookup filters by supplier and then by base number, event day or document hash; the
 // table's own keys all start with the conversation, so these keep that lookup off a full scan as the table grows.
 // They are built CONCURRENTLY so invoice writes are never blocked (see ensureConcurrentIndex).
@@ -436,6 +442,7 @@ export async function getDatabaseConnection(env: NodeJS.ProcessEnv): Promise<Dat
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_AMOUNT_DUE);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_CONTESTED);
       await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_EVENT_LAST_DAY);
+      await pool.query(ADD_CONVERSATION_GENERATED_INVOICE_NUMBERS_STATEMENT_DATE);
       for (const index of GENERATED_INVOICE_NUMBERS_LOOKUP_INDEXES) {
         await ensureConcurrentIndex(pool, index);
       }

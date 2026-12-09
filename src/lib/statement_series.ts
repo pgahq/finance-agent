@@ -598,12 +598,15 @@ export function selectSeriesBudgets<T extends SeriesBudget>(
   const lastBilled = billed[billed.length - 1];
   const headings = splits.map((split) => headingStatementIndex(split.sourceHeading, series.statements));
   const withoutDollars = amounts.some((amount) => amount == null || amount <= 0);
+  if (splits.some((split, position) => split.sourceHeading?.trim() && headings[position] === undefined)) {
+    return none('The email lists a budget under a heading that does not name exactly one of these statements, so the invoice was not split by budget.');
+  }
 
   if (billed.length <= 1) {
     if (headings.some((heading) => heading !== undefined && heading !== billed[0])) {
       return none('The email lists a budget under a statement that is not billed, so the invoice was not split by budget.');
     }
-    if (splits.length < 2 || withoutDollars) return { splits };
+    if (withoutDollars) return { splits };
   } else if (withoutDollars) {
     return none('The email splits the cost by percentage, evenly, or without dollar amounts, which cannot be tied to one statement of several, so the invoice was not split by budget.');
   }

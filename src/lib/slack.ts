@@ -865,7 +865,7 @@ export async function notifyResult(
     : seriesManualEntry
     ? `⚠️ *${lambdaName}* found several statements it cannot book; enter them manually (nothing created) in ${timeText}`
     : seriesSettled
-    ? `⚠️ *${lambdaName}* skipped a statement already paid by a later statement (no invoice for it) in ${timeText}`
+    ? `⚠️ *${lambdaName}* skipped a statement with nothing left to bill (no invoice for it) in ${timeText}`
     : needsManualReview
     ? `⚠️ *${lambdaName}* needs manual review${invoiceRef} (resend not applied) in ${timeText}`
     : skippedInvoice

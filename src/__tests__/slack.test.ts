@@ -736,7 +736,7 @@ describe('notifyResult', () => {
     });
 
     const texts = postedSlackTexts(global.fetch as jest.Mock);
-    expect(texts).toContain('skipped a statement already paid by a later statement');
+    expect(texts).toContain('skipped a statement with nothing left to bill');
     expect(texts).toContain('is fully covered by payments on a later statement');
   });
 
