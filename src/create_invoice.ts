@@ -49,6 +49,7 @@ import {
   parseAndClusterInvoiceAttachments,
   type ClassifiedAttachment,
   type ClusterableAttachment,
+  type InvoiceAttachmentCluster,
 } from './lib/invoice_attachment_clustering.js';
 import { invoiceAttachmentClusteringMode } from './lib/invoice_attachment_clustering_flag.js';
 import { snapshotAgentWrite } from './lib/invoice_snapshots.js';
@@ -56,6 +57,7 @@ import {
   acquireConversationInvoiceClaim,
   getConversationSupplierInvoice,
   findGeneratedInvoicesForDocument,
+  findGeneratedInvoicesByBaseNumber,
   findGeneratedHoldersOfDocuments,
   generatedNumberAmountKey,
   recordGeneratedInvoiceNumberInvoice,
@@ -119,10 +121,25 @@ import {
   freightFromRowsMessage,
   splitFreightLines,
   withComposedLineDescriptions,
+  formatChargeDollars,
   type FinalInvoiceLine,
 } from './lib/invoice_lines.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
+import {
+  applyStatementSeries,
+  formatStatementSeriesNotes,
+  lookupDoublePaymentLeads,
+  planStatementSeries,
+  readStatementSeries,
+  selectSeriesBudgets,
+  normalizeAccount as normalizeStatementAccount,
+  statementSeriesAmountDueNote,
+  statementSeriesContext,
+  statementSeriesLines,
+  statementSeriesManualEntry,
+  type StatementSeriesContext,
+} from './lib/statement_series.js';
 import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, type BalanceInvoiceInput, planPartialPayment, poTotalReviewNote, resolveBalancePoLineTie, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
 import {
   findNotePurchaseOrders,
@@ -503,6 +520,8 @@ export interface CreateInvoiceRequest {
   /** Cluster plan row this fanned-out record processes (`invoice_cluster_plans`). */
   planId?: string;
   clusterIndex?: number;
+  /** Set when this cluster is one dated statement of a series of the same account; carries what the series says is owed. */
+  statementSeries?: StatementSeriesContext;
   conversationPdf?: {
     s3Key: string;
     fileName: string;
@@ -549,7 +568,7 @@ async function fanOutCluster(
   clusterFiles: CreateInvoiceAttachment[],
   shared: Pick<
     CreateInvoiceRequest,
-    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex'
+    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex' | 'statementSeries'
   >
 ): Promise<void> {
   if (!process.env.AWS_STACK_NAME) {
@@ -608,6 +627,118 @@ async function reportShadowClustering(
   }
 }
 
+type StatementSeriesResolution =
+  | { status: 'manual'; reason: string }
+  | { status: 'ok'; contexts: StatementSeriesContext[] };
+
+/**
+ * Reads the figures of a series of statements twice, checks that they agree and tie to the cent, and says what is
+ * still owed on each. Anything that cannot be confirmed stops the run with a manual-entry message: booking each
+ * statement at its printed balance would pay the carried-forward balance twice.
+ */
+async function resolveStatementSeries(
+  clusters: InvoiceAttachmentCluster[],
+  buffers: Map<string, Buffer>,
+  abortSignal?: AbortSignal
+): Promise<StatementSeriesResolution> {
+  const documents = clusters.map((cluster) => ({
+    fileName: cluster.primary.fileName,
+    contentType: cluster.primary.contentType,
+    buffer: buffers.get(cluster.primary.s3Key),
+  }));
+  if (documents.some((document) => !document.buffer)) {
+    return { status: 'manual', reason: 'a statement could not be loaded to read its figures' };
+  }
+  const read = await readStatementSeries(documents as Array<{ fileName: string; contentType: string; buffer: Buffer }>, abortSignal);
+  if (read.status === 'failed') return { status: 'manual', reason: read.reason };
+  const plan = planStatementSeries(read.statements);
+  if (!plan.ok) return { status: 'manual', reason: plan.reason };
+  const datesMatch = plan.statements.every((statement, index) => statement.statementDate === clusters[index].primary.invoiceDate);
+  if (!datesMatch) return { status: 'manual', reason: 'the statement dates read from the documents do not match the dates the attachments were grouped by' };
+  return { status: 'ok', contexts: plan.statements.map((_, index) => statementSeriesContext(plan, index)) };
+}
+
+interface LiveStatementDraft {
+  /** The Workday invoice number when the registry has it, else the Workday id; empty for an unresolved reservation. */
+  label: string;
+  /** The supplier invoice number the draft was submitted under. */
+  number: string;
+  /**
+   * `confirmed` when the draft was reserved for this statement date under a supplier compatible with this run's.
+   * `possible` when a row of the same account and month cannot prove it: a row from before statement dates were kept,
+   * another supplier, or a printed-number row. `unresolved` when the number was reserved for this statement but no
+   * Workday invoice is recorded: Workday may have accepted a draft before the save failed.
+   */
+  match: 'confirmed' | 'possible' | 'unresolved';
+}
+
+function suppliersCompatible(a: string, b: string): boolean {
+  return a === b || a === '' || b === '';
+}
+
+/**
+ * Live Workday drafts that an earlier submission or an earlier copy of this statement may have created. The key is the
+ * statement's account plus month (its generated number's base), looked up in both the printed-number table and the
+ * generated-number table under any supplier of the conversation, then narrowed by the statement's full date: a row
+ * kept for another date is a different bill and is left out, and a row that cannot prove its date or supplier is
+ * reported as a possible match. `excludeReservation` leaves out only the reservation this run will reuse (the same
+ * document under the same supplier), which the same-document path covers; the same file under another supplier is still
+ * looked at. `supplierWid` is this run's supplier when it is known.
+ */
+async function findLiveStatementDrafts(
+  context: ProcessingContext,
+  conversationId: string,
+  accountNumber: string | null,
+  statementDate: string,
+  options: { excludeReservation?: { documentHash: string; supplierWid: string }; supplierWid?: string } = {}
+): Promise<LiveStatementDraft[]> {
+  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber: normalizeStatementAccount(accountNumber), invoiceDate: statementDate }).number;
+  if (!number) throw new Error('no statement key');
+  const drafts = new Map<string, LiveStatementDraft>();
+  const printed = options.excludeReservation ? undefined : await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
+  if (printed && await supplierDocumentIsLive(context, printed.workdayInvoiceWid)) {
+    drafts.set(printed.workdayInvoiceWid, { label: printed.workdayInvoiceNumber ?? printed.workdayInvoiceWid, number, match: 'possible' });
+  }
+  const generated = await findGeneratedInvoicesByBaseNumber(context.dbConnection, {
+    conversationId,
+    numbers: [number],
+    ...(options.excludeReservation ? { excludeReservation: options.excludeReservation } : {}),
+  });
+  for (const held of generated) {
+    if (held.statementDate && held.statementDate !== statementDate) continue;
+    if (!held.workdayInvoiceWid) {
+      drafts.set(`unresolved:${held.assignedNumber}`, { label: '', number: held.assignedNumber, match: 'unresolved' });
+      continue;
+    }
+    if (drafts.has(held.workdayInvoiceWid)) continue;
+    if (!(await supplierDocumentIsLive(context, held.workdayInvoiceWid))) continue;
+    const proven = Boolean(held.statementDate) && options.supplierWid !== undefined && suppliersCompatible(held.supplierWid, options.supplierWid);
+    drafts.set(held.workdayInvoiceWid, { label: held.workdayInvoiceWid, number: held.assignedNumber, match: proven ? 'confirmed' : 'possible' });
+  }
+  const order = { confirmed: 0, possible: 1, unresolved: 2 } as const;
+  return [...drafts.values()].sort((a, b) => order[a.match] - order[b.match]);
+}
+
+/** The notice for a settled statement. A failed lookup is said instead of skipped, and never blocks the run. */
+async function earlierStatementDraftNote(
+  context: ProcessingContext,
+  conversationId: string | undefined,
+  accountNumber: string | null,
+  statementDate: string
+): Promise<string> {
+  const unchecked = (why: string) => ` Check Workday for a draft already booked for this statement from an earlier submission: ${why}.`;
+  if (!conversationId) return unchecked('it could not be looked up here');
+  try {
+    const drafts = await findLiveStatementDrafts(context, conversationId, accountNumber, statementDate);
+    return drafts.map((draft) => draft.match === 'unresolved'
+      ? ` The number ${draft.number}, which may be this statement's, was reserved by an earlier submission but no Workday invoice is recorded for it, and Workday may have accepted a draft before that was saved. Search Workday for supplier invoice number ${draft.number} and confirm the supplier, account, and full statement date before changing anything: if it is this statement's draft, the payment means it should no longer bill the full balance.`
+      : ` A draft that may be for it, ${draft.label} (supplier invoice number ${draft.number}, same account and statement month), is still live in Workday and was left as it is. Check that it is this statement's draft before cancelling or correcting it: the payment means that draft should no longer bill the full balance.`).join('');
+  } catch (error) {
+    debug('Could not look for an earlier draft of a settled statement', { error });
+    return unchecked('the lookup failed');
+  }
+}
+
 async function processNewInvoice(
   context: ProcessingContext,
   request: CreateInvoiceRequest,
@@ -638,6 +769,7 @@ async function processNewInvoice(
     supersededFileNames,
     planId: requestPlanId,
     clusterIndex: requestClusterIndex,
+    statementSeries: requestStatementSeries,
   } = request;
   const clusteringEnabled = isInvoiceAttachmentClusteringEnabled();
 
@@ -663,6 +795,7 @@ async function processNewInvoice(
     let firstOtherClustersLatestReceivedAt: number | undefined;
     let firstSupersededFileNames: string[] = [];
     let unrelated: ClassifiedAttachment[] = [];
+    let seriesContexts: Array<StatementSeriesContext | undefined> = [];
     const preloadedBuffers = new Map<string, Buffer>();
     const planId = randomUUID();
     let clusterCount = 0;
@@ -680,10 +813,41 @@ async function processNewInvoice(
       if (clustering.clusters.length === 0) {
         throw new Error('Invoice attachment clustering returned no clusters');
       }
-      const clusterFiles = clustering.clusters.map((cluster) => [cluster.primary, ...cluster.supporting]);
+      let clusters = clustering.clusters;
+      seriesContexts = clusters.map(() => undefined);
+      if (clustering.statementSeries) {
+        const resolved = await resolveStatementSeries(clusters, preloadedBuffers, abortSignal);
+        if (resolved.status === 'manual') {
+          debug('Statement series not booked', { reason: resolved.reason });
+          await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+            attachments: requestFilenames(request),
+            statementSeriesManualEntry: statementSeriesManualEntry(resolved.reason, clusters.map((cluster) => cluster.primary.fileName)),
+          }, conversationId, intercomAppId));
+          return;
+        }
+        const settled = clusters.flatMap((cluster, index) => resolved.contexts[index].statements[index].owedCents <= 0 ? [{ cluster, index }] : []);
+        if (settled.length) {
+          const lines = await Promise.all(settled.map(async ({ cluster, index }) => {
+            const statement = resolved.contexts[index].statements[index];
+            const base = statement.settledBy.length
+              ? `${cluster.primary.fileName} (statement dated ${statement.statementDate}) is fully covered by payments on a later statement, so no invoice was created for it.`
+              : `${cluster.primary.fileName} (statement dated ${statement.statementDate}) has nothing left to bill (its charges are zero or already paid), so no invoice was created for it.`;
+            return base + await earlierStatementDraftNote(context, conversationId, statement.accountNumber, statement.statementDate);
+          }));
+          await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+            attachments: requestFilenames(request),
+            statementSeriesSettled: lines,
+          }, conversationId, intercomAppId));
+        }
+        const keep = clusters.map((_, index) => resolved.contexts[index].statements[index].owedCents > 0);
+        clusters = clusters.filter((_, index) => keep[index]);
+        seriesContexts = resolved.contexts.filter((_, index) => keep[index]);
+        if (clusters.length === 0) return;
+      }
+      const clusterFiles = clusters.map((cluster) => [cluster.primary, ...cluster.supporting]);
       const othersLatest = (index: number) =>
         clusterMaxReceivedAt(clusterFiles.filter((_, other) => other !== index).flat());
-      const supersededNames = (index: number) => (clustering.clusters[index].superseded ?? []).map((file) => file.fileName);
+      const supersededNames = (index: number) => (clusters[index].superseded ?? []).map((file) => file.fileName);
       firstClusterFiles = clusterFiles[0];
       firstSupersededFileNames = supersededNames(0);
       firstOtherClustersLatestReceivedAt = othersLatest(0);
@@ -707,6 +871,7 @@ async function processNewInvoice(
             clusterIndex: offset + 1,
             ...(supersededNames(offset + 1).length ? { supersededFileNames: supersededNames(offset + 1) } : {}),
             ...(otherLatest != null ? { otherClustersLatestReceivedAt: otherLatest } : {}),
+            ...(seriesContexts[offset + 1] ? { statementSeries: seriesContexts[offset + 1] } : {}),
           });
         })
       );
@@ -748,6 +913,7 @@ async function processNewInvoice(
         otherClustersLatestReceivedAt: firstOtherClustersLatestReceivedAt,
         clusterCount,
         supersededFileNames: firstSupersededFileNames,
+        ...(seriesContexts[0] ? { statementSeries: seriesContexts[0] } : {}),
         preloadedBuffers,
         plan: { planId, clusterIndex: 0 },
         startTime,
@@ -773,6 +939,30 @@ async function processNewInvoice(
     return;
   }
 
+  // A statement-series job carries the plan of its siblings. The per-file path below would treat each backup
+  // statement as its own bill, so a processor that cannot honor the plan writes nothing and says so.
+  if (requestStatementSeries && attachments?.length && !clusteringEnabled) {
+    if (requestPlanId && requestClusterIndex != null) {
+      await markInvoiceClusterUndispatched(context.dbConnection, requestPlanId, requestClusterIndex).catch((error: unknown) => {
+        debug('Could not mark a refused series cluster as failed', { error });
+      });
+    }
+    await notifyResult(
+      'create_invoice',
+      'error',
+      Date.now() - startTime,
+      slackInvoiceDetails({
+        attachments: requestFilenames(request),
+        ...(requestPlanId ? { planId: requestPlanId } : {}),
+      }, conversationId, intercomAppId, { email: assigneeEmail }),
+      new Error(
+        'A statement series job reached a processor with INVOICE_ATTACHMENT_CLUSTERING_ENABLED off, so nothing was created for it. ' +
+        'Turn the flag on and re-trigger the conversation; invoices already created for this conversation are not duplicated.'
+      )
+    );
+    return;
+  }
+
   // A processor whose cached flag is off never groups, even for a clustered fan-out record, so a
   // flag flip mid-flight falls back to one invoice per PDF rather than a cluster the registry skips.
   if (attachments?.length && clusteringEnabled) {
@@ -789,6 +979,7 @@ async function processNewInvoice(
       otherClustersLatestReceivedAt,
       ...(requestClusterCount != null ? { clusterCount: requestClusterCount } : {}),
       supersededFileNames,
+      ...(requestStatementSeries ? { statementSeries: requestStatementSeries } : {}),
       ...(clustered && requestPlanId && requestClusterIndex != null
         ? { plan: { planId: requestPlanId, clusterIndex: requestClusterIndex } }
         : {}),
@@ -855,6 +1046,7 @@ interface ClusterInvoiceInput {
   otherClustersLatestReceivedAt?: number;
   clusterCount?: number;
   supersededFileNames?: string[];
+  statementSeries?: StatementSeriesContext;
   /** Buffers already downloaded for classification in this invocation, keyed by S3 key. */
   preloadedBuffers?: Map<string, Buffer>;
   /** Cluster plan row this run owns; claimed before any work so a duplicate delivery does nothing. */
@@ -1046,6 +1238,7 @@ async function processInvoiceCluster(
     otherClustersLatestReceivedAt,
     clusterCount,
     supersededFileNames,
+    statementSeries,
     preloadedBuffers,
     startTime,
     clustered,
@@ -1166,7 +1359,7 @@ async function processInvoiceCluster(
     const parsedPo = prefetchedPo.purchaseOrder;
     const stubCompany = enrichmentStubCompany(parsedPo);
 
-    const result = await enrichInvoiceFromAttachments(
+    const enriched = await enrichInvoiceFromAttachments(
       stubInvoice,
       processedAttachments,
       undefined,
@@ -1178,10 +1371,44 @@ async function processInvoiceCluster(
       undefined,
       reimbursement
     );
-    debug('Enrichment result:', result);
+    debug('Enrichment result:', enriched);
+
+    // One statement of a series bills what the series says is still owed, with the budgets the email lists for it.
+    const seriesBudgets = statementSeries
+      ? selectSeriesBudgets(
+        (enriched.emailBudgetSplits ?? []).filter((split) => split != null),
+        statementSeries,
+        (enriched.extractedInvoiceLines ?? []).flatMap((line) => {
+          const amount = line.totalPrice ? parseExtractedAmount(line.totalPrice) : undefined;
+          return amount != null && amount > 0 ? [Math.round(amount * 100)] : [];
+        })
+      )
+      : undefined;
+    const result: typeof enriched = statementSeries && seriesBudgets
+      ? {
+        ...applyStatementSeries(enriched, statementSeries),
+        ...(enriched.emailBudgetSplits?.length ? { emailBudgetSplits: seriesBudgets.splits } : {}),
+      }
+      : enriched;
+    if (statementSeries) debug('Statement series applied', { index: statementSeries.index, amountDue: result.extractedAmountDue, budgets: seriesBudgets?.splits.length, uncoded: seriesBudgets?.uncodedResidualCents });
 
     if (result.supplier.status === 'error') {
       throw new Error(`Invoice enrichment returned error status: ${result.supplier.reason}`);
+    }
+    // Grouping saw no invoice number on any statement. A number the invoice read finds anyway would route this draft to
+    // the resend update path, which does not carry the series total check, so the two reads disagree and nothing is written.
+    if (statementSeries && result.extractedAccountNumber
+      && normalizeStatementAccount(result.extractedAccountNumber) !== normalizeStatementAccount(statementSeries.statements[statementSeries.index].accountNumber)) {
+      throw new Error(
+        `The invoice read of ${fileName} found account ${result.extractedAccountNumber}, but the statement series read account ${statementSeries.statements[statementSeries.index].accountNumber}. ` +
+        'Nothing was written; enter the statements manually.'
+      );
+    }
+    if (statementSeries && normalizeClusterInvoiceNumber(result.extractedSuppliersInvoiceNumber)) {
+      throw new Error(
+        `The invoice read of ${fileName} found invoice number ${result.extractedSuppliersInvoiceNumber}, but the statements were grouped as a series because none printed one. ` +
+        'Nothing was written; enter the statements manually.'
+      );
     }
 
     const multiInvoice = multiInvoiceReview({
@@ -1243,9 +1470,12 @@ async function processInvoiceCluster(
     let emailCompany = namedCompany ?? referenceCompany;
 
     const extractedServiceDate = normalizePrintedDate(result.extractedServiceDate) ?? undefined;
+    // A series statement is numbered from the account both series reads agreed on, never from the invoice read alone: a
+    // read that misses it would give the first draft a supplier-prefix number that a corrected copy could not find.
+    const invoiceAccountNumber = statementSeries ? normalizeStatementAccount(statementSeries.statements[statementSeries.index].accountNumber) : result.extractedAccountNumber;
     const composedSuppliersInvoiceNumber = describeSuppliersInvoiceNumber({
       invoiceNumber: result.extractedSuppliersInvoiceNumber,
-      accountNumber: result.extractedAccountNumber,
+      accountNumber: invoiceAccountNumber,
       invoiceDate: extractedInvoiceDate,
       serviceDate: extractedServiceDate,
       supplierName: supplierNameForInvoiceNumber(
@@ -1319,6 +1549,49 @@ async function processInvoiceCluster(
         break;
       }
     }
+    // A corrected copy of a statement has new bytes, so the reservation below would give it a -2 suffix and Workday
+    // would accept a second draft beside the first. Two copies can also reach this check before either has saved a
+    // Workday id, so the statement is claimed first (account plus full date, held through the Workday write and the
+    // registry update). The claim is taken before the lookup, and the lookup then finds the first draft by the
+    // statement's account and month: nothing is written and AP is shown that draft and what this copy bills. A failed
+    // lookup stops the run, since it cannot be ruled out that a draft exists.
+    if (statementSeries && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
+      const planned = statementSeries.statements[statementSeries.index];
+      const claim = { conversationId, supplierInvoiceNumber: `statement:${normalizeStatementAccount(planned.accountNumber) ?? ''}:${planned.statementDate}`, claimToken: randomUUID() };
+      if (!(await acquireConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken))) {
+        debug('Another run holds the claim for this statement; skipping', { conversationId, claim: claim.supplierInvoiceNumber });
+        run.invoiceClaimContended = true;
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+          ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+          skipped: true,
+          inProgressElsewhere: true,
+          skipReason: 'Another run is already processing this statement; skipped to avoid a duplicate. Re-trigger the conversation to check it again.',
+        }, conversationId, intercomAppId));
+        return;
+      }
+      run.invoiceClaim = claim;
+      const heldDrafts = await findLiveStatementDrafts(context, conversationId, planned.accountNumber, planned.statementDate, {
+        excludeReservation: { documentHash: generatedNumberDocumentHash, supplierWid: submitSupplierWID ?? '' },
+        supplierWid: submitSupplierWID ?? '',
+      });
+      if (heldDrafts.length) {
+        const [held] = heldDrafts;
+        debug('Statement already has a live draft from another copy; not booked', { conversationId, suppliersInvoiceNumber: held.number, match: held.match });
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+          ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+          skipped: true,
+          skipReason: held.match === 'unresolved'
+            ? `This statement's number ${held.number} was reserved by an earlier copy, but no Workday invoice is recorded for it, and Workday may have accepted a draft before the run saved its id, so no second invoice was created. Search Workday for supplier invoice number ${held.number} and confirm the supplier, account, and full statement date before changing anything: if there is a draft for this statement, correct it if this copy's ${formatChargeDollars(planned.owedCents / 100)} differs; if there is none, re-trigger with the original files or enter this statement by hand.`
+            : `${held.match === 'confirmed'
+            ? `This statement already has a live draft in Workday, ${held.label} (supplier invoice number ${held.number}), from an earlier copy of it, so no second invoice was created.`
+            : `A live draft that may be this statement's, ${held.label} (supplier invoice number ${held.number}, same account and statement month), is in Workday, and it could not be confirmed to be this statement's (its date or supplier was not recorded or differs), so no second invoice was created.`
+          } This copy bills ${formatChargeDollars(planned.owedCents / 100)}: check that draft and correct it in Workday if it differs, or enter this statement by hand if it is a different bill.`,
+        }, conversationId, intercomAppId));
+        return;
+      }
+    }
     // A payment to a person must not be made twice. A re-exported copy of a claim already invoiced in this conversation
     // has new bytes, so the reservation would give it a -2 suffix and Workday would accept a second draft. A signed
     // resend of a blank form has a new date and so a new number. Another document of the same payee with the same
@@ -1330,7 +1603,7 @@ async function processInvoiceCluster(
     const eventBasedNumber = eventDay
       ? describeSuppliersInvoiceNumber({
         invoiceNumber: result.extractedSuppliersInvoiceNumber,
-        accountNumber: result.extractedAccountNumber,
+        accountNumber: invoiceAccountNumber,
         invoiceDate: eventDay,
         supplierName: supplierNameForInvoiceNumber(
           result.supplier.extractedInformation?.supplierName,
@@ -1448,6 +1721,7 @@ async function processInvoiceCluster(
         documentHash: generatedNumberDocumentHash,
         amountDue: result.extractedAmountDue,
         eventLastDay: eventDay,
+        ...(statementSeries ? { statementDate: statementSeries.statements[statementSeries.index].statementDate } : {}),
       })
       : undefined;
     // Two copies can both pass the read above before either reserves. Only one gets the number; a copy that was given a
@@ -1861,6 +2135,7 @@ async function processInvoiceCluster(
           chargeWithheld,
         }),
         ...budgetCompanies,
+        ...(seriesBudgets?.uncodedResidualCents ? { uncodedResidualCents: seriesBudgets.uncodedResidualCents } : {}),
       });
 
     if (balancePlan?.applied && balancePlan.lumpSum) {
@@ -2085,6 +2360,7 @@ async function processInvoiceCluster(
       poLineNote && `PO line review: ${poLineNote}`,
       poQuantityNote && `PO line quantity: ${poQuantityNote}`,
       emailBudgetSplit?.review && `Budget split review: ${emailBudgetSplit.review}`,
+      seriesBudgets?.review && `Budget split review: ${seriesBudgets.review}`,
       codingReferenceReviewLine(codingReferenceOutcome),
     ].filter((note): note is string => Boolean(note));
 
@@ -2178,6 +2454,22 @@ async function processInvoiceCluster(
         ...(extractedSuppliersInvoiceNumber ? { excludeSuppliersInvoiceNumber: extractedSuppliersInvoiceNumber } : {}),
       }),
     });
+    // A statement whose balance a later statement partly paid may already be covered in Workday; look for leads, never block.
+    const doublePaymentLeads = statementSeries
+      ? await lookupDoublePaymentLeads(statementSeries.statements[statementSeries.index], {
+        supplierWID: submitSupplierWID,
+        defaultSupplierWID: DEFAULT_SUPPLIER_WID,
+        find: (supplierWID, totalCents) => findSupplierInvoiceNumbersByTotal(context, {
+          supplierWID,
+          totalCents,
+          ...earlierInvoiceWindow(undefined),
+          ...(extractedSuppliersInvoiceNumber ? { excludeSuppliersInvoiceNumber: extractedSuppliersInvoiceNumber } : {}),
+        }),
+      })
+      : undefined;
+    const seriesNotes = formatStatementSeriesNotes(statementSeries, doublePaymentLeads)
+      + (seriesBudgets?.review ? `\n\nBudget split review: ${seriesBudgets.review}` : '');
+    const seriesSlackLines = statementSeries ? statementSeriesLines(statementSeries, doublePaymentLeads) : [];
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
@@ -2189,7 +2481,7 @@ async function processInvoiceCluster(
       && !(extractedSuppliersInvoiceNumber.startsWith(`${composedFromDate}-`) && /^\d+$/.test(extractedSuppliersInvoiceNumber.slice(composedFromDate.length + 1)))
       ? extractedSuppliersInvoiceNumber
       : undefined;
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + seriesNotes + (result.extractedPerRowChargeNote ? `\n\nPer-row charges: ${result.extractedPerRowChargeNote}` : '') + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -2291,6 +2583,7 @@ async function processInvoiceCluster(
         amountDue: extractedAmountDue,
         ...(billedPlan?.amountDueNote && billedPlanApplied ? { amountDueNote: billedPlan.amountDueNote } : {}),
         ...(result.extractedStatementCarryForward ? { amountDueNote: statementAmountDueNote(result.extractedStatementCarryForward) } : {}),
+        ...(statementSeries ? { amountDueNote: statementSeriesAmountDueNote(statementSeries) } : {}),
         suppliersInvoiceNumber: extractedSuppliersInvoiceNumber,
         freightAmount: extractedFreightAmount,
         taxAmount: billedTaxAmount,
@@ -2320,6 +2613,7 @@ async function processInvoiceCluster(
       ...(balancePlan?.slackLines.length ? { balanceInvoice: balancePlan.slackLines } : {}),
       ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement) } : {}),
       ...(emailBudgetSplit?.applied ? { budgetSplit: describeEmailBudgetSplit(emailBudgetSplit) } : {}),
+      ...(seriesSlackLines.length ? { statementSeries: seriesSlackLines } : {}),
     };
 
     // This document already produced an invoice, under its reserved number or under another supplier an earlier
@@ -2345,6 +2639,7 @@ async function processInvoiceCluster(
         invoiceWID: skipForInvoice.workdayInvoiceWid,
         skipped: true,
         skipReason: `This document already has supplier invoice ${skipForInvoice.assignedNumber} in Workday from an earlier run for this conversation, so no new invoice was created.`
+          + (statementSeries ? ` This statement now bills ${formatChargeDollars(statementSeries.statements[statementSeries.index].owedCents / 100)} once the other statements are counted, and that draft was left as booked earlier: check its amount and correct it in Workday if it differs.` : '')
           + (skipForInvoice.otherSupplier ? ' That invoice is on a different supplier than this run resolved; move it to the right supplier in Workday if needed.' : ''),
       }, conversationId, intercomAppId));
       return;
@@ -2744,7 +3039,8 @@ async function processInvoiceCluster(
       ...(result.bankingInfoPrinted ? { bankingInfoIncluded: true } : {}),
       ...(poClosedForInvoicing ? { omitPurchaseOrderLineReference: true } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
-      ...(reimbursement ? { keepSupplier: true } : {}),
+      ...(reimbursement || statementSeries ? { keepSupplier: true } : {}),
+      ...(statementSeries ? { requireTotalCents: statementSeries.statements[statementSeries.index].owedCents } : {}),
       ...(bookAsCredit && creditAdjustmentReasonId ? {
         creditAdjustment: {
           reasonId: creditAdjustmentReasonId,

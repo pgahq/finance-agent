@@ -1,5 +1,6 @@
 import {
   acquireConversationInvoiceClaim,
+  findGeneratedInvoicesByBaseNumber,
   findGeneratedInvoicesForDocument,
   findGeneratedNumberHoldersAcrossConversations,
   findGeneratedHoldersOfDocuments,
@@ -179,8 +180,16 @@ describe('reserveGeneratedInvoiceNumber', () => {
     await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['MORG110626'], documentHash: hash('b'), amountDue: '250.00', eventLastDay: '2026-11-06' });
     const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO conversation_generated_invoice_numbers'));
     expect(inserts[0][0]).toContain('event_last_day');
-    expect(inserts[0][1]).toEqual(['123', 'supplier-wid', 'MORG110626', 'MORG110626', hash('a'), null, '2026-11-06']);
-    expect(inserts.at(-1)?.[1]).toEqual(['123', 'supplier-wid', 'MORG110626-2', 'MORG110626', hash('b'), '250.00', '2026-11-06']);
+    expect(inserts[0][1]).toEqual(['123', 'supplier-wid', 'MORG110626', 'MORG110626', hash('a'), null, '2026-11-06', null]);
+    expect(inserts.at(-1)?.[1]).toEqual(['123', 'supplier-wid', 'MORG110626-2', 'MORG110626', hash('b'), '250.00', '2026-11-06', null]);
+  });
+
+  it('records the statement date a series number was reserved for', async () => {
+    const { db, query } = generatedNumbersDb();
+    await reserveGeneratedInvoiceNumber(db, { ...base, candidates: ['40417SEP26'], documentHash: hash('a'), statementDate: '2026-09-25' });
+    const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO conversation_generated_invoice_numbers'));
+    expect(inserts[0][0]).toContain('statement_date');
+    expect(inserts[0][1]).toEqual(['123', 'supplier-wid', '40417SEP26', '40417SEP26', hash('a'), null, null, '2026-09-25']);
   });
 
   it('returns the number an earlier run gave the same document without inserting', async () => {
@@ -762,5 +771,27 @@ describe('releaseGeneratedInvoiceNumber', () => {
     await releaseGeneratedInvoiceNumber(db, { conversationId: '123', supplierWid: 'wid-payee', documentHash: 'hash-new', assignedNumber: 'MORG110626-2' });
     expect(query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM conversation_generated_invoice_numbers'), ['123', 'wid-payee', 'hash-new', 'MORG110626-2']);
     expect(query.mock.calls[0][0]).toContain('workday_invoice_wid IS NULL');
+  });
+});
+
+describe('findGeneratedInvoicesByBaseNumber', () => {
+  it('asks for reservations of the base number by letters and digits, leaving out only the excluded document and supplier', async () => {
+    const query = jest.fn().mockResolvedValue([{ supplier_wid: 'w', assigned_number: '40417SEP26-2', workday_invoice_wid: 'wid-1', statement_date: '2026-09-25' }]);
+    const db = { query, close: jest.fn() } as unknown as DatabaseConnection;
+
+    const found = await findGeneratedInvoicesByBaseNumber(db, { conversationId: '123', numbers: ['40417SEP26', '40417-sep26'], excludeReservation: { documentHash: 'h'.repeat(64), supplierWid: 'w' } });
+
+    expect(found).toEqual([{ supplierWid: 'w', assignedNumber: '40417SEP26-2', workdayInvoiceWid: 'wid-1', statementDate: '2026-09-25' }]);
+    expect(query.mock.calls[0][0]).toContain("regexp_replace(base_number, '[^A-Za-z0-9]', '', 'g')");
+    expect(query.mock.calls[0][0]).not.toContain('workday_invoice_wid IS NOT NULL');
+    expect(query.mock.calls[0][1]).toEqual(['123', ['40417SEP26'], 'h'.repeat(64), 'w']);
+  });
+
+  it('does not query when there is no number', async () => {
+    const query = jest.fn();
+    const db = { query, close: jest.fn() } as unknown as DatabaseConnection;
+
+    await expect(findGeneratedInvoicesByBaseNumber(db, { conversationId: '123', numbers: [] })).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 });

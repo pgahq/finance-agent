@@ -977,6 +977,43 @@ describe('invoice OCR pass', () => {
       });
     });
 
+    describe('per-row service and tax columns (fictional)', () => {
+      const row = (description: string, totalPrice: string) => ({ ...ocrResponse.extractedInvoiceLines[0], description, quantity: null, unitCost: '', totalPrice });
+      const perRowResponse = (overrides: Partial<InvoiceOcrResponse> = {}): InvoiceOcrResponse => ({
+        ...ocrResponse,
+        extractedAmountDue: '$2,016.00',
+        extractedTaxAmount: '',
+        extractedTaxLabel: '',
+        extractedTaxRate: '',
+        extractedOtherCharges: [{ label: '5001 - TAX', amount: '$70.00' }, { label: '5002 - TAX', amount: '$30.00' }],
+        extractedSummaryCharges: [{ label: '5001 - SVC/GRAT', amount: '$180.00' }, { label: '5003 - SVC/GRAT', amount: '$36.00' }],
+        extractedLineSubtotal: { label: '', amount: '' },
+        extractedInvoiceLines: [row('5001 - Welcome Dinner', '$1,000.00'), row('5002 - Golf Shop', '$500.00'), row('5003 - Banquet Room', '$200.00')],
+        ...overrides,
+      });
+
+      it('adds each row service amount to its row so the rows and tax reach the amount due without a second read', async () => {
+        mockGetAiResponse.mockResolvedValueOnce(perRowResponse());
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(mockGetAiResponse).toHaveBeenCalledTimes(1);
+        expect(result?.extractedInvoiceLines?.map((line) => line.totalPrice)).toEqual(['1180.00', '$500.00', '236.00']);
+        expect(result?.extractedSummaryCharges).toBeNull();
+        expect(result?.extractedOtherCharges).toHaveLength(2);
+        expect(result?.extractedPerRowChargeNote).toContain('Service/Gratuity amount was added to its own row');
+      });
+
+      it('leaves the rows as read when the columns do not close the gap', async () => {
+        mockGetAiResponse.mockResolvedValue(perRowResponse({ extractedAmountDue: '$2,100.00' }));
+
+        const result = await extractInvoiceDocuments([pdf]);
+
+        expect(result?.extractedInvoiceLines?.map((line) => line.totalPrice)).toEqual(['$1,000.00', '$500.00', '$200.00']);
+        expect(result?.extractedPerRowChargeNote).toBeUndefined();
+      });
+    });
+
     describe('payroll recharge missing-row retry (fictional)', () => {
       const withCells = (rows: typeof payrollRechargeRows) => rows.map(row => ({
         ...row,
@@ -1402,6 +1439,7 @@ describe('invoice OCR pass', () => {
         amount: '$15,000',
         percent: null,
         equalShare: null,
+        sourceHeading: null,
         company: null,
         event: null,
         lineOfBusiness: null,
@@ -1451,7 +1489,7 @@ describe('invoice OCR pass', () => {
         invoiceLineQuantityDisplayed: true,
         extractedInvoiceLines: ocrResult.extractedInvoiceLines,
       });
-      expect(Object.keys(merged).sort()).toEqual(Object.keys({ ...InvoiceMatchingSchema.shape, ...ocrResult, extractedRowsAddedOnSecondRead: null, extractedSecondReadOutcome: null, extractedStatementCarryForward: null }).filter((key) => !key.startsWith('printed')).sort());
+      expect(Object.keys(merged).sort()).toEqual(Object.keys({ ...InvoiceMatchingSchema.shape, ...ocrResult, extractedRowsAddedOnSecondRead: null, extractedSecondReadOutcome: null, extractedStatementCarryForward: null, extractedPerRowChargeNote: null }).filter((key) => !key.startsWith('printed')).sort());
     });
 
     it('keeps the OCR payment terms name and drops terms the document does not print', () => {

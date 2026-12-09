@@ -180,6 +180,15 @@ jest.mock('../lib/invoice_attachment_clustering.js', () => {
   };
 });
 
+jest.mock('../lib/statement_series.js', () => {
+  const actual = jest.requireActual('../lib/statement_series.js');
+  return {
+    ...actual,
+    readStatementSeries: jest.fn(),
+    lookupDoublePaymentLeads: jest.fn().mockResolvedValue(undefined),
+  };
+});
+
 jest.mock('../lib/conversation_invoices.js', () => ({
   getConversationSupplierInvoice: jest.fn(),
   upsertConversationSupplierInvoice: jest.fn(),
@@ -199,6 +208,7 @@ jest.mock('../lib/conversation_invoices.js', () => ({
   findGeneratedHoldersOfDocuments: jest.fn().mockResolvedValue([]),
   findLikelyDuplicatesOfGeneratedNumber: jest.fn().mockResolvedValue([]),
   findGeneratedNumberHoldersAcrossConversations: jest.fn().mockResolvedValue([]),
+  findGeneratedInvoicesByBaseNumber: jest.fn().mockResolvedValue([]),
   releaseGeneratedInvoiceNumber: jest.fn().mockResolvedValue(undefined),
   generatedNumberAmountKey: jest.requireActual('../lib/conversation_invoices.js').generatedNumberAmountKey,
 }));
@@ -284,6 +294,7 @@ function freshRequire() {
     codingReference: require('../lib/coding_reference.js'),
     database: require('../lib/database.js'),
     clustering: require('../lib/invoice_attachment_clustering.js'),
+    statementSeries: require('../lib/statement_series.js'),
     s3: require('../lib/s3.js'),
     registry: require('../lib/conversation_invoices.js'),
     plans: require('../lib/invoice_cluster_plans.js'),
@@ -7806,6 +7817,466 @@ describe('create_invoice', () => {
         appliedFallbacks: expect.arrayContaining(['supplier invoice number suffixed with -20260928170000']),
       }),
     );
+  });
+
+  describe('statement series', () => {
+    const septemberFile = { s3Key: 'new-invoices/req-1/1-sep.pdf', fileName: 'sep.pdf', contentType: 'application/pdf', kind: 'supporting', supportingKind: 'statement', invoiceDate: '2026-09-25', accountNumber: '40417', isAccountStatement: true };
+    const octoberFile = { s3Key: 'new-invoices/req-1/2-oct.pdf', fileName: 'oct.pdf', contentType: 'application/pdf', kind: 'supporting', supportingKind: 'statement', invoiceDate: '2026-10-25', accountNumber: '40417', isAccountStatement: true };
+    const figures = (overrides: Record<string, unknown>) => ({ fileName: 'sep.pdf', accountNumber: '40417', previousBalanceCents: null, payments: [], newChargesCents: null, aging: null, ...overrides });
+    const september = figures({ statementDate: '2026-09-25', balanceDueCents: 8_000_000 });
+    const october = figures({
+      fileName: 'oct.pdf',
+      statementDate: '2026-10-25',
+      previousBalanceCents: 8_000_000,
+      payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 6_000_000 }],
+      newChargesCents: 2_500_000,
+      balanceDueCents: 4_500_000,
+    });
+    const settledSeptember = figures({ statementDate: '2026-09-25', balanceDueCents: 6_000_000 });
+    const seriesRequest = { data: [{ conversationId: '1234567890', attachments: [septemberFile, octoberFile] }] } as any;
+
+    function arrange(statements: unknown[]) {
+      const mocks = freshRequire();
+      mocks.loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'true', AWS_STACK_NAME: 'finance-agent' });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockResolvedValue(defaultFinalLines);
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        extractedSuppliersInvoiceNumber: null,
+        extractedAmountDue: '$80,000.00',
+        extractedInvoiceLines: [{ description: 'Member charges', quantity: null, unitCost: null, totalPrice: '80,000.00', hasDiscount: false }],
+      });
+      mocks.clustering.parseAndClusterInvoiceAttachments.mockImplementation(
+        async (files: Array<{ s3Key: string }>, load: (key: string) => Promise<Buffer>) => {
+          await Promise.all(files.map((file) => load(file.s3Key)));
+          return {
+            classified: [septemberFile, octoberFile],
+            clustering: {
+              clusters: [
+                { primary: septemberFile, supporting: [octoberFile], fallback: false },
+                { primary: octoberFile, supporting: [septemberFile], fallback: false },
+              ],
+              unrelated: [],
+              statementSeries: { accountNumber: '40417', supplierName: 'Lakeview Country Club' },
+            },
+          };
+        }
+      );
+      mocks.statementSeries.readStatementSeries.mockResolvedValue({ status: 'agreed', statements });
+      return mocks;
+    }
+
+    it('books the earlier statement for what is still owed and fans the later one out with the series plan', async () => {
+      const { processor, workday, lambda, statementSeries } = arrange([september, october]);
+
+      await processor(seriesRequest);
+
+      expect(statementSeries.readStatementSeries).toHaveBeenCalledTimes(1);
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+      const [, submitArgs] = workday.submitNewSupplierInvoice.mock.calls[0];
+      expect(submitArgs.attachments.map((att: { fileName: string }) => att.fileName)).toEqual(['sep.pdf', 'oct.pdf']);
+      expect(submitArgs.buildNotes([])).toContain('Statement series: Statement 1 of 2 from account 40417 sent together');
+      expect(submitArgs.buildNotes([])).toContain('Only the $20,000.00 still owed was billed.');
+      expect(submitArgs.buildNotes([])).toContain('Possible double payment');
+
+      expect(lambda.InvokeCommand).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(lambda.InvokeCommand.mock.calls[0][0].Payload);
+      expect(payload.data[0].attachments.map((att: { fileName: string }) => att.fileName)).toEqual(['oct.pdf', 'sep.pdf']);
+      expect(payload.data[0].statementSeries).toMatchObject({ accountNumber: '40417', index: 1 });
+      expect(payload.data[0].statementSeries.statements.map((statement: { owedCents: number }) => statement.owedCents)).toEqual([2_000_000, 2_500_000]);
+    });
+
+    it('bills a fanned-out later statement for its own new charges and not the carried-forward balance', async () => {
+      const { processor, workday, invoiceEnrichment } = arrange([september, october]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        extractedSuppliersInvoiceNumber: null,
+        extractedAmountDue: '$45,000.00',
+        extractedInvoiceLines: [{ description: 'Member charges', quantity: null, unitCost: null, totalPrice: '25,000.00', hasDiscount: false }],
+      });
+      const actual = jest.requireActual('../lib/statement_series.js');
+      const planned = actual.planStatementSeries([september, october]);
+      const statementSeries = actual.statementSeriesContext(planned, 1);
+
+      await processor({
+        data: [{ conversationId: '1234567890', attachments: [octoberFile, septemberFile], clustered: true, planId: 'plan-1', clusterIndex: 1, clusterCount: 2, statementSeries }],
+      } as any);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+      const [, submitArgs] = workday.submitNewSupplierInvoice.mock.calls[0];
+      expect(submitArgs.buildNotes([])).toContain('Statement series: Statement 2 of 2 from account 40417 sent together');
+      expect(submitArgs.buildNotes([])).toContain("includes $20,000.00 carried forward from earlier statements in this series");
+      expect(submitArgs.buildNotes([])).toContain("Only this statement's $25,000.00 of charges was booked.");
+      expect(submitArgs.extractedAmountDue).toBe('$25,000.00');
+    });
+
+    it('requires every attempt of a series draft to carry exactly what the statement bills', async () => {
+      const { processor, workday } = arrange([september, october]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].requireTotalCents).toBe(2_000_000);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].keepSupplier).toBe(true);
+    });
+
+    it('leaves a live draft from an earlier submission alone and says what the statement now bills', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.reserveGeneratedInvoiceNumber.mockResolvedValue({ assignedNumber: '40417SEP26', reused: true, workdayInvoiceWid: 'wid-sep-draft' });
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipped: true, skipReason: expect.stringContaining('This statement now bills $20,000.00') })
+      );
+    });
+
+    it('writes nothing for a corrected copy of a statement whose earlier copy has a live draft, and shows AP that draft', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-old-draft' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ conversationId: '1234567890', numbers: ['40417SEP26'], excludeReservation: { documentHash: expect.any(String), supplierWid: expect.any(String) } }));
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipped: true, skipReason: expect.stringContaining('This copy bills $20,000.00') })
+      );
+    });
+
+    it('does not name a draft kept for a different date of the same month in the settled notice', async () => {
+      const { processor, workday, slack, registry, invoiceEnrichment } = arrange([settledSeptember, figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 6_000_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 6_000_000 }],
+        newChargesCents: 2_500_000,
+        balanceDueCents: 2_500_000,
+      })]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAmountDue: '$25,000.00' });
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-other-day', statementDate: '2026-09-02' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      const settled = slack.notifyResult.mock.calls.map((call: unknown[]) => call[3]).find((details: any) => details?.statementSeriesSettled) as any;
+      expect(settled.statementSeriesSettled[0]).not.toContain('wid-other-day');
+    });
+
+    it('says a final zero-balance statement has nothing to bill rather than claiming a later payment', async () => {
+      const { processor, workday, slack } = arrange([figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }), figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 10_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 10_000 }],
+        newChargesCents: 0,
+        balanceDueCents: 0,
+      })]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      const settled = slack.notifyResult.mock.calls.map((call: unknown[]) => call[3]).find((details: any) => details?.statementSeriesSettled) as any;
+      expect(settled.statementSeriesSettled).toHaveLength(2);
+      expect(settled.statementSeriesSettled[0]).toContain('fully covered by payments on a later statement');
+      expect(settled.statementSeriesSettled[1]).toContain('has nothing left to bill');
+      expect(settled.statementSeriesSettled[1]).not.toContain('later statement');
+    });
+
+    it('claims the statement before looking for a draft, and writes nothing when another run holds the claim', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.acquireConversationInvoiceClaim.mockResolvedValue(false);
+
+      await processor(seriesRequest);
+
+      expect(registry.acquireConversationInvoiceClaim).toHaveBeenCalledWith(expect.anything(), '1234567890', 'statement:40417:2026-09-25', expect.any(String));
+      expect(registry.findGeneratedInvoicesByBaseNumber).not.toHaveBeenCalled();
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipped: true, inProgressElsewhere: true })
+      );
+    });
+
+    it('numbers a statement from the account the series read even when the invoice read misses it', async () => {
+      const { processor, registry } = arrange([september, october]);
+
+      await processor(seriesRequest);
+
+      expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ candidates: ['40417SEP26'], statementDate: '2026-09-25' })
+      );
+    });
+
+    it('writes nothing when the invoice read finds a different account than the series read', async () => {
+      const { processor, workday, invoiceEnrichment } = arrange([september, october]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAccountNumber: '99999', extractedAmountDue: '$80,000.00' });
+
+      await processor(seriesRequest).catch(() => undefined);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+    });
+
+    it('ignores a draft kept for a different statement date and holds one that cannot prove its date', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-other-day', statementDate: '2026-09-10' }]);
+
+      await processor(seriesRequest);
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+
+      workday.submitNewSupplierInvoice.mockClear();
+      slack.notifyResult.mockClear();
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-no-date', statementDate: null }]);
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('could not be confirmed to be this statement') })
+      );
+    });
+
+    it('holds a draft of the same date under another supplier as a possible match, not a confirmed one', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'another-real-supplier', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-other-supplier', statementDate: '2026-09-25' }]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('could not be confirmed to be this statement') })
+      );
+    });
+
+    it('holds a corrected copy when an earlier copy reserved the number but its Workday id was never saved', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-25' }]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('no Workday invoice is recorded for it') })
+      );
+    });
+
+    it('looks past only the reservation this run reuses, so a changed supplier still meets an unsaved first write', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'default-supplier', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-25' }]);
+
+      await processor(seriesRequest);
+
+      const lookup = registry.findGeneratedInvoicesByBaseNumber.mock.calls[0][1];
+      expect(lookup.excludeReservation).toEqual({ documentHash: expect.any(String), supplierWid: expect.any(String) });
+      expect(lookup).not.toHaveProperty('excludeDocumentHash');
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+    });
+
+    it('holds a corrected copy against a draft numbered with the old punctuated account and no statement date', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40-417SEP26', workdayInvoiceWid: 'wid-old-draft', statementDate: null }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('40-417SEP26') })
+      );
+    });
+
+    it('tells AP to confirm supplier, account and date before changing a settled statement\'s unresolved reservation', async () => {
+      const { processor, slack, registry } = arrange([figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }), figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 10_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 10_000 }],
+        newChargesCents: 0,
+        balanceDueCents: 0,
+      })]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'another-supplier', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: null }]);
+
+      await processor(seriesRequest);
+
+      const settled = slack.notifyResult.mock.calls.map((call: unknown[]) => call[3]).find((details: any) => details?.statementSeriesSettled) as any;
+      expect(settled.statementSeriesSettled[0]).toContain('which may be this statement');
+      expect(settled.statementSeriesSettled[0]).toContain('confirm the supplier, account, and full statement date before changing anything');
+      expect(settled.statementSeriesSettled[0]).not.toContain('cancel or correct');
+    });
+
+    it('ignores an unsaved reservation kept for a different statement date', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-02' }]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses one normalized account for the claim, the reservation, and the lookup when only punctuation differs', async () => {
+      const dashed = (overrides: Record<string, unknown>) => figures({ accountNumber: 'A-123', ...overrides });
+      const { processor, registry, invoiceEnrichment } = arrange([
+        dashed({ statementDate: '2026-09-25', balanceDueCents: 8_000_000 }),
+        dashed({ fileName: 'oct.pdf', statementDate: '2026-10-25', previousBalanceCents: 8_000_000, payments: [{ label: 'ACH', date: '2026-10-05', amountCents: 6_000_000 }], newChargesCents: 2_500_000, balanceDueCents: 4_500_000 }),
+      ]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAccountNumber: 'A123', extractedAmountDue: '$80,000.00' });
+
+      await processor(seriesRequest);
+
+      expect(registry.acquireConversationInvoiceClaim).toHaveBeenCalledWith(expect.anything(), '1234567890', 'statement:A123:2026-09-25', expect.any(String));
+      expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ candidates: ['A123SEP26'] }));
+      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ numbers: ['A123SEP26'] }));
+    });
+
+    it('books the statement when the draft an earlier copy created is no longer live', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-old-draft' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: false, status: 'Canceled', isCanceled: true });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes nothing when the invoice read finds a number the grouping did not see', async () => {
+      const { processor, workday, invoiceEnrichment } = arrange([september, october]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: 'INV-9', extractedAmountDue: '$80,000.00' });
+
+      await processor(seriesRequest).catch(() => undefined);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(workday.submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
+    });
+
+    it('writes nothing for a series job that reaches a worker with clustering off, instead of billing each backup statement', async () => {
+      const { processor, workday, slack, loadEnv, statementSeries, invoiceEnrichment, plans } = arrange([september, october]);
+      const actual = jest.requireActual('../lib/statement_series.js');
+      const context = actual.statementSeriesContext(actual.planStatementSeries([september, october]), 1);
+      loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'false' });
+
+      await processor({
+        data: [{ conversationId: '1234567890', attachments: [octoberFile, septemberFile], clustered: true, planId: 'plan-1', clusterIndex: 1, clusterCount: 2, statementSeries: context }],
+      } as any);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(invoiceEnrichment.enrichInvoiceFromAttachments).not.toHaveBeenCalled();
+      expect(statementSeries.readStatementSeries).not.toHaveBeenCalled();
+      expect(plans.markInvoiceClusterUndispatched).toHaveBeenCalledWith(expect.anything(), 'plan-1', 1);
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'error',
+        expect.any(Number),
+        expect.anything(),
+        expect.objectContaining({ message: expect.stringContaining('INVOICE_ATTACHMENT_CLUSTERING_ENABLED off') })
+      );
+    });
+
+    it('names a live earlier draft of a statement a later statement shows paid in full', async () => {
+      const { processor, workday, slack, registry, invoiceEnrichment } = arrange([settledSeptember, figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 6_000_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 6_000_000 }],
+        newChargesCents: 2_500_000,
+        balanceDueCents: 2_500_000,
+      })]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAmountDue: '$25,000.00' });
+      registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'default', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-sep-draft' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(registry.getConversationSupplierInvoice).toHaveBeenCalledWith(expect.anything(), '1234567890', '40417SEP26');
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ statementSeriesSettled: [expect.stringContaining('wid-sep-draft (supplier invoice number 40417SEP26, same account and statement month), is still live in Workday and was left as it is')] })
+      );
+    });
+
+    it('creates nothing and asks AP to enter the statements when the two reads of them disagree', async () => {
+      const { processor, workday, slack, lambda, statementSeries, plans } = arrange([september, october]);
+      statementSeries.readStatementSeries.mockResolvedValue({ status: 'failed', reason: 'the two reads of the statement figures disagree' });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(lambda.InvokeCommand).not.toHaveBeenCalled();
+      expect(plans.createInvoiceClusterPlan).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ statementSeriesManualEntry: expect.objectContaining({ reason: 'the two reads of the statement figures disagree', statements: ['sep.pdf', 'oct.pdf'] }) })
+      );
+    });
+
+    it('creates nothing when the statement dates read from the documents do not match the grouping', async () => {
+      const { processor, workday, slack } = arrange([{ ...september, statementDate: '2026-09-24' }, october]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ statementSeriesManualEntry: expect.objectContaining({ reason: expect.stringContaining('do not match') }) })
+      );
+    });
+
+    it('skips a statement a later statement paid in full and books the other one', async () => {
+      const { processor, workday, slack, lambda, invoiceEnrichment } = arrange([settledSeptember, figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 6_000_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 6_000_000 }],
+        newChargesCents: 2_500_000,
+        balanceDueCents: 2_500_000,
+      })]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAmountDue: '$25,000.00' });
+
+      await processor(seriesRequest);
+
+      expect(lambda.InvokeCommand).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].attachments.map((att: { fileName: string }) => att.fileName)).toEqual(['oct.pdf', 'sep.pdf']);
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ statementSeriesSettled: [expect.stringContaining('sep.pdf (statement dated 2026-09-25) is fully covered')] })
+      );
+    });
   });
 
   describe('invoice attachment clustering', () => {

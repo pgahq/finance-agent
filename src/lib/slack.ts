@@ -205,6 +205,30 @@ function creditMemoManualEntryReason(details: unknown): string | undefined {
   return typeof entry?.reason === 'string' && entry.reason.trim() ? entry.reason.trim() : undefined;
 }
 
+function statementSeriesManualEntry(details: unknown): { reason: string; statements: string[] } | undefined {
+  const entry = (details as { statementSeriesManualEntry?: { reason?: unknown; statements?: unknown } } | undefined)?.statementSeriesManualEntry;
+  if (typeof entry?.reason !== 'string' || !entry.reason.trim()) return undefined;
+  const statements = Array.isArray(entry.statements) ? entry.statements.filter((name): name is string => typeof name === 'string' && name.length > 0) : [];
+  return { reason: entry.reason.trim(), statements };
+}
+
+function statementSeriesSettledLines(details: unknown): string[] {
+  const lines = (details as { statementSeriesSettled?: unknown } | undefined)?.statementSeriesSettled;
+  return Array.isArray(lines) ? lines.filter((line): line is string => typeof line === 'string' && line.length > 0) : [];
+}
+
+function appendStatementSeriesManualEntryBlock(blocks: SlackBlock[], entry: { reason: string; statements: string[] }): void {
+  const lines = [
+    `Not created: ${escapeSlackMrkdwn(entry.reason)}.`,
+    ...(entry.statements.length ? [`Statements: ${entry.statements.map(escapeSlackMrkdwn).join(', ')}`] : []),
+    'Nothing was written to Workday. Booking each statement at its printed balance would pay the carried-forward balance twice, so enter one invoice per statement manually, for what is still owed on each.',
+  ];
+  blocks.push({
+    type: 'section',
+    text: { type: 'mrkdwn', text: truncateSlackText(`*Statement series*\n${lines.map((line) => `• ${line}`).join('\n')}`) }
+  });
+}
+
 function creditAdjustmentLine(details: unknown): string | undefined {
   const line = (details as { creditAdjustment?: { line?: unknown } } | undefined)?.creditAdjustment?.line;
   return typeof line === 'string' && line.trim() ? line.trim() : undefined;
@@ -229,6 +253,19 @@ function appendCreateInvoiceSuccessBlocks(blocks: SlackBlock[], details: Record<
   const manualEntryReason = creditMemoManualEntryReason(details);
   if (manualEntryReason) {
     appendCreditMemoManualEntryBlock(blocks, manualEntryReason);
+    return;
+  }
+  const seriesManualEntry = statementSeriesManualEntry(details);
+  if (seriesManualEntry) {
+    appendStatementSeriesManualEntryBlock(blocks, seriesManualEntry);
+    return;
+  }
+  const seriesSettled = statementSeriesSettledLines(details);
+  if (seriesSettled.length) {
+    blocks.push({
+      type: 'section',
+      text: { type: 'mrkdwn', text: truncateSlackText(`*Statement series*\n${seriesSettled.map((line) => `• ${escapeSlackMrkdwn(line)}`).join('\n')}`) }
+    });
     return;
   }
   const changeLines: string[] = [];
@@ -415,6 +452,17 @@ function appendCreateInvoiceSuccessBlocks(blocks: SlackBlock[], details: Record<
     blocks.push({
       type: 'section',
       text: { type: 'mrkdwn', text: truncateSlackText(`*Balance invoice*\n${lines.join('\n')}`) }
+    });
+  }
+
+  const statementSeries = Array.isArray(details.statementSeries)
+    ? details.statementSeries.filter((line): line is string => typeof line === 'string' && line.length > 0)
+    : [];
+  if (statementSeries.length && details.skipped !== true) {
+    const lines = statementSeries.map((line) => `• ${escapeSlackText(line)}`);
+    blocks.push({
+      type: 'section',
+      text: { type: 'mrkdwn', text: truncateSlackText(`*Statement series*\n${lines.join('\n')}`) }
     });
   }
 
@@ -776,6 +824,8 @@ export async function notifyResult(
       inProgressElsewhere?: unknown;
       reimbursementManualEntry?: unknown;
       creditMemoManualEntry?: unknown;
+      statementSeriesManualEntry?: unknown;
+      statementSeriesSettled?: unknown;
     } | undefined
     : undefined;
   // Resend outcomes must stay visible even when Workday returned no invoice number, so fall back to the WID.
@@ -789,6 +839,8 @@ export async function notifyResult(
     : createDetails?.canceledNotReplaced === true ? 'canceled; not replaced' : 'nothing new';
   const reimbursementManualEntry = Boolean(createDetails?.reimbursementManualEntry);
   const creditMemoManualEntry = Boolean(creditMemoManualEntryReason(createDetails));
+  const seriesManualEntry = Boolean(statementSeriesManualEntry(createDetails));
+  const seriesSettled = statementSeriesSettledLines(createDetails).length > 0;
   const createdLabel = creditAdjustmentLine(createDetails ?? details) ? 'credit adjustment ' : '';
   const invoiceRef = resendInvoiceLabel ? ` for \`${resendInvoiceLabel}\`` : '';
 
@@ -810,6 +862,10 @@ export async function notifyResult(
     ? `⚠️ *${lambdaName}* found a reimbursement packet it cannot book; enter it manually (no invoice created) in ${timeText}`
     : creditMemoManualEntry
     ? `⚠️ *${lambdaName}* found a credit memo it cannot book; enter it manually (nothing created) in ${timeText}`
+    : seriesManualEntry
+    ? `⚠️ *${lambdaName}* found several statements it cannot book; enter them manually (nothing created) in ${timeText}`
+    : seriesSettled
+    ? `⚠️ *${lambdaName}* skipped a statement with nothing left to bill (no invoice for it) in ${timeText}`
     : needsManualReview
     ? `⚠️ *${lambdaName}* needs manual review${invoiceRef} (resend not applied) in ${timeText}`
     : skippedInvoice

@@ -53,8 +53,8 @@ describe('buildEmailWorktags', () => {
         event: null, lineOfBusiness: null, fund: null, costCenter: null, spendCategory: null, company,
       },
       emailBudgetSplits: [
-        { label: "Chris Kulinski's Budget", amount: '$15,000', percent: null, equalShare: null, ...recruitmentCoding },
-        { label: 'Brand and Marketing Budget', amount: '$20,000', percent: null, equalShare: null, ...brandCoding },
+        { label: "Chris Kulinski's Budget", amount: '$15,000', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding },
+        { label: 'Brand and Marketing Budget', amount: '$20,000', percent: null, equalShare: null, sourceHeading: null, ...brandCoding },
       ],
     }, undefined, { budgetSplitBaseCents: 3500000 });
 
@@ -70,9 +70,9 @@ describe('buildEmailWorktags', () => {
     const result = buildEmailWorktags({
       emailWorktags: { ...brandCoding, company },
       emailBudgetSplits: [
-        { label: 'A', amount: '$1', percent: null, equalShare: null, ...recruitmentCoding },
+        { label: 'A', amount: '$1', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding },
         {
-          label: 'B', amount: '$2', percent: null, equalShare: null, ...brandCoding,
+          label: 'B', amount: '$2', percent: null, equalShare: null, sourceHeading: null, ...brandCoding,
           company: { extracted: '410', name: 'PGA Corporation', workdayId: 'wid-410', referenceId: '410' },
         },
       ],
@@ -93,8 +93,8 @@ describe('buildEmailWorktags', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
       emailBudgetSplits: [
-        { label: 'A', amount: '$1', percent: null, equalShare: null, ...recruitmentCoding },
-        { label: 'B', amount: '$2', percent: null, equalShare: null, ...brandCoding, company: { extracted: '410', name: null, workdayId: null, referenceId: '410' } },
+        { label: 'A', amount: '$1', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding },
+        { label: 'B', amount: '$2', percent: null, equalShare: null, sourceHeading: null, ...brandCoding, company: { extracted: '410', name: null, workdayId: null, referenceId: '410' } },
       ],
     }, { referenceId: '310', workdayId: 'wid-310' }, { budgetCompanies: [undefined, { unverified: '410' }], headerCompanyReferenceId: null });
 
@@ -106,8 +106,8 @@ describe('buildEmailWorktags', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
       emailBudgetSplits: [
-        { label: 'A', amount: '$1', percent: null, equalShare: null, ...recruitmentCoding },
-        { label: 'B', amount: '$2', percent: null, equalShare: null, ...brandCoding, costCenter: { extracted: '410', name: null, code: '410' } },
+        { label: 'A', amount: '$1', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding },
+        { label: 'B', amount: '$2', percent: null, equalShare: null, sourceHeading: null, ...brandCoding, costCenter: { extracted: '410', name: null, code: '410' } },
       ],
     }, { referenceId: '310', workdayId: 'wid-310' }, { budgetCompanies: [undefined, { referenceId: '410', name: 'PGA Corporation' }] });
 
@@ -118,8 +118,8 @@ describe('buildEmailWorktags', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
       emailBudgetSplits: [
-        { label: 'A', amount: '$1', percent: null, equalShare: null, ...recruitmentCoding },
-        { label: 'B', amount: '$2', percent: null, equalShare: null, ...brandCoding },
+        { label: 'A', amount: '$1', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding },
+        { label: 'B', amount: '$2', percent: null, equalShare: null, sourceHeading: null, ...brandCoding },
       ],
     });
 
@@ -129,7 +129,7 @@ describe('buildEmailWorktags', () => {
   it('treats a single budget as the invoice coding instead of a split', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
-      emailBudgetSplits: [{ label: 'Only', amount: null, percent: null, equalShare: null, ...recruitmentCoding }],
+      emailBudgetSplits: [{ label: 'Only', amount: null, percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding }],
     });
 
     expect(result).toEqual({
@@ -141,12 +141,23 @@ describe('buildEmailWorktags', () => {
     });
   });
 
+  it('keeps one budget as a split when part of the invoice has no email coding', () => {
+    const result = buildEmailWorktags({
+      emailWorktags: null,
+      emailBudgetSplits: [{ label: 'Only', amount: '$800.00', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding }],
+    }, undefined, { uncodedResidualCents: 20000, budgetSplitBaseCents: 100000, budgetSplitGrossCents: 100000 });
+
+    expect(result?.uncodedResidualCents).toBe(20000);
+    expect(result?.budgetSplits).toHaveLength(1);
+    expect(result?.budgetSplitBaseCents).toBe(100000);
+  });
+
   it('drops a budget cost center that is really the email company code', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
       emailBudgetSplits: [
-        { label: 'A', amount: '$1', percent: null, equalShare: null, ...recruitmentCoding, costCenter: { extracted: '310', name: null, code: '310' } },
-        { label: 'B', amount: '$2', percent: null, equalShare: null, ...brandCoding },
+        { label: 'A', amount: '$1', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding, costCenter: { extracted: '310', name: null, code: '310' } },
+        { label: 'B', amount: '$2', percent: null, equalShare: null, sourceHeading: null, ...brandCoding },
       ],
     }, { referenceId: '310', workdayId: 'wid-310' });
 

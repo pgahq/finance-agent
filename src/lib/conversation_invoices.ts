@@ -156,6 +156,7 @@ interface GeneratedInvoiceNumberRow {
   supplier_wid?: string;
   amount_due?: string | null;
   same_document?: boolean;
+  statement_date?: string | null;
 }
 
 /** A comparable form of the printed amount due ("$1,350.00" and "1350" are the same), or null when unreadable. */
@@ -272,6 +273,40 @@ export async function findGeneratedNumberHoldersAcrossConversations(
     .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sameDocument: row.same_document === true }));
 }
 
+function comparableBaseNumber(number: string): string {
+  return number.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Reservations of this conversation (under any supplier) whose base number is one of `numbers`, excluding the
+ * reservation `excludeReservation` (a document and supplier) when given. Base numbers compare by letters and digits only,
+ * so a row written before accounts were normalized (`A-123SEP26`) still matches `A123SEP26`. A reservation with no Workday invoice recorded is included: Workday can
+ * accept a draft before the run saves its id, so the missing id does not prove that nothing was created. A statement's number is its account plus its month, so a
+ * corrected copy of a statement with new bytes finds the invoice the earlier copy created even though the
+ * reservation by document hash would hand it a -2 suffix.
+ */
+export async function findGeneratedInvoicesByBaseNumber(
+  db: DatabaseConnection,
+  params: { conversationId: string; numbers: string[]; excludeReservation?: { documentHash: string; supplierWid: string } }
+): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string | null; statementDate: string | null }>> {
+  const numbers = [...new Set(params.numbers.map(comparableBaseNumber).filter(Boolean))];
+  if (numbers.length === 0) return [];
+  const rows = (await db.query(
+    `SELECT supplier_wid, assigned_number, workday_invoice_wid, statement_date
+       FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1
+        AND upper(regexp_replace(base_number, '[^A-Za-z0-9]', '', 'g')) = ANY($2::text[])
+        AND NOT ($3::text IS NOT NULL AND document_hash = $3 AND supplier_wid = $4)`,
+    [params.conversationId, numbers, params.excludeReservation?.documentHash ?? null, params.excludeReservation?.supplierWid ?? '']
+  )) as GeneratedInvoiceNumberRow[];
+  return rows.map((row) => ({
+    supplierWid: row.supplier_wid ?? '',
+    assignedNumber: row.assigned_number,
+    workdayInvoiceWid: row.workday_invoice_wid ?? null,
+    statementDate: row.statement_date ?? null,
+  }));
+}
+
 /**
  * Gives back a reservation this document just made, when no invoice was created from it. Used when the document turns
  * out to be a copy of a claim another run holds, so the number is not left taken by a document that creates nothing.
@@ -302,7 +337,7 @@ const MAX_GENERATED_NUMBER_SUFFIX = 50;
  */
 export async function reserveGeneratedInvoiceNumber(
   db: DatabaseConnection,
-  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null }
+  params: { conversationId: string; supplierWid: string; candidates: string[]; documentHash: string; amountDue?: string | null; eventLastDay?: string | null; statementDate?: string | null }
 ): Promise<GeneratedInvoiceNumberReservation> {
   const { conversationId, supplierWid, documentHash } = params;
   const eventLastDay = params.eventLastDay ?? null;
@@ -352,11 +387,11 @@ export async function reserveGeneratedInvoiceNumber(
   ): Promise<{ reserved: true } | { reserved: false; raced?: GeneratedInvoiceNumberReservation }> => {
     const inserted = (await db.query(
       `INSERT INTO conversation_generated_invoice_numbers
-         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+         (conversation_id, supplier_wid, assigned_number, base_number, document_hash, amount_due, event_last_day, statement_date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT DO NOTHING
        RETURNING assigned_number`,
-      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay]
+      [conversationId, supplierWid, assignedNumber, candidates[0], documentHash, amountDue, eventLastDay, params.statementDate ?? null]
     )) as GeneratedInvoiceNumberRow[];
     if (inserted.length) return { reserved: true };
     const raced = await findByDocument();

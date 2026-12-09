@@ -716,6 +716,44 @@ describe('notifyResult', () => {
     expect(texts).not.toContain('created `');
   });
 
+  it('tells AP to enter several statements manually when the agent cannot book them', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      statementSeriesManualEntry: { reason: 'the two reads of the statements disagree', statements: ['sep.pdf', 'oct.pdf'] },
+    });
+
+    const texts = postedSlackTexts(global.fetch as jest.Mock);
+    expect(texts).toContain('found several statements it cannot book');
+    expect(texts).toContain('*Statement series*');
+    expect(texts).toContain('Not created: the two reads of the statements disagree.');
+    expect(texts).toContain('Statements: sep.pdf, oct.pdf');
+    expect(texts).toContain('Nothing was written to Workday');
+    expect(texts).not.toContain('created `');
+  });
+
+  it('says when a statement was skipped because a later statement already paid it', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      statementSeriesSettled: ['sep.pdf (statement dated 2026-09-25) is fully covered by payments on a later statement, so no invoice was created for it.'],
+    });
+
+    const texts = postedSlackTexts(global.fetch as jest.Mock);
+    expect(texts).toContain('skipped a statement with nothing left to bill');
+    expect(texts).toContain('is fully covered by payments on a later statement');
+  });
+
+  it('shows what each statement bills and the double-payment leads on a created statement invoice', async () => {
+    await notifyResult('create_invoice', 'success', 12000, {
+      invoiceWID: 'a'.repeat(32),
+      invoiceNumber: 'SUPIN-400020',
+      statementSeries: ['Billed $140.00: the 2026-09-25 statement balance of $1,000.00 less $860.00 paid.', 'Check SUPIN-399999 ($860.00) before approving: it may be the same payment.'],
+    });
+
+    const texts = postedSlackTexts(global.fetch as jest.Mock);
+    expect(texts).toContain('created `SUPIN-400020`');
+    expect(texts).toContain('*Statement series*');
+    expect(texts).toContain('Billed $140.00');
+    expect(texts).toContain('may be the same payment');
+  });
+
   it('keeps resend headlines when Workday returned only a WID', async () => {
     await notifyResult('create_invoice', 'success', 1000, {
       invoiceWID: 'b'.repeat(32),

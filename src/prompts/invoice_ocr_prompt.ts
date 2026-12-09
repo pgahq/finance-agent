@@ -139,6 +139,8 @@ export type InvoiceOcrResult = Omit<NullableText<InvoiceOcrResponse>, 'invoiceNu
   /** Set by extractInvoiceDocuments when a second read supplied rows the first read missed. */
   extractedRowsAddedOnSecondRead?: Array<{ description: string; totalPrice: string | null }> | null;
   /** Set by extractInvoiceDocuments when a missing-row second read ran or was skipped and its rows were not used. */
+  /** Set by code when per-row Service/Gratuity amounts were added to their own rows. */
+  extractedPerRowChargeNote?: string | null;
   extractedSecondReadOutcome?: 'rejected' | 'inconclusive' | 'not_lines' | 'failed' | 'skipped' | null;
   extractedPartialPayment: InvoiceOcrPartialPayment | null;
   extractedPriorPayments: InvoiceOcrPriorPayment[] | null;

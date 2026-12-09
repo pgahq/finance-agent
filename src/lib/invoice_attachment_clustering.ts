@@ -43,6 +43,9 @@ export interface ClassifiedAttachment extends ClusterableAttachment {
   purchaseOrderNumber?: string | null;
   invoiceDate?: string | null;
   amountDue?: string | null;
+  accountNumber?: string | null;
+  /** A periodic account statement (previous balance, payments, new charges), as opposed to a bill for a transaction. */
+  isAccountStatement?: boolean;
   confidence: number;
   reason?: string;
 }
@@ -55,9 +58,17 @@ export interface InvoiceAttachmentCluster {
   fallback: boolean;
 }
 
+/** Account statements of one account from different dates: each statement is its own cluster, oldest first. */
+export interface StatementSeriesGroup {
+  accountNumber: string;
+  supplierName: string | null;
+}
+
 export interface InvoiceAttachmentClustering {
   clusters: InvoiceAttachmentCluster[];
   unrelated: ClassifiedAttachment[];
+  /** Set when the clusters are the dated statements of one account rather than separate invoices. */
+  statementSeries?: StatementSeriesGroup;
 }
 
 export function normalizeClusterInvoiceNumber(value?: string | null): string | undefined {
@@ -204,8 +215,73 @@ function dedupeClusterFiles(cluster: InvoiceAttachmentCluster, order: Conversati
   return superseded.length ? { ...cluster, supporting, superseded } : cluster;
 }
 
+function normalizeAccountNumber(value?: string | null): string | undefined {
+  const normalized = (value ?? '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+  return normalized || undefined;
+}
+
+const STATEMENT_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Two or more dated statements of one account sent together are a series: each statement is billed on its own
+ * invoice, and every invoice carries the others as backup. The grouping applies only when every statement in the
+ * batch belongs to one supplier and account, each has a readable date, at least two dates differ, and no real
+ * invoice number is in the batch; anything else keeps the ordinary clustering. Statements dated the same day are
+ * one statement (a corrected resend): the latest file leads and the older copies ride along as supporting.
+ */
+function groupStatementSeries(
+  classified: ClassifiedAttachment[],
+  conversationOrder: ConversationOrder
+): InvoiceAttachmentClustering | undefined {
+  const statements = classified.filter((attachment) => attachment.isAccountStatement && attachment.kind !== 'unrelated');
+  if (statements.length < 2) return undefined;
+  if (classified.some((attachment) => attachment.kind === 'supplier_invoice' && !attachment.isAccountStatement)) return undefined;
+  if (statements.some((statement) => normalizeClusterInvoiceNumber(statement.invoiceNumber))) return undefined;
+
+  const accounts = new Set(statements.map((statement) => normalizeAccountNumber(statement.accountNumber)));
+  const [account] = [...accounts];
+  if (accounts.size !== 1 || !account) return undefined;
+  // An account number alone never ties statements together: each one must name the same known supplier.
+  if (statements.some((statement) => !normalizeClusterSupplierName(statement.supplierName))) return undefined;
+  const supplierSample = statements[0];
+  if (statements.some((statement) => !supplierNamesAgree(statement.supplierName, supplierSample.supplierName))) return undefined;
+  if (statements.some((statement) => !statement.invoiceDate || !STATEMENT_DATE.test(statement.invoiceDate))) return undefined;
+
+  const { kept, superseded } = splitLatestCopies(statements, conversationOrder);
+  const byDate = new Map<string, ClassifiedAttachment[]>();
+  for (const statement of kept) {
+    const date = statement.invoiceDate as string;
+    byDate.set(date, [...(byDate.get(date) ?? []), statement]);
+  }
+  if (byDate.size < 2) return undefined;
+
+  const dates = [...byDate.keys()].sort();
+  const leads = dates.map((date) => pickLatestPrimary(byDate.get(date) as ClassifiedAttachment[]));
+  const backup = classified.filter((attachment) => attachment.kind === 'supporting' && !attachment.isAccountStatement);
+  const clusters: InvoiceAttachmentCluster[] = dates.map((date, index) => {
+    const primary = leads[index];
+    const sameDay = (byDate.get(date) as ClassifiedAttachment[]).filter((file) => file !== primary);
+    const otherStatements = leads.filter((lead) => lead !== primary);
+    const supportingFiles = [...sameDay, ...otherStatements, ...backup];
+    const olderCopies = superseded.filter((file) => file.invoiceDate === date);
+    return {
+      primary,
+      supporting: supportingFiles,
+      ...(olderCopies.length ? { superseded: olderCopies } : {}),
+      fallback: false,
+    };
+  });
+  return {
+    clusters,
+    unrelated: classified.filter((attachment) => attachment.kind === 'unrelated'),
+    statementSeries: { accountNumber: account, supplierName: supplierSample.supplierName ?? null },
+  };
+}
+
 export function clusterClassifiedAttachments(classified: ClassifiedAttachment[]): InvoiceAttachmentClustering {
   const conversationOrder = new Map(classified.map((attachment, index) => [attachment, index]));
+  const series = groupStatementSeries(classified, conversationOrder);
+  if (series) return series;
   const invoices = classified.filter((attachment) => attachment.kind === 'supplier_invoice');
   const supporting = classified.filter((attachment) => attachment.kind === 'supporting');
   const unrelated = classified.filter((attachment) => attachment.kind === 'unrelated');
@@ -350,6 +426,8 @@ export function joinClassifications(
       purchaseOrderNumber: match.purchaseOrderNumber ?? null,
       invoiceDate: match.invoiceDate ?? null,
       amountDue: match.amountDue ?? null,
+      accountNumber: match.accountNumber ?? null,
+      isAccountStatement: match.isAccountStatement,
       confidence: match.confidence,
       reason: match.reason,
     };
@@ -385,6 +463,8 @@ export async function parseAndClusterInvoiceAttachments(
         purchaseOrderNumber: null,
         invoiceDate: null,
         amountDue: null,
+        accountNumber: null,
+        isAccountStatement: false,
         confidence: 0,
         reason: 'Document could not be opened',
       }

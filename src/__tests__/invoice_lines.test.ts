@@ -52,6 +52,7 @@ import { getAiResponse } from '../lib/ai.js';
 import { mergeInvoiceLinesPromptFor } from '../prompts/merge_invoice_lines_prompt.js';
 import { extractLineOfBusinessId } from '../lib/related_worktags.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
+import { describeEmailBudgetSplit } from '../lib/invoice_enrichment.js';
 
 jest.mock('@pga/logger', () => ({
   debug: jest.fn(),
@@ -1330,6 +1331,72 @@ describe('applyEmailBudgetSplits', () => {
     budgetSplits,
     budgetSplitBaseCents: 3500000,
     ...extra,
+  });
+
+  describe('with a statement row the email does not code', () => {
+    const rowA = { ...sponsorshipLine, description: 'Banquet', extendedAmount: 800 };
+    const rowB = { ...sponsorshipLine, lineOrder: 2, description: 'Outing - Caddies', extendedAmount: 200 };
+    const one: EmailBudgetSplit = { ...recruitment, label: 'Outing budget', amount: '$800.00' };
+    const uncodedOptions = (extra: Partial<EmailWorktags> = {}): EmailWorktags => ({
+      budgetSplits: [one],
+      uncodedResidualCents: 20000,
+      budgetSplitBaseCents: 100000,
+      ...extra,
+    });
+
+    it('sets the uncoded row apart as its own line with no coding and says so for AP', () => {
+      const { lines, outcome } = applyEmailBudgetSplits([rowA, rowB], uncodedOptions(), false);
+
+      expect(lines.map((line) => line.extendedAmount)).toEqual([800, 200]);
+      expect(lines[0]).toEqual(expect.objectContaining({ costCenterId: 'CC-Recruitment', spendCategoryId: 'SC-Sponsorships' }));
+      expect(lines[1]).toEqual(expect.objectContaining({
+        description: 'Outing - Caddies',
+        costCenterId: null,
+        fundId: null,
+        spendCategoryId: null,
+        lineOfBusinessId: null,
+        intercompanyAffiliateId: null,
+      }));
+      expect(outcome?.budgets.map((budget) => budget.uncoded)).toEqual([undefined, true]);
+      expect(outcome?.review).toContain("$200.00 is on the statement but not in the email's coding");
+      expect(outcome?.review).toContain('Get its coding from the requester before approving.');
+    });
+
+    it('describes the uncoded line for the Workday note and Slack', () => {
+      const { outcome } = applyEmailBudgetSplits([rowA, rowB], uncodedOptions(), false);
+
+      expect(describeEmailBudgetSplit(outcome)[1]).toBe('$200.00 Not coded in the email (the email gave no coding for it; AP needs to supply it)');
+    });
+
+    it('lets the uncoded row stand when the email budgets the amount due and the header tax is rolled in', () => {
+      const { lines, outcome } = applyEmailBudgetSplits(
+        [rowA, rowB],
+        uncodedOptions({ budgetSplits: [{ ...one, amount: '$880.00' }], budgetSplitGrossCents: 108000 }),
+        false
+      );
+
+      expect(lines.map((line) => line.extendedAmount)).toEqual([880, 200]);
+      expect(outcome?.headerChargesRolledIn).toEqual({ amountDueCents: 108000, lineTotalCents: 100000 });
+    });
+
+    it('rejects the split when the budgets and the uncoded row do not total the invoice', () => {
+      const { lines, outcome } = applyEmailBudgetSplits([rowA, rowB], uncodedOptions({ uncodedResidualCents: 15000 }), false);
+
+      expect(lines).toEqual([rowA, rowB]);
+      expect(outcome?.applied).toBe(false);
+      expect(outcome?.review).toContain('with the $150.00 the email does not code');
+    });
+
+    it('rejects the split when the email shares are percentages, because the uncoded row cannot be placed', () => {
+      const { lines, outcome } = applyEmailBudgetSplits([rowA, rowB], uncodedOptions({ budgetSplits: [{ ...one, amount: null, percent: 100 }] }), false);
+
+      expect(lines).toEqual([rowA, rowB]);
+      expect(outcome?.review).toContain('only be set apart when the email gives a dollar amount for every budget');
+    });
+
+    it('still ignores a single budget with nothing uncoded', () => {
+      expect(applyEmailBudgetSplits([rowA, rowB], { budgetSplits: [one], budgetSplitBaseCents: 100000 }, false)).toEqual({ lines: [rowA, rowB] });
+    });
   });
 
   it('returns the lines untouched when the email has no budget splits', () => {

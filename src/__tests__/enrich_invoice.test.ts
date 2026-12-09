@@ -1746,8 +1746,8 @@ describe('enrich_invoice', () => {
       ],
       emailWorktags: null,
       emailBudgetSplits: [
-        { label: 'Recruitment', amount: '$15,000', percent: null, equalShare: null, ...coding('CC-Recruitment', 'SC-Sponsorships') },
-        { label: 'Brand', amount: '$20,000', percent: null, equalShare: null, ...coding('CC-Brand', 'SC-Advertising') },
+        { label: 'Recruitment', amount: '$15,000', percent: null, equalShare: null, sourceHeading: null, ...coding('CC-Recruitment', 'SC-Sponsorships') },
+        { label: 'Brand', amount: '$20,000', percent: null, equalShare: null, sourceHeading: null, ...coding('CC-Brand', 'SC-Advertising') },
       ],
     });
     invoiceLines.buildFinalInvoiceLines.mockResolvedValue({

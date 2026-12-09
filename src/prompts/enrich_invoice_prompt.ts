@@ -171,6 +171,8 @@ export const InvoiceEnrichmentSchema = z.object({
     printedBalanceDue: z.string(),
   }).nullable().optional().describe('Set by code and never by a model: the previous balance left off when extractedAmountDue was replaced by the new charges of a bill that carries a balance forward. Null otherwise.'),
 
+  extractedPerRowChargeNote: z.string().nullable().optional().describe('Set by code and never by a model: the note describing per-row Service/Gratuity amounts that were added to their own rows. Null when none were.'),
+
   extractedRowsAddedOnSecondRead: z.array(z.object({
     description: z.string(),
     totalPrice: z.string().nullable(),
@@ -228,6 +230,7 @@ export const InvoiceEnrichmentSchema = z.object({
     amount: z.string().nullable().describe('The dollar amount the email assigns to this budget, as written (e.g. "$15,000"). Null unless the email states a dollar amount for this budget. Never compute it.'),
     percent: z.number().nullable().describe('The percentage the email assigns to this budget as a number (60 for 60%). Null unless the email states a percentage for this budget. Never compute it.'),
     equalShare: z.boolean().nullable().describe('True only when the email says the cost is split evenly or equally (for example "split evenly", "50/50") and states no dollar amount or percentage for this budget. Otherwise null.'),
+    sourceHeading: z.string().nullable().describe('The heading, label, or sentence in the email that this budget is listed under when the email groups its budgets by statement, invoice, or month (for example "October Statement", "For November"), copied as written. Null when the email does not group budgets under such a heading.'),
     ...emailCodingFields,
     company: emailBudgetCompanySchema.nullable().describe('The company this budget\'s own coding block names, only when it differs from the company that applies to the whole invoice (which goes in emailWorktags.company). Null otherwise.'),
   })).nullable().describe('One entry per budget when the email divides the invoice cost across two or more budgets or coding blocks, in the order the email lists them. Null when the email codes the whole invoice to one budget or does not divide it. Each entry carries that budget\'s own coding.'),
@@ -443,6 +446,7 @@ If email context is provided, scan the email body for any contextual mentions of
 7. **Budget splits**: When the email explicitly tells AP to divide this invoice's cost across two or more budgets or coding blocks (words such as split, divide, allocate, or share), return one entry per budget in emailBudgetSplits, in the order the email lists them. This covers a dollar amount for each budget (e.g. "$15,000 to Recruitment and $20,000 to Brand and Marketing"), a percentage for each ("60/40"), an even split ("split evenly", "50/50", "equally"), and an instruction to split between named budgets that states no amounts at all. A dollar amount or percentage stated for each budget is itself an instruction to divide the cost, even without those words. Merely naming more than one budget is not a split: an old and a new budget, alternatives, or a budget mentioned as background is one coding block. Put the budget the email says to charge in emailWorktags and return null for emailBudgetSplits.
    - Resolve each budget's cost center, line of business, fund, event, and spend category with their own tool calls, following the rules in items 1-5 for that budget's coding block. A budget's line of business must be allowed for that budget's own cost center.
    - Set label to the budget name as the email words it.
+   - Set sourceHeading to the heading the email lists this budget under when it groups budgets by statement, invoice, or month; otherwise null.
    - Set amount to the dollar amount the email states for that budget, exactly as written, or percent to the percentage it states, or equalShare to true when the email says the cost is split evenly. Set the other two to null. Never calculate an amount or percentage yourself, and when the email states none of the three for a budget, leave all three null.
    - A worktag the email applies to every budget (for example one fund, event, or spend category for the whole invoice) goes in emailWorktags and is left null in the entries. When splits are returned, leave emailWorktags.costCenter and emailWorktags.lineOfBusiness null unless the email also names a cost center that applies to the whole invoice. Never copy one budget's coding into emailWorktags.
    - The company that applies to the whole invoice, or to the first budget when the budgets share the invoice, belongs in emailWorktags.company. When a budget's own coding block names a different company (for example "Company 410 PGA Corporation" under a second budget), resolve it as in item 6 and put it in that entry's company; leave company null on entries that use the invoice's company.
