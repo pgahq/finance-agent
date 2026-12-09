@@ -4418,6 +4418,82 @@ describe('Workday utilities', () => {
           ]);
         });
 
+        it('tells AP when a closed-PO retry unlinks a saved line that holds freight-like PO wording', async () => {
+          const { mockClient } = setupMockClient();
+          const poWordingLine = {
+            Line_Order: 1,
+            Item_Description: 'Delivery Charge',
+            Quantity: '1',
+            Unit_Cost: '400',
+            Extended_Amount: '400',
+            Purchase_Order_Line_Reference: { ID: [{ $attributes: { type: 'Purchase_Order_Line_ID' }, $value: 'POL-001' }] },
+            Worktags_Reference: [{ ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-PO' }] }],
+          };
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [
+                poWordingLine,
+                { Line_Order: 2, Item_Description: 'Widgets', Quantity: '1', Unit_Cost: '100', Extended_Amount: '100' },
+              ],
+            } } } });
+          });
+          const capturedRequests: any[] = [];
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            capturedRequests.push(request);
+            if (capturedRequests.length === 1) {
+              callback(closedPoFault, null);
+              return;
+            }
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          const result = await submitSupplierInvoiceUpdateForTest();
+
+          const [first, retry] = capturedRequests.map(r => r.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data);
+          expect(first.Invoice_Line_Replacement_Data).toHaveLength(2);
+          expect(first).not.toHaveProperty('Freight_Amount');
+          expect(retry.Invoice_Line_Replacement_Data).toHaveLength(2);
+          expect(retry).not.toHaveProperty('Freight_Amount');
+          expect(retry.Invoice_Line_Replacement_Data[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(retry.Invoice_Line_Replacement_Data[0].Worktags_Reference).toBeDefined();
+          expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+            expect.objectContaining({
+              field: 'purchaseOrderLineWording',
+              label: expect.stringContaining('kept the PO line\'s wording on "Delivery Charge"'),
+            }),
+          ]));
+        });
+
+        it('does not warn about PO wording when the unlinked saved line reads as ordinary merchandise', async () => {
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [{
+                Line_Order: 1,
+                Item_Description: 'Quarterly lawn care',
+                Quantity: '1',
+                Unit_Cost: '500',
+                Extended_Amount: '500',
+                Purchase_Order_Line_Reference: { ID: [{ $attributes: { type: 'Purchase_Order_Line_ID' }, $value: 'POL-001' }] },
+              }],
+            } } } });
+          });
+
+          const result = await submitSupplierInvoiceUpdateForTest({ omitPurchaseOrderLineReference: true });
+
+          expect(result.appliedFallbacks.some(f => f.field === 'purchaseOrderLineWording')).toBe(false);
+        });
+
         it('does not loop when the closed-PO fault repeats after omitting the reference', async () => {
           const { mockClient } = setupMockClient();
           mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {

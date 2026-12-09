@@ -7,7 +7,7 @@ import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
 import { creditAdjustmentNote, toCreditAdjustmentLines, type CreditAdjustmentOutcome, type OriginalInvoiceCandidate, type OriginalInvoiceLink, type OriginalInvoiceLookup } from './credit_memo.js';
-import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines, submittedItemDescription } from './invoice_lines.js';
+import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, isFreightOrHandlingLine, isTaxChargeDescription, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines, submittedItemDescription } from './invoice_lines.js';
 import {
   DEFAULT_LINE_OF_BUSINESS_ID,
   asArray,
@@ -596,8 +596,8 @@ interface CreditAdjustmentSubmission {
   original?: OriginalInvoiceLink;
 }
 
-type FallbackField = 'supplier' | 'invoiceDate' | 'dueDate' | 'paymentTerms' | 'worktag:fund' | 'worktag:costCenter' | 'worktag:spendCategory' | 'worktag:event' | 'worktag:lob' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation' | 'currency';
-type ClassifierFallbackField = Exclude<FallbackField, 'currency' | 'dueDate' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation'>;
+type FallbackField = 'supplier' | 'invoiceDate' | 'dueDate' | 'paymentTerms' | 'worktag:fund' | 'worktag:costCenter' | 'worktag:spendCategory' | 'worktag:event' | 'worktag:lob' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'purchaseOrderLineWording' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation' | 'currency';
+type ClassifierFallbackField = Exclude<FallbackField, 'currency' | 'dueDate' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'purchaseOrderLineWording' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation'>;
 
 export function intercompanyOmittedLabel(lines: FinalInvoiceLine[] | undefined): string {
   const moved = (lines ?? [])
@@ -1083,6 +1083,10 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
 
   if (options.omitPurchaseOrderLineReference && submittedLinesCarryPurchaseOrderLineReference(options)) {
     fallbacks.push({ field: 'purchaseOrderLine', label: OMITTED_PO_LINE_REFERENCE_LABEL });
+    const keptPoWording = savedLinesKeepingPoWording(submittedCharges ?? resolveSubmittedCharges(options));
+    if (keptPoWording.length > 0) {
+      fallbacks.push({ field: 'purchaseOrderLineWording', label: keptPoWordingLabel(keptPoWording) });
+    }
   } else if (finalLinesDropConsumedPurchaseOrderLineReference(options)) {
     fallbacks.push({ field: 'consumedPurchaseOrderLine', label: CONSUMED_PO_LINE_REFERENCE_LABEL });
   }
@@ -1111,6 +1115,23 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
   fallbacks.push(...chargeReconciliationFallbacks(options, submittedCharges ?? resolveSubmittedCharges(options)));
 
   return fallbacks;
+}
+
+// A saved line is resubmitted as is when no final lines were built, so one that carried a PO line reference keeps the
+// PO wording an earlier write gave it. The supplier's wording is not on the draft, so it cannot be restored; once the
+// reference is gone a freight- or tax-like wording would let a later update move the line to header freight or tax.
+function savedLinesKeepingPoWording(charges: SubmittedCharges): string[] {
+  if (charges.providedFinalLines && charges.merchandiseFinalLines.length > 0) return [];
+  return ([] as any[])
+    .concat(charges.merchandiseOcrLines ?? [])
+    .filter((line: any) => line.Purchase_Order_Line_Reference
+      && (isFreightOrHandlingLine(line.Item_Description) || isTaxChargeDescription(line.Item_Description)))
+    .map((line: any) => String(line.Item_Description));
+}
+
+function keptPoWordingLabel(descriptions: string[]): string {
+  const named = descriptions.map(description => `"${description}"`).join(', ');
+  return `kept the PO line's wording on ${named} after removing its PO line reference; the supplier's wording is not saved on the draft, so a later update may read ${descriptions.length > 1 ? 'these lines' : 'this line'} as freight or tax and move ${descriptions.length > 1 ? 'them' : 'it'} to the header. Check ${descriptions.length > 1 ? 'their' : 'its'} description and coding`;
 }
 
 function fallbackLobExcludeIds(): string[] {
