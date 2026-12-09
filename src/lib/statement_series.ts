@@ -82,7 +82,8 @@ function centsOf(raw: string | null | undefined): number | null | undefined {
   return parsed == null ? undefined : toCents(parsed);
 }
 
-function normalizeAccount(account: string | null | undefined): string | null {
+/** The account in the form the series reads compare, claims and generated numbers use: letters and digits only, upper case. */
+export function normalizeAccount(account: string | null | undefined): string | null {
   const normalized = (account ?? '').replace(/[^a-z0-9]/gi, '').toUpperCase();
   return normalized || null;
 }
@@ -538,7 +539,12 @@ function headingStatementIndex(heading: string | null | undefined, statements: P
       const [year, month, day] = statement.statementDate.split('-').map(Number);
       if (yearMatch && Number(yearMatch[1]) !== year) return false;
       const name = MONTH_NAMES[month - 1];
-      if (new RegExp(`\\b(?:${name}|${name.slice(0, 3)}\\.?)(?![a-z])`).test(text)) return true;
+      const monthWord = `(?:${name}|${name.slice(0, 3)}\\.?)`;
+      if (new RegExp(`\\b${monthWord}(?![a-z])`).test(text)) {
+        const spelledDay = text.match(new RegExp(`\\b${monthWord}(?![a-z])\\s+(\\d{1,2})(?:st|nd|rd|th)?(?!\\d)`))
+          ?? text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${monthWord}(?![a-z])`));
+        return !spelledDay || Number(spelledDay[1]) === day;
+      }
       const numeric = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-]\d{2,4})?\b/);
       return Boolean(numeric && Number(numeric[1]) === month && Number(numeric[2]) === day);
     });

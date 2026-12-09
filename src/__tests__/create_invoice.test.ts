@@ -8066,6 +8066,46 @@ describe('create_invoice', () => {
       );
     });
 
+    it('holds a corrected copy when an earlier copy reserved the number but its Workday id was never saved', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-25' }]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('no Workday invoice is recorded for it') })
+      );
+    });
+
+    it('ignores an unsaved reservation kept for a different statement date', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-02' }]);
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses one normalized account for the claim, the reservation, and the lookup when only punctuation differs', async () => {
+      const dashed = (overrides: Record<string, unknown>) => figures({ accountNumber: 'A-123', ...overrides });
+      const { processor, registry, invoiceEnrichment } = arrange([
+        dashed({ statementDate: '2026-09-25', balanceDueCents: 8_000_000 }),
+        dashed({ fileName: 'oct.pdf', statementDate: '2026-10-25', previousBalanceCents: 8_000_000, payments: [{ label: 'ACH', date: '2026-10-05', amountCents: 6_000_000 }], newChargesCents: 2_500_000, balanceDueCents: 4_500_000 }),
+      ]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAccountNumber: 'A123', extractedAmountDue: '$80,000.00' });
+
+      await processor(seriesRequest);
+
+      expect(registry.acquireConversationInvoiceClaim).toHaveBeenCalledWith(expect.anything(), '1234567890', 'statement:A123:2026-09-25', expect.any(String));
+      expect(registry.reserveGeneratedInvoiceNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ candidates: ['A123SEP26'] }));
+      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ numbers: ['A123SEP26'] }));
+    });
+
     it('books the statement when the draft an earlier copy created is no longer live', async () => {
       const { processor, workday, registry } = arrange([september, october]);
       registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-old-draft' }]);

@@ -493,6 +493,20 @@ describe('selectSeriesBudgets', () => {
     }
   });
 
+  it('requires a full date in a heading to match the statement day, and accepts a month alone', () => {
+    const book = (heading: string) => [
+      { label: 'A', amount: '$20,000.00', sourceHeading: heading },
+      { label: 'B', amount: '$25,000.00', sourceHeading: 'October 25, 2026 statement' },
+    ];
+    const sep = (heading: string) => selectSeriesBudgets(book(heading), contextFor([september, october], 0), []);
+
+    expect(sep('September 5, 2026 statement').splits).toEqual([]);
+    expect(sep('5th of September').splits).toEqual([]);
+    expect(sep('September 25, 2026 statement').splits.map((split) => split.label)).toEqual(['A']);
+    expect(sep('Sep 25').splits.map((split) => split.label)).toEqual(['A']);
+    expect(sep('September 2026 statement').splits.map((split) => split.label)).toEqual(['A']);
+  });
+
   describe('a single dollar budget when only one statement is billed', () => {
     const settled = [
       figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),

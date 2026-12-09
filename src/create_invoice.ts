@@ -133,6 +133,7 @@ import {
   planStatementSeries,
   readStatementSeries,
   selectSeriesBudgets,
+  normalizeAccount as normalizeStatementAccount,
   statementSeriesAmountDueNote,
   statementSeriesContext,
   statementSeriesLines,
@@ -658,16 +659,17 @@ async function resolveStatementSeries(
 }
 
 interface LiveStatementDraft {
-  /** The Workday invoice number when the registry has it, else the Workday id. */
+  /** The Workday invoice number when the registry has it, else the Workday id; empty for an unresolved reservation. */
   label: string;
   /** The supplier invoice number the draft was submitted under. */
   number: string;
   /**
    * `confirmed` when the draft was reserved for this statement date under a supplier compatible with this run's.
    * `possible` when a row of the same account and month cannot prove it: a row from before statement dates were kept,
-   * another supplier, or a printed-number row.
+   * another supplier, or a printed-number row. `unresolved` when the number was reserved for this statement but no
+   * Workday invoice is recorded: Workday may have accepted a draft before the save failed.
    */
-  match: 'confirmed' | 'possible';
+  match: 'confirmed' | 'possible' | 'unresolved';
 }
 
 function suppliersCompatible(a: string, b: string): boolean {
@@ -689,7 +691,7 @@ async function findLiveStatementDrafts(
   statementDate: string,
   options: { excludeDocumentHash?: string; supplierWid?: string } = {}
 ): Promise<LiveStatementDraft[]> {
-  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber, invoiceDate: statementDate }).number;
+  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber: normalizeStatementAccount(accountNumber), invoiceDate: statementDate }).number;
   if (!number) throw new Error('no statement key');
   const drafts = new Map<string, LiveStatementDraft>();
   const printed = options.excludeDocumentHash ? undefined : await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
@@ -702,13 +704,18 @@ async function findLiveStatementDrafts(
     ...(options.excludeDocumentHash ? { excludeDocumentHash: options.excludeDocumentHash } : {}),
   });
   for (const held of generated) {
-    if (drafts.has(held.workdayInvoiceWid)) continue;
     if (held.statementDate && held.statementDate !== statementDate) continue;
+    if (!held.workdayInvoiceWid) {
+      drafts.set(`unresolved:${held.assignedNumber}`, { label: '', number: held.assignedNumber, match: 'unresolved' });
+      continue;
+    }
+    if (drafts.has(held.workdayInvoiceWid)) continue;
     if (!(await supplierDocumentIsLive(context, held.workdayInvoiceWid))) continue;
     const proven = Boolean(held.statementDate) && options.supplierWid !== undefined && suppliersCompatible(held.supplierWid, options.supplierWid);
     drafts.set(held.workdayInvoiceWid, { label: held.workdayInvoiceWid, number: held.assignedNumber, match: proven ? 'confirmed' : 'possible' });
   }
-  return [...drafts.values()];
+  const order = { confirmed: 0, possible: 1, unresolved: 2 } as const;
+  return [...drafts.values()].sort((a, b) => order[a.match] - order[b.match]);
 }
 
 /** The notice for a settled statement. A failed lookup is said instead of skipped, and never blocks the run. */
@@ -722,7 +729,9 @@ async function earlierStatementDraftNote(
   if (!conversationId) return unchecked('it could not be looked up here');
   try {
     const drafts = await findLiveStatementDrafts(context, conversationId, accountNumber, statementDate);
-    return drafts.map((draft) => ` A draft that may be for it, ${draft.label} (supplier invoice number ${draft.number}, same account and statement month), is still live in Workday and was left as it is. Check that it is this statement's draft before cancelling or correcting it: the payment means that draft should no longer bill the full balance.`).join('');
+    return drafts.map((draft) => draft.match === 'unresolved'
+      ? ` The number ${draft.number} was reserved for it by an earlier submission but no Workday invoice is recorded for it, and Workday may have accepted a draft before that was saved. Search Workday for supplier invoice number ${draft.number} and cancel or correct any draft you find: the payment means it should no longer bill the full balance.`
+      : ` A draft that may be for it, ${draft.label} (supplier invoice number ${draft.number}, same account and statement month), is still live in Workday and was left as it is. Check that it is this statement's draft before cancelling or correcting it: the payment means that draft should no longer bill the full balance.`).join('');
   } catch (error) {
     debug('Could not look for an earlier draft of a settled statement', { error });
     return unchecked('the lookup failed');
@@ -1387,9 +1396,8 @@ async function processInvoiceCluster(
     }
     // Grouping saw no invoice number on any statement. A number the invoice read finds anyway would route this draft to
     // the resend update path, which does not carry the series total check, so the two reads disagree and nothing is written.
-    const normalizeSeriesAccount = (account: string | null | undefined) => (account ?? '').replace(/[^a-z0-9]/gi, '').toUpperCase();
     if (statementSeries && result.extractedAccountNumber
-      && normalizeSeriesAccount(result.extractedAccountNumber) !== normalizeSeriesAccount(statementSeries.statements[statementSeries.index].accountNumber)) {
+      && normalizeStatementAccount(result.extractedAccountNumber) !== normalizeStatementAccount(statementSeries.statements[statementSeries.index].accountNumber)) {
       throw new Error(
         `The invoice read of ${fileName} found account ${result.extractedAccountNumber}, but the statement series read account ${statementSeries.statements[statementSeries.index].accountNumber}. ` +
         'Nothing was written; enter the statements manually.'
@@ -1463,7 +1471,7 @@ async function processInvoiceCluster(
     const extractedServiceDate = normalizePrintedDate(result.extractedServiceDate) ?? undefined;
     // A series statement is numbered from the account both series reads agreed on, never from the invoice read alone: a
     // read that misses it would give the first draft a supplier-prefix number that a corrected copy could not find.
-    const invoiceAccountNumber = statementSeries ? statementSeries.statements[statementSeries.index].accountNumber : result.extractedAccountNumber;
+    const invoiceAccountNumber = statementSeries ? normalizeStatementAccount(statementSeries.statements[statementSeries.index].accountNumber) : result.extractedAccountNumber;
     const composedSuppliersInvoiceNumber = describeSuppliersInvoiceNumber({
       invoiceNumber: result.extractedSuppliersInvoiceNumber,
       accountNumber: invoiceAccountNumber,
@@ -1548,7 +1556,7 @@ async function processInvoiceCluster(
     // lookup stops the run, since it cannot be ruled out that a draft exists.
     if (statementSeries && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
       const planned = statementSeries.statements[statementSeries.index];
-      const claim = { conversationId, supplierInvoiceNumber: `statement:${planned.accountNumber ?? ''}:${planned.statementDate}`, claimToken: randomUUID() };
+      const claim = { conversationId, supplierInvoiceNumber: `statement:${normalizeStatementAccount(planned.accountNumber) ?? ''}:${planned.statementDate}`, claimToken: randomUUID() };
       if (!(await acquireConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken))) {
         debug('Another run holds the claim for this statement; skipping', { conversationId, claim: claim.supplierInvoiceNumber });
         run.invoiceClaimContended = true;
@@ -1573,7 +1581,9 @@ async function processInvoiceCluster(
           attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
           ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
           skipped: true,
-          skipReason: `${held.match === 'confirmed'
+          skipReason: held.match === 'unresolved'
+            ? `This statement's number ${held.number} was reserved by an earlier copy, but no Workday invoice is recorded for it, and Workday may have accepted a draft before the run saved its id, so no second invoice was created. Search Workday for supplier invoice number ${held.number}: if there is a draft, check it and correct it if this copy's ${formatChargeDollars(planned.owedCents / 100)} differs; if there is none, re-trigger with the original files or enter this statement by hand.`
+            : `${held.match === 'confirmed'
             ? `This statement already has a live draft in Workday, ${held.label} (supplier invoice number ${held.number}), from an earlier copy of it, so no second invoice was created.`
             : `A live draft that may be this statement's, ${held.label} (supplier invoice number ${held.number}, same account and statement month), is in Workday, and it could not be confirmed to be this statement's (its date or supplier was not recorded or differs), so no second invoice was created.`
           } This copy bills ${formatChargeDollars(planned.owedCents / 100)}: check that draft and correct it in Workday if it differs, or enter this statement by hand if it is a different bill.`,

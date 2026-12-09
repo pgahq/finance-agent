@@ -274,28 +274,29 @@ export async function findGeneratedNumberHoldersAcrossConversations(
 }
 
 /**
- * Invoices this conversation generated a number for (under any supplier) whose base number is one of `numbers`,
- * excluding the document `excludeDocumentHash` when given. A statement's number is its account plus its month, so a
+ * Reservations of this conversation (under any supplier) whose base number is one of `numbers`, excluding the
+ * document `excludeDocumentHash` when given. A reservation with no Workday invoice recorded is included: Workday can
+ * accept a draft before the run saves its id, so the missing id does not prove that nothing was created. A statement's number is its account plus its month, so a
  * corrected copy of a statement with new bytes finds the invoice the earlier copy created even though the
  * reservation by document hash would hand it a -2 suffix.
  */
 export async function findGeneratedInvoicesByBaseNumber(
   db: DatabaseConnection,
   params: { conversationId: string; numbers: string[]; excludeDocumentHash?: string }
-): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string; statementDate: string | null }>> {
+): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string | null; statementDate: string | null }>> {
   const numbers = [...new Set(params.numbers.filter(Boolean))];
   if (numbers.length === 0) return [];
   const rows = (await db.query(
     `SELECT supplier_wid, assigned_number, workday_invoice_wid, statement_date
        FROM conversation_generated_invoice_numbers
-      WHERE conversation_id = $1 AND base_number = ANY($2::text[]) AND workday_invoice_wid IS NOT NULL
+      WHERE conversation_id = $1 AND base_number = ANY($2::text[])
         AND ($3::text IS NULL OR document_hash <> $3)`,
     [params.conversationId, numbers, params.excludeDocumentHash ?? null]
   )) as GeneratedInvoiceNumberRow[];
   return rows.map((row) => ({
     supplierWid: row.supplier_wid ?? '',
     assignedNumber: row.assigned_number,
-    workdayInvoiceWid: row.workday_invoice_wid ?? '',
+    workdayInvoiceWid: row.workday_invoice_wid ?? null,
     statementDate: row.statement_date ?? null,
   }));
 }
