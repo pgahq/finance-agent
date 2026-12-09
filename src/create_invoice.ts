@@ -3039,7 +3039,7 @@ async function processInvoiceCluster(
       ...(result.bankingInfoPrinted ? { bankingInfoIncluded: true } : {}),
       ...(poClosedForInvoicing ? { omitPurchaseOrderLineReference: true } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
-      ...(reimbursement ? { keepSupplier: true } : {}),
+      ...(reimbursement || statementSeries ? { keepSupplier: true } : {}),
       ...(statementSeries ? { requireTotalCents: statementSeries.statements[statementSeries.index].owedCents } : {}),
       ...(bookAsCredit && creditAdjustmentReasonId ? {
         creditAdjustment: {

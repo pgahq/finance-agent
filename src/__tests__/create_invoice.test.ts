@@ -7915,6 +7915,7 @@ describe('create_invoice', () => {
       await processor(seriesRequest);
 
       expect(workday.submitNewSupplierInvoice.mock.calls[0][1].requireTotalCents).toBe(2_000_000);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].keepSupplier).toBe(true);
     });
 
     it('leaves a live draft from an earlier submission alone and says what the statement now bills', async () => {
