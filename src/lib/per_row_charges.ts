@@ -84,7 +84,11 @@ export function foldPerRowServiceCharges(input: PerRowChargeInput): PerRowCharge
   if (Number.isNaN(freightCents) || Number.isNaN(headerTaxCents)) return undefined;
 
   const remainingSummary = summaryCharges.filter((charge) => !folded.has(charge));
-  const taxRows = mergePrintedTaxRows(input.otherCharges, remainingSummary) ?? [];
+  // Only printed tax can stand in the gap: a fee or other charge would be booked some other way, so the tie would be false.
+  const otherNonTaxCents = (input.otherCharges ?? []).filter((row) => !isTaxLikeChargeLabel(row.label)).map((row) => parseCanonicalChargeAmount(row.amount));
+  const summaryNonTaxCents = remainingSummary.filter((row) => !isTaxLikeChargeLabel(row.label)).map((row) => (row.amount ? parseCanonicalChargeAmount(row.amount) : 0));
+  if ([...otherNonTaxCents, ...summaryNonTaxCents].some((amount) => amount == null || amount !== 0)) return undefined;
+  const taxRows = (mergePrintedTaxRows(input.otherCharges, remainingSummary) ?? []).filter((row) => isTaxLikeChargeLabel(row.label));
   let taxCents = 0;
   for (const row of taxRows) {
     const amount = parseCanonicalChargeAmount(row.amount);
@@ -99,6 +103,6 @@ export function foldPerRowServiceCharges(input: PerRowChargeInput): PerRowCharge
     return added ? { ...line, totalPrice: ((lineAmounts[index] + added) / 100).toFixed(2) } : line;
   });
   const money = (value: number) => formatChargeDollars(value / 100);
-  const note = `Each row's Service/Gratuity amount was added to its own row (${addedByRow.size} row${addedByRow.size === 1 ? '' : 's'}, ${money(serviceCents)} in total) so the lines carry the full amount of each row.${taxCents > 0 ? ` The per-row tax (${money(taxCents)} in total) is booked as invoice tax.` : ''}`;
+  const note = `Each row's Service/Gratuity amount was added to its own row (${addedByRow.size} row${addedByRow.size === 1 ? '' : 's'}, ${money(serviceCents)} in total) so the lines carry the full amount of each row.${taxCents > 0 ? ` The printed per-row tax (${money(taxCents)} in total) was left for the invoice tax checks.` : ''}`;
   return { lines: nextLines, summaryCharges: remainingSummary.length ? remainingSummary : null, note };
 }

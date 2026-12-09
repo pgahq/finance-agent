@@ -30,7 +30,7 @@ describe('foldPerRowServiceCharges', () => {
     expect(folded?.lines.map((line) => line.totalPrice)).toEqual(['1180.00', '500.00', '236.00']);
     expect(folded?.summaryCharges).toBeNull();
     expect(folded?.note).toContain('2 rows, $216.00 in total');
-    expect(folded?.note).toContain('per-row tax ($100.00 in total) is booked as invoice tax');
+    expect(folded?.note).toContain('printed per-row tax ($100.00 in total) was left for the invoice tax checks');
   });
 
   it('keeps summary rows that are not service charges', () => {
@@ -76,5 +76,27 @@ describe('foldPerRowServiceCharges', () => {
 
   it('does nothing without a service-like label', () => {
     expect(foldPerRowServiceCharges(statementInput({ summaryCharges: [{ label: '5001 - Decoration', amount: '216.00' }] }))).toBeUndefined();
+  });
+
+  it('does not count a non-tax fee toward the gap, so the note never says it was booked as tax', () => {
+    const input = statementInput({
+      otherCharges: [{ label: '5001 - TAX', amount: '70.00' }, { label: 'Insurance fee', amount: '30.00' }],
+    });
+
+    expect(foldPerRowServiceCharges(input)).toBeUndefined();
+  });
+
+  it('does not fold when a non-tax summary row with an amount is left over', () => {
+    const input = statementInput({
+      summaryCharges: [
+        { label: '5001 - SVC/GRAT', amount: '180.00' },
+        { label: '5003 - Service Charge', amount: '36.00' },
+        { label: 'Insurance fee', amount: '30.00' },
+      ],
+      otherCharges: [{ label: '5001 - TAX', amount: '70.00' }],
+      amountDue: '$2,016.00',
+    });
+
+    expect(foldPerRowServiceCharges(input)).toBeUndefined();
   });
 });
