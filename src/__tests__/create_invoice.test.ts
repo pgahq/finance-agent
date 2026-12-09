@@ -7,6 +7,7 @@ import ExcelJS from 'exceljs';
 
 import { supin471692Header, supin471692Payments, supin471692Rows } from './fixtures/supin_471692.js';
 import { eventFinalBalanceHeader, eventFinalBalancePoLine, eventFinalBalanceRows } from './fixtures/event_final_balance.js';
+import { smallDueConsumedPoLine, smallDueHeader, smallDueRows } from './fixtures/event_final_balance_small_due.js';
 import { supin474922Header, supin474922PrintedHeader, supin474922Rows } from './fixtures/supin_474922.js';
 import { payAppNoContractSumHeader, payAppNoContractSumPoLines, payAppNoContractSumRetainage, payAppNoContractSumRows, payAppNoContractSumSinglePoLine } from './fixtures/pay_app_no_contract_sum.js';
 import {
@@ -5672,6 +5673,52 @@ describe('create_invoice', () => {
       expect(notes).toContain('"Sales Tax" $800.00 + "Sales Tax Refund" -$800.00');
       expect(notes).not.toContain('Amount check');
       expect(slack.notifyResult.mock.calls[0][3]).not.toHaveProperty('chargeCheck');
+    });
+
+    it('books a balance smaller than the printed taxes as one line with no header tax, coded from a fully invoiced PO line without linking it', async () => {
+      const mocks = freshRequire();
+      mocks.workday.loadPurchaseOrder.mockResolvedValue({
+        ...po,
+        documentNumber: 'PO-EXFB02',
+        lines: smallDueConsumedPoLine.map((line: any) => ({ ...line, purchaseOrderDocumentNumber: 'PO-EXFB02' })),
+      });
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(finalBillEnrichment({
+        ...smallDueHeader,
+        extractedInvoiceLines: smallDueRows,
+        emailBalanceDue: { amount: '$200', phrase: 'a remaining $200', reason: 'gratuity increased' },
+      }));
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeAsExtracted);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-small-due/invoice.pdf')] } as any);
+      const { workday, invoiceLines, slack } = mocks;
+
+      const [candidates, poLines] = invoiceLines.buildFinalInvoiceLines.mock.calls[0];
+      expect(candidates).toEqual([expect.objectContaining({
+        description: 'Final balance',
+        quantity: 1,
+        totalPrice: '$200.00',
+        pinnedPurchaseOrderLineId: 'PL-SD1',
+      })]);
+      expect(poLines).toEqual([expect.objectContaining({ purchaseOrderLineId: 'PL-SD1' })]);
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toEqual([expect.objectContaining({ extendedAmount: 200 })]);
+      expect(submitArgs.extractedAmountDue).toBe('$200.00');
+      expect(submitArgs.extractedTaxAmount).toBeUndefined();
+      expect(submitArgs.taxCleared).toBe(true);
+
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Tax Amount: none billed (the printed taxes "Sales Tax" $2,400.00 + "Mixed Beverage Tax" $600.00 are not billed on this final balance)');
+      expect(notes).toContain('which leaves the $200.00 amount due (4 printed lines).');
+      expect(notes).toContain('The printed taxes are not booked on this invoice.');
+      expect(notes).not.toContain('No printed charge was dropped');
+      expect(notes).not.toContain('Amount check');
+      expect(notes).not.toContain('Line total review');
+
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.extracted).not.toHaveProperty('taxAmount', expect.anything());
+      expect(slackDetails.extracted.amountDueNote).toBe('final balance after $36,800.00 paid');
+      expect(slackDetails.lineCount).toBe(1);
+      expect(slackDetails).not.toHaveProperty('chargeCheck');
     });
 
     it('hands an email budget split the balance line total and the amount due, not the printed tax', async () => {

@@ -291,9 +291,10 @@ export interface PartialPaymentPlan {
   noteLabel?: string;
   /**
    * Header Tax_Amount for a final-balance bill that carries tax. The single balance line is the amount due less this
-   * tax, so the caller submits this amount instead of the header tax it read. Present only when applied.
+   * tax, so the caller submits this amount instead of the header tax it read. Present only when applied. `settled` marks
+   * a balance not larger than the printed taxes: the header tax is cleared, and the notes say the printed taxes were not billed.
    */
-  headerTax?: { amount: string; breakdown: string; cleared?: boolean };
+  headerTax?: { amount: string; breakdown: string; cleared?: boolean; settled?: boolean };
   /**
    * Set on a pay application booked as one lump-sum line because the document prints no contract sum. When several PO
    * lines are open, its PO line is the one the printed work lines are coded to, which only the line merge can say:
@@ -516,7 +517,7 @@ export interface BalanceInvoiceInput {
   /** Retainage a construction pay application holds back from the contract total to date. */
   retainage?: PrintedRetainage | null;
   /** The remaining balance the email asks AP to pay, as the matching pass quoted it. */
-  emailBalanceDue: { amount: string; phrase: string } | null | undefined;
+  emailBalanceDue: { amount: string; phrase: string; reason?: string | null } | null | undefined;
   lineSubtotal: PrintedAmount | null | undefined;
   amountDue: string | null | undefined;
   freightAmount?: string | null;
@@ -536,6 +537,8 @@ export interface BalanceInvoiceInput {
   payrollInvoice?: boolean;
   /** The PO line the printed lines were matched to, which breaks a tie between several PO lines for the balance (`resolveBalancePoLineTie`). */
   linkedPoLineId?: string;
+  /** Why the balance remains, copied from the email and already checked against it (`verifiedBalanceReason`); used only when a settled balance is booked. */
+  balanceReason?: string | null;
 }
 
 const BALANCE_NOTE_LABEL = 'Balance invoice';
@@ -664,6 +667,33 @@ function selectLumpSumPoLine(poLines: PurchaseOrderLine[] | undefined, dueCents:
   return { status: 'unpinned', reason: `${lineText} the ${centsDollars(dueCents, currency)} current payment due, so the PO line was left to the line merge` };
 }
 
+/** The PO's only line when it is already fully invoiced or closed: a settled balance is coded from it without a link. */
+function soleConsumedPoLine(poLines: PurchaseOrderLine[] | undefined): PurchaseOrderLine | undefined {
+  return poLines?.length === 1 && poLines[0].availableForInvoicing === false && poLines[0].purchaseOrderLineId ? poLines[0] : undefined;
+}
+
+const BALANCE_REASON_LENGTH = 100;
+
+function balanceReasonText(reason: string | null | undefined): string {
+  const text = (reason ?? '').replace(/["\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ').replace(/\s+/g, ' ').trim().replace(/[.;:,]+$/, '');
+  return text.length > BALANCE_REASON_LENGTH ? `${text.slice(0, BALANCE_REASON_LENGTH - 3)}...` : text;
+}
+
+function comparableText(text: string): string {
+  return text.toLowerCase().replace(/[\u2018\u2019\u201c\u201d]/g, "'").replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The reason the email gives for a remaining balance, only when it is words the email actually contains. A model
+ * paraphrase, or a reason longer than a short phrase, is dropped so the line description never says something the
+ * email did not.
+ */
+export function verifiedBalanceReason(reason: string | null | undefined, emailBody: string | null | undefined): string | undefined {
+  const text = comparableText(reason ?? '');
+  if (!text || text.length > 120 || !emailBody) return undefined;
+  return comparableText(emailBody).includes(text) ? balanceReasonText(reason) || undefined : undefined;
+}
+
 function sentenceCase(text: string): string {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 }
@@ -777,11 +807,27 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const reading: BalanceChargeReading = tie.reading;
   const taxCents = headerTaxCents + reading.extraTaxCents;
   if (taxCents < 0) return undefined;
-  const lineCents = dueCents - taxCents - freightCents;
-  if (lineCents <= 0) return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line`);
+  // An amount due that is not more than the printed taxes is what is left of a bill the earlier payments already settled,
+  // so the whole amount due is booked with no header tax: subtracting the tax would leave nothing to book.
+  const settled = dueCents - taxCents - freightCents <= 0;
+  if (settled) {
+    if (freightCents > 0) {
+      return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line, and header freight is not cleared automatically`);
+    }
+    const emailDueCents = parseCanonicalChargeAmount(input.emailBalanceDue?.amount);
+    if (emailDueCents != null && toCents(emailDueCents) !== dueCents) {
+      return balanceNotApplied(`the email calls ${money(toCents(emailDueCents))} the remaining balance, not the amount due ${money(dueCents)}`);
+    }
+  }
+  const lineCents = settled ? dueCents : dueCents - taxCents - freightCents;
 
-  const selection = selectBalancePoLine(input.poLines, lineCents, true, input.currency, input.linkedPoLineId);
-  if (selection.status === 'unmatched') return balancePoLineNotApplied(selection, input.poLines, lineCents, true);
+  const printedSelection = selectBalancePoLine(input.poLines, lineCents, true, input.currency, input.linkedPoLineId);
+  const consumedOnlyLine = settled && printedSelection.status === 'unmatched' ? soleConsumedPoLine(input.poLines) : undefined;
+  if (printedSelection.status === 'unmatched' && !consumedOnlyLine) return balancePoLineNotApplied(printedSelection, input.poLines, lineCents, true);
+  const selection: BalancePoSelection = consumedOnlyLine
+    ? { status: 'matched', line: consumedOnlyLine, consumed: true, exact: false, described: false }
+    : printedSelection;
+  const settledOnConsumedLine = settled && selection.status === 'matched' && selection.consumed;
 
   const label = printable(input.lineSubtotal?.label) || printable(input.lines[0]?.description) || 'Charges';
   const dueText = money(dueCents);
@@ -801,18 +847,45 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const componentText = [`"${label}" ${money(baseCents)}${chargeRowsText}`, ...(freightText ? [`freight ${freightText}`] : []), ...(taxText ? [`taxes ${taxText}`] : [])].join(', ');
   const headerParts = [...(taxPrinted ? [`taxes ${money(taxCents)} in header tax`] : []), ...(freightText ? [`freight ${freightText} in header freight`] : [])];
   const description = `Final balance due after payments received of ${paidText} ("${label}" ${money(baseCents)}${chargeRowsText}${headerParts.length ? `; ${headerParts.join('; ')}` : ''})`;
-  const overage = balanceOverage(selection as BalancePoSelection, lineCents, lineText, money);
-  const linkedClause = linkedPoLineClause(selection as BalancePoSelection, `several PO lines are for ${lineText}`, input.lines.length);
-  const poLineNote = `${selection.status === 'matched' && selection.consumed
-    ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
-    : ''}${linkedClause}`;
+  const overage = settledOnConsumedLine ? { note: '', slack: [] as string[] } : balanceOverage(selection, lineCents, lineText, money);
+  const linkedClause = linkedPoLineClause(selection, `several PO lines are for ${lineText}`, input.lines.length);
+  const consumedLineText = selection.status === 'matched' ? `"${printable(selection.line.description) || selection.line.purchaseOrderLineId}"` : '';
+  const poLineNote = settledOnConsumedLine
+    ? ` The PO line ${consumedLineText} is already fully invoiced or closed, so the balance line was coded from it but not linked to it; AP may need to follow up with the PO owner.`
+    : `${selection.status === 'matched' && selection.consumed
+      ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
+      : ''}${linkedClause}`;
   const amount = formatChargeDollars(lineCents / 100);
+  const pin = settledOnConsumedLine && selection.status === 'matched' && selection.line.purchaseOrderLineId
+    ? { pinnedPurchaseOrderLineId: selection.line.purchaseOrderLineId }
+    : pinnedLink(selection);
+  const poLines = selection.status === 'matched' ? { poLines: [selection.line] } : {};
+
+  if (settled) {
+    const reason = balanceReasonText(input.balanceReason);
+    const reasonClause = reason ? ` The email gives the reason as "${reason}".` : '';
+    return {
+      applied: true,
+      noteLabel: BALANCE_NOTE_LABEL,
+      line: { description: reason ? `Final balance - ${reason}` : 'Final balance', quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pin },
+      ...poLines,
+      headerTax: { amount: '0.00', breakdown: taxBreakdown, cleared: true, settled: true },
+      note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The amount due is not more than the ${money(taxCents)} of printed taxes, so the invoice bills only the ${dueText} balance as one line with no header tax or freight, instead of the printed lines and taxes. The printed taxes are not booked on this invoice. The full line list is below and on the attached PDF.${reasonClause}${poLineNote}${overage.note}`,
+      amountDueNote: `final balance after ${paidText} paid`,
+      slackLines: [
+        `${componentText}: ${money(totalCents)} less ${paidText} already paid is the ${dueText} due. Submitted as one ${dueText} balance line with no header tax (the ${money(taxCents)} of printed taxes is not billed), not the printed lines.`,
+        ...(poLineNote ? [poLineNote.trim()] : []),
+        ...overage.slack,
+      ],
+    };
+  }
+
   const headerClause = [taxPrinted ? 'with all taxes in header Tax_Amount' : undefined, freightText ? 'and the freight in header Freight_Amount' : undefined].filter(Boolean).join(' ');
   return {
     applied: true,
     noteLabel: BALANCE_NOTE_LABEL,
-    line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pinnedLink(selection as BalancePoSelection) },
-    ...(selection.status === 'matched' ? { poLines: [selection.line] } : {}),
+    line: { description, quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pin },
+    ...poLines,
     ...(taxPrinted ? { headerTax: { amount: (taxCents / 100).toFixed(2), breakdown: taxBreakdown, ...(taxCents === 0 ? { cleared: true } : {}) } } : {}),
     note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The invoice bills the final balance, so it was submitted as one ${lineText} line (the amount due less ${[taxPrinted ? 'tax' : undefined, freightText ? 'freight' : undefined].filter(Boolean).join(' and ') || 'nothing'})${headerClause ? ` ${headerClause}` : ''} instead of the printed lines. No printed charge was dropped. The full line list is below and on the attached PDF.${poLineNote}${overage.note}`,
     amountDueNote: `final balance after ${paidText} paid`,

@@ -1354,7 +1354,7 @@ describe('invoice OCR pass', () => {
 
     it('carries prior payments and the email balance through the merge, and is empty without OCR', () => {
       const payments = [{ label: 'Payments Received', amount: '$17,977.50' }];
-      const emailBalanceDue = { amount: '$5,909.50', phrase: 'remaining balance' };
+      const emailBalanceDue = { amount: '$5,909.50', phrase: 'remaining balance', reason: 'gratuity increased' };
       const merged = mergeInvoiceEnrichment({ ...matchingResult, emailBalanceDue }, { ...ocrResult, extractedPriorPayments: payments });
       expect(merged.extractedPriorPayments).toEqual(payments);
       expect(merged.emailBalanceDue).toEqual(emailBalanceDue);
