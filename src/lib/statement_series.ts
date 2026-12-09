@@ -377,13 +377,14 @@ export function applyStatementSeries<T extends SeriesResultFields>(result: T, se
     return { ...result, ...base, extractedAmountDue: due === statement.newChargesCents ? result.extractedAmountDue : money(statement.newChargesCents) };
   }
 
-  const settled = statement.settledBy.map((later) => `${money(later.appliedCents)} on the ${longDate(later.statementDate)} statement`).join(', ');
+  const paid = money(statement.newChargesCents - statement.owedCents);
+  const settledOn = statement.settledBy.map((later) => `the ${longDate(later.statementDate)} statement`).join(' and ');
   return {
     ...result,
     ...base,
     extractedAmountDue: dollars(statement.owedCents),
     extractedInvoiceLines: [{
-      description: `Balance still owed on the ${describeStatementPeriod(statement.statementDate)} statement (${money(statement.newChargesCents)} of charges less ${settled} paid)`,
+      description: `Balance still owed on the ${describeStatementPeriod(statement.statementDate)} statement (${money(statement.newChargesCents)} of charges, ${paid} paid per ${settledOn})`,
       quantity: null,
       unitCost: null,
       totalPrice: dollars(statement.owedCents),

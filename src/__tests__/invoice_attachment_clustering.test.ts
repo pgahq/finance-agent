@@ -592,3 +592,100 @@ describe('parseAndClusterInvoiceAttachments', () => {
     expect(clustering.clusters[0].superseded?.map((file) => file.fileName)).toEqual(['slip.pdf']);
   });
 });
+
+describe('statement series clustering', () => {
+  // Fictional Lakeview Country Club statements of one account, sent together.
+  const statement = (fileName: string, invoiceDate: string | null, overrides: Partial<ClassifiedAttachment> = {}) => classified({
+    fileName,
+    kind: 'supporting',
+    supportingKind: 'statement',
+    supplierName: 'Lakeview Country Club',
+    invoiceNumber: null,
+    invoiceDate,
+    accountNumber: '40417',
+    isAccountStatement: true,
+    receivedAt: 100,
+    ...overrides,
+  });
+
+  it('makes one cluster per dated statement, oldest first, each carrying the other statements as supporting', () => {
+    const clustering = clusterClassifiedAttachments([
+      statement('oct.pdf', '2026-10-25'),
+      statement('sep.pdf', '2026-09-25'),
+    ]);
+
+    expect(clustering.statementSeries).toEqual({ accountNumber: '40417', supplierName: 'Lakeview Country Club' });
+    expect(clustering.clusters.map((cluster) => cluster.primary.fileName)).toEqual(['sep.pdf', 'oct.pdf']);
+    expect(clustering.clusters.map((cluster) => cluster.supporting.map((file) => file.fileName))).toEqual([['oct.pdf'], ['sep.pdf']]);
+    expect(clustering.clusters.every((cluster) => !cluster.fallback)).toBe(true);
+  });
+
+  it('also groups statements the classifier called invoices when they print no invoice number', () => {
+    const clustering = clusterClassifiedAttachments([
+      statement('sep.pdf', '2026-09-25', { kind: 'supplier_invoice', supportingKind: null }),
+      statement('oct.pdf', '2026-10-25', { kind: 'supplier_invoice', supportingKind: null }),
+    ]);
+
+    expect(clustering.clusters).toHaveLength(2);
+    expect(clustering.statementSeries).toBeDefined();
+  });
+
+  it('attaches other backup files to every statement of the series', () => {
+    const clustering = clusterClassifiedAttachments([
+      statement('sep.pdf', '2026-09-25'),
+      statement('oct.pdf', '2026-10-25'),
+      classified({ fileName: 'chit.pdf', kind: 'supporting', supportingKind: 'other', isAccountStatement: false }),
+    ]);
+
+    expect(clustering.clusters.map((cluster) => cluster.supporting.map((file) => file.fileName))).toEqual([['oct.pdf', 'chit.pdf'], ['sep.pdf', 'chit.pdf']]);
+  });
+
+  it('merges a corrected resend dated the same day into that statement and supersedes byte-identical copies', () => {
+    const clustering = clusterClassifiedAttachments([
+      statement('sep.pdf', '2026-09-25', { receivedAt: 100, contentHash: 'a' }),
+      statement('sep-corrected.pdf', '2026-09-25', { receivedAt: 200, contentHash: 'b' }),
+      statement('sep-again.pdf', '2026-09-25', { receivedAt: 300, contentHash: 'b' }),
+      statement('oct.pdf', '2026-10-25', { receivedAt: 150, contentHash: 'c' }),
+    ]);
+
+    expect(clustering.clusters).toHaveLength(2);
+    expect(clustering.clusters[0].primary.fileName).toBe('sep-again.pdf');
+    expect(clustering.clusters[0].supporting.map((file) => file.fileName)).toContain('sep.pdf');
+    expect(clustering.clusters[0].superseded?.map((file) => file.fileName)).toEqual(['sep-corrected.pdf']);
+  });
+
+  it.each([
+    ['one statement', [statement('sep.pdf', '2026-09-25')]],
+    ['two statements with the same date', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-09-25')]],
+    ['statements of different accounts', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25', { accountNumber: '99999' })]],
+    ['a statement with no account number', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25', { accountNumber: null })]],
+    ['a statement with no readable date', [statement('a.pdf', '2026-09-25'), statement('b.pdf', null)]],
+    ['statements of different suppliers', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25', { supplierName: 'Harbor Printing Co' })]],
+    [
+      'a statement beside a real invoice',
+      [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25'), classified({ fileName: 'inv.pdf', kind: 'supplier_invoice', invoiceNumber: 'INV-7', isAccountStatement: false })],
+    ],
+    [
+      'a numbered statement-like invoice',
+      [statement('a.pdf', '2026-09-25', { kind: 'supplier_invoice', invoiceNumber: 'ST-1' }), statement('b.pdf', '2026-10-25', { kind: 'supplier_invoice', invoiceNumber: 'ST-2' })],
+    ],
+  ])('keeps today\'s clustering for %s', (_name, files) => {
+    expect(clusterClassifiedAttachments(files).statementSeries).toBeUndefined();
+  });
+
+  it('keeps the single fallback cluster for statements that do not form a series', () => {
+    const clustering = clusterClassifiedAttachments([statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-09-25')]);
+
+    expect(clustering.clusters).toHaveLength(1);
+    expect(clustering.clusters[0].fallback).toBe(true);
+  });
+
+  it('carries the classifier account number and statement flag through the join', () => {
+    const joined = joinClassifications(
+      [{ s3Key: 'new-invoices/req-1/1-a.pdf', fileName: 'a.pdf', contentType: 'application/pdf' }],
+      [parsedDoc({ fileNumber: 1, kind: 'supporting', supportingKind: 'statement', accountNumber: '40417', isAccountStatement: true, invoiceDate: '2026-09-25' })]
+    );
+
+    expect(joined[0]).toMatchObject({ accountNumber: '40417', isAccountStatement: true, invoiceDate: '2026-09-25' });
+  });
+});
