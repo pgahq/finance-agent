@@ -1085,7 +1085,7 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
     fallbacks.push({ field: 'purchaseOrderLine', label: OMITTED_PO_LINE_REFERENCE_LABEL });
     const keptPoWording = savedLinesKeepingPoWording(submittedCharges ?? resolveSubmittedCharges(options));
     if (keptPoWording.length > 0) {
-      fallbacks.push({ field: 'purchaseOrderLineWording', label: keptPoWordingLabel(keptPoWording) });
+      fallbacks.push({ field: 'purchaseOrderLineWording', label: savedDescriptionWarningLabel(keptPoWording) });
     }
   } else if (finalLinesDropConsumedPurchaseOrderLineReference(options)) {
     fallbacks.push({ field: 'consumedPurchaseOrderLine', label: CONSUMED_PO_LINE_REFERENCE_LABEL });
@@ -1129,12 +1129,23 @@ function savedLinesKeepingPoWording(charges: SubmittedCharges): string[] {
     .map((line: any) => String(line.Item_Description));
 }
 
-const SAVED_DESCRIPTION_LABEL_PREFIX = 'Kept the saved description of ';
+const SAVED_DESCRIPTION_LABEL_PREFIX = 'Check the description and coding of ';
+const SAVED_DESCRIPTION_EXAMPLES_SHOWN = 3;
+const SAVED_DESCRIPTION_EXAMPLE_LENGTH = 40;
 
-function keptPoWordingLabel(descriptions: string[]): string {
+// One short sentence for the Workday note and Slack: the action first, the count, and a few clipped examples, so a
+// saved invoice with many such lines cannot push the note or a Slack section past its size limit.
+export function savedDescriptionWarningLabel(descriptions: string[]): string {
   const plural = descriptions.length > 1;
-  const named = descriptions.map(description => `"${description}"`).join(', ');
-  return `${SAVED_DESCRIPTION_LABEL_PREFIX}${named} after removing ${plural ? 'their' : 'its'} PO line reference. The draft holds no fresh supplier text to check ${plural ? 'them' : 'it'} against, and a saved description can be the supplier's own or the PO line's. If ${plural ? 'they read' : 'it reads'} as freight or tax, a later update may move ${plural ? 'them' : 'the line'} to the header. Check ${plural ? 'their' : 'its'} description and coding.`;
+  const shown = descriptions.slice(0, SAVED_DESCRIPTION_EXAMPLES_SHOWN).map(description => {
+    const clipped = description.length > SAVED_DESCRIPTION_EXAMPLE_LENGTH
+      ? `${description.slice(0, SAVED_DESCRIPTION_EXAMPLE_LENGTH - 1).trimEnd()}…`
+      : description;
+    return `"${clipped}"`;
+  });
+  const more = descriptions.length - shown.length;
+  const examples = `${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return `${SAVED_DESCRIPTION_LABEL_PREFIX}${descriptions.length} invoice line${plural ? 's' : ''} (${examples}) after the PO line reference was removed. The retry kept the saved description${plural ? 's' : ''} and the draft holds no fresh supplier text to check ${plural ? 'them' : 'it'} against; a saved description can be the supplier's own or the PO line's. If ${plural ? 'one' : 'it'} reads as freight or tax, a later update may move the line to the header.`;
 }
 
 function fallbackLobExcludeIds(): string[] {

@@ -5969,7 +5969,7 @@ describe('create_invoice', () => {
       invoiceNumber: 'SUPIN-412727',
       appliedFallbacks: [
         { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
-        { field: 'purchaseOrderLineWording', label: 'Kept the saved description of "Delivery Charge" after removing its PO line reference. The draft holds no fresh supplier text to check it against.' },
+        { field: 'purchaseOrderLineWording', label: jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']) },
       ],
     });
     invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
@@ -5996,13 +5996,13 @@ describe('create_invoice', () => {
       spendCategoryId: 'SC-PO',
     }));
 
-    const warning = 'Kept the saved description of "Delivery Charge" after removing its PO line reference. The draft holds no fresh supplier text to check it against.';
+    const warning: string = jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']);
     const notes = submitArgs.buildNotes([
       { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
       { field: 'purchaseOrderLineWording', label: warning },
     ]);
     expect(notes).toContain(`\n\nPurchase order lines: ${warning}`);
-    expect(notes.match(/Kept the saved description/g)).toHaveLength(1);
+    expect(notes.match(/Check the description and coding of/g)).toHaveLength(1);
     expect(notes).not.toContain('Fallback values applied');
     expect(slack.notifyResult.mock.calls[0][3].appliedFallbacks).toContain(warning);
     expect(slack.notifyResult.mock.calls[0][3].extracted.purchaseOrderNotLinked).toBe(true);

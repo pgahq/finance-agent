@@ -1221,6 +1221,46 @@ describe('notifyEnrichmentResult', () => {
     expect(texts).toContain(`*Fallbacks Applied*\n• ${closedNote}`);
   });
 
+  it('keeps the saved-description warning short and the Fallbacks Applied section within Slack limits for a long list', async () => {
+    const { savedDescriptionWarningLabel } = jest.requireActual('../lib/workday.js');
+    const descriptions = Array.from({ length: 80 }, (_, index) => `Freight handling charge number ${String(index).padStart(3, '0')} extra`);
+    const warning: string = savedDescriptionWarningLabel(descriptions);
+    expect(descriptions[0].length).toBeGreaterThanOrEqual(40);
+    expect(warning.startsWith('Check the description and coding of 80 invoice lines (')).toBe(true);
+    expect(warning).toContain('and 77 more');
+    expect(warning.length).toBeLessThan(700);
+
+    await notifyEnrichmentResult({
+      processingTime: 1500,
+      invoiceNumber: 'INV-1',
+      canModify: true,
+      supplier: { status: 'matching', resolvedName: 'Acme', isDefault: false },
+      extracted: { purchaseOrderNumber: 'PO-413898' },
+      fallbacks: { defaultSupplier: false, purchaseOrderLineNotes: warning },
+    });
+
+    const sections = postedSlackBody(global.fetch as jest.Mock).blocks.flatMap((block) => (block.text?.text ? [block.text.text] : []));
+    expect(sections).toContain(`*Fallbacks Applied*\n• ${warning}`);
+    expect(sections.every((text) => text.length <= 3000)).toBe(true);
+  });
+
+  it('caps an oversized Fallbacks Applied section on enrich and escapes invoice text in the PO note', async () => {
+    await notifyEnrichmentResult({
+      processingTime: 1500,
+      invoiceNumber: 'INV-1',
+      canModify: true,
+      supplier: { status: 'matching', resolvedName: 'Acme', isDefault: false },
+      extracted: { purchaseOrderNumber: 'PO-413898' },
+      fallbacks: { defaultSupplier: false, purchaseOrderLineNotes: `Check <!channel> & ${'x'.repeat(4000)}` },
+    });
+
+    const sections = postedSlackBody(global.fetch as jest.Mock).blocks.flatMap((block) => (block.text?.text ? [block.text.text] : []));
+    const section = sections.find((text) => text.startsWith('*Fallbacks Applied*')) as string;
+    expect(section.length).toBeLessThanOrEqual(3000);
+    expect(section).toContain('&lt;!channel&gt; &amp;');
+    expect(section.endsWith('…')).toBe(true);
+  });
+
   it('lists the unchanged supplier invoice number and fallback supplier on enrich success', async () => {
     await notifyEnrichmentResult({
       processingTime: 1500,

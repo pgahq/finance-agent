@@ -3868,7 +3868,7 @@ describe('enrich_invoice', () => {
       success: true,
       appliedFallbacks: [
         { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
-        { field: 'purchaseOrderLineWording', label: 'Kept the saved description of "Delivery Charge" after removing its PO line reference. The draft holds no fresh supplier text to check it against.' },
+        { field: 'purchaseOrderLineWording', label: jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']) },
       ]
     });
 
@@ -3888,18 +3888,18 @@ describe('enrich_invoice', () => {
     const [[, params]] = (submitSupplierInvoiceUpdate as jest.Mock).mock.calls;
     expect(params.omitPurchaseOrderLineReference).toBe(true);
     expect(params.finalLines[0]).toEqual(expect.objectContaining({ purchaseOrderLineId: 'POL-1', costCenterId: 'CC-PO' }));
-    const warning = 'Kept the saved description of "Delivery Charge" after removing its PO line reference.';
+    const warning: string = jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']);
     const fallbacks = [
       { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
-      { field: 'purchaseOrderLineWording', label: `${warning} The draft holds no fresh supplier text to check it against.` },
+      { field: 'purchaseOrderLineWording', label: warning },
     ];
     const notes = params.buildNotes(fallbacks);
     expect(notes).toContain(`\n\nPurchase order lines: ${warning}`);
-    expect(notes.match(/Kept the saved description/g)).toHaveLength(1);
+    expect(notes.match(/Check the description and coding of/g)).toHaveLength(1);
     expect(notes).not.toContain('Fallback values applied');
     const slackNotes = notifyEnrichmentResult.mock.calls[0][0].fallbacks.purchaseOrderLineNotes as string;
     expect(slackNotes).toContain('PO-413898 is Closed or Pending Close');
-    expect(slackNotes).toContain('Kept the saved description of "Delivery Charge" after removing its PO line reference.');
+    expect(slackNotes).toContain(warning);
   });
 
   describe('PO supplier and PO number', () => {

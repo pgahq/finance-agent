@@ -4464,7 +4464,7 @@ describe('Workday utilities', () => {
           expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
             expect.objectContaining({
               field: 'purchaseOrderLineWording',
-              label: expect.stringContaining('Kept the saved description of "Delivery Charge" after removing its PO line reference'),
+              label: expect.stringContaining('Check the description and coding of 1 invoice line ("Delivery Charge")'),
             }),
           ]));
         });

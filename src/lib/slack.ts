@@ -1035,7 +1035,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
     fallbackLines.push(`Fallback payment terms applied`);
   }
   if (canModify && fallbacks.purchaseOrderLineNotes) {
-    fallbackLines.push(fallbacks.purchaseOrderLineNotes);
+    fallbackLines.push(escapeSlackText(fallbacks.purchaseOrderLineNotes));
   }
   if (canModify && appliedFallbackLabels?.length) {
     fallbackLines.push(...appliedFallbackLabels);
@@ -1071,7 +1071,7 @@ export async function notifyEnrichmentResult(notification: EnrichmentNotificatio
   if (fallbackLines.length) {
     blocks.push({
       type: 'section',
-      text: { type: 'mrkdwn', text: `*Fallbacks Applied*\n${fallbackLines.map(l => `• ${l}`).join('\n')}` }
+      text: { type: 'mrkdwn', text: truncateEscapedSlackText(`*Fallbacks Applied*\n${fallbackLines.map(l => `• ${l}`).join('\n')}`, SLACK_SECTION_TEXT_LIMIT) }
     });
   }
 
