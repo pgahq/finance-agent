@@ -77,6 +77,7 @@ jest.mock('../lib/workday.js', () => ({
   markPurchaseOrderLineAvailability: jest.requireActual('../lib/workday.js').markPurchaseOrderLineAvailability,
   formatPurchaseOrderLineFallbackNotes: jest.requireActual('../lib/workday.js').formatPurchaseOrderLineFallbackNotes,
   isPurchaseOrderLineFallback: jest.requireActual('../lib/workday.js').isPurchaseOrderLineFallback,
+  isPurchaseOrderLineNoteFallback: jest.requireActual('../lib/workday.js').isPurchaseOrderLineNoteFallback,
   purchaseOrderLineFallbackNote: jest.requireActual('../lib/workday.js').purchaseOrderLineFallbackNote,
   CONSUMED_PO_LINE_REFERENCE_LABEL: jest.requireActual('../lib/workday.js').CONSUMED_PO_LINE_REFERENCE_LABEL,
   OMITTED_PO_LINE_REFERENCE_LABEL: jest.requireActual('../lib/workday.js').OMITTED_PO_LINE_REFERENCE_LABEL,
@@ -5940,6 +5941,71 @@ describe('create_invoice', () => {
     expect(closedNotes).not.toContain('omitted PO line reference');
     expect(submitArgs.buildNotes([])).not.toContain('Closed or Pending Close');
     expect(slack.notifyResult.mock.calls[0][3].appliedFallbacks).toEqual([closedNote]);
+  });
+
+  it('reports the saved-description warning once in the Workday note and in Slack after a closed-PO retry', async () => {
+    const parsedPo = {
+      documentNumber: 'PO-414498',
+      company: { workdayId: 'pga-company-wid', descriptor: 'The Professional Golfers Association of America' },
+      documentStatus: { id: 'CLOSED', descriptor: 'Closed' },
+      lines: [{ lineOrder: 1, purchaseOrderLineId: 'POL-1', purchaseOrderDocumentNumber: 'PO-414498', description: 'Summit ENG' }]
+    };
+    const poCodedLines = [{
+      lineOrder: 1,
+      description: 'Summit ENG',
+      quantity: 1,
+      unitCost: 100,
+      extendedAmount: 100,
+      purchaseOrderLineId: 'POL-1',
+      costCenterId: 'CC-PO',
+      spendCategoryId: 'SC-PO',
+    }];
+
+    const { processor, workday, slack, invoiceEnrichment, invoiceLines } = freshRequire();
+    workday.loadPurchaseOrder.mockResolvedValue(parsedPo);
+    workday.submitNewSupplierInvoice.mockResolvedValue({
+      success: true,
+      invoiceWID: 'new-invoice-wid',
+      invoiceNumber: 'SUPIN-412727',
+      appliedFallbacks: [
+        { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
+        { field: 'purchaseOrderLineWording', label: jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']) },
+      ],
+    });
+    invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+      ...baseEnrichmentResult,
+      extractedPurchaseOrderNumber: 'PO-414498'
+    });
+    invoiceLines.buildFinalInvoiceLines.mockResolvedValue({ lines: poCodedLines, appliedFallbacks: {}, relatedLobByCostCenter: new Map() });
+
+    await processor({
+      data: [{
+        ...attachmentRequest('new-invoices/req-closed-po/invoice.pdf'),
+        emailContext: { plainTextBody: 'Please process PO-414498' }
+      }]
+    } as any);
+
+    expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][1]).toEqual(parsedPo.lines);
+    const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+    expect(submitArgs.companyWID).toBe('pga-company-wid');
+    expect(slack.notifyResult.mock.calls[0][3].extracted.purchaseOrderNumber).toBe('PO-414498');
+    expect(submitArgs.omitPurchaseOrderLineReference).toBe(true);
+    expect(submitArgs.finalLines[0]).toEqual(expect.objectContaining({
+      purchaseOrderLineId: 'POL-1',
+      costCenterId: 'CC-PO',
+      spendCategoryId: 'SC-PO',
+    }));
+
+    const warning: string = jest.requireActual('../lib/workday.js').savedDescriptionWarningLabel(['Delivery Charge']);
+    const notes = submitArgs.buildNotes([
+      { field: 'purchaseOrderLine', label: 'omitted PO line reference (PO closed or pending close)' },
+      { field: 'purchaseOrderLineWording', label: warning },
+    ]);
+    expect(notes).toContain(`\n\nPurchase order lines: ${warning}`);
+    expect(notes.match(/Check the description and coding of/g)).toHaveLength(1);
+    expect(notes).not.toContain('Fallback values applied');
+    expect(slack.notifyResult.mock.calls[0][3].appliedFallbacks).toContain(warning);
+    expect(slack.notifyResult.mock.calls[0][3].extracted.purchaseOrderNotLinked).toBe(true);
   });
 
   const monthlyPoLines = (fullyInvoicedThrough: number) => Array.from({ length: 12 }, (_, index) => {

@@ -4015,6 +4015,131 @@ describe('Workday utilities', () => {
         });
       });
 
+      describe('PO line description on the submitted line', () => {
+        const matchedLine = {
+          lineOrder: 1,
+          description: 'Supplier wording for lawn work',
+          memo: 'lawn care',
+          quantity: 1,
+          unitCost: 500,
+          extendedAmount: 500,
+          purchaseOrderLineId: 'POL-001',
+          purchaseOrderLineDescription: 'Quarterly lawn care',
+          fundId: 'FUND-PO',
+          costCenterId: 'CC-PO',
+        };
+        const submittedLines = async (overrides: Parameters<typeof submitSupplierInvoiceUpdateForTest>[0]) => {
+          const { getCapturedRequest } = setupMockClient();
+          await submitSupplierInvoiceUpdateForTest(overrides);
+          return getCapturedRequest().Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Invoice_Line_Replacement_Data;
+        };
+
+        it('uses the PO line description on a line that links the PO line and changes nothing else', async () => {
+          const [withPoDescription] = await submittedLines({ finalLines: [matchedLine] });
+          const [withoutPoDescription] = await submittedLines({ finalLines: [{ ...matchedLine, purchaseOrderLineDescription: undefined }] });
+
+          expect(withPoDescription.Item_Description).toBe('Quarterly lawn care');
+          expect(withoutPoDescription.Item_Description).toBe('Supplier wording for lawn work');
+          const { Item_Description: _a, ...restWith } = withPoDescription;
+          const { Item_Description: _b, ...restWithout } = withoutPoDescription;
+          expect(restWith).toEqual(restWithout);
+          expect(withPoDescription.Memo).toBe('lawn care');
+          expect(withPoDescription.Purchase_Order_Line_Reference).toBeDefined();
+        });
+
+        it('keeps the supplier description when the PO line has no description or the line is not matched', async () => {
+          const lines = await submittedLines({
+            finalLines: [
+              { ...matchedLine, purchaseOrderLineDescription: null },
+              { ...matchedLine, lineOrder: 2, description: 'Unmatched row', purchaseOrderLineId: null, purchaseOrderLineDescription: undefined },
+            ],
+          });
+          expect(lines.map((line: any) => line.Item_Description)).toEqual(['Supplier wording for lawn work', 'Unmatched row']);
+        });
+
+        it('keeps the supplier description when the PO line reference is not sent', async () => {
+          const consumed = await submittedLines({ finalLines: [{ ...matchedLine, omitPurchaseOrderLineReference: true }] });
+          expect(consumed[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(consumed[0].Item_Description).toBe('Supplier wording for lawn work');
+
+          const omitted = await submittedLines({ finalLines: [matchedLine], omitPurchaseOrderLineReference: true });
+          expect(omitted[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(omitted[0].Item_Description).toBe('Supplier wording for lawn work');
+        });
+
+        it('keeps a PO-linked line with freight-like PO wording when only the notes of the saved draft are updated', async () => {
+          const { getCapturedRequest } = setupMockClient();
+          const finalLines = [
+            { ...matchedLine, description: 'Equipment rental', purchaseOrderLineDescription: 'Delivery Charge', unitCost: 400, extendedAmount: 400 },
+            { lineOrder: 2, description: 'Widgets', quantity: 1, unitCost: 100, extendedAmount: 100, fundId: 'FUND-PO', costCenterId: 'CC-PO' },
+          ];
+          await submitSupplierInvoiceUpdateForTest({ finalLines, extractedAmountDue: '$500.00' });
+          const written = getCapturedRequest().Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(written.Invoice_Line_Replacement_Data.map((line: any) => line.Item_Description)).toEqual(['Delivery Charge', 'Widgets']);
+          expect(written).not.toHaveProperty('Freight_Amount');
+
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: written.Invoice_Line_Replacement_Data,
+            } } } });
+          });
+          let updated: any;
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            updated = request;
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          await annotateSupplierInvoice(mockContext, { invoiceWorkdayID: mockInvoiceWorkdayID, notes: 'notes only' });
+
+          const resubmitted = updated.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(resubmitted).not.toHaveProperty('Freight_Amount');
+          expect(resubmitted.Invoice_Line_Replacement_Data).toEqual(written.Invoice_Line_Replacement_Data);
+          expect(resubmitted.Invoice_Line_Replacement_Data[0].Purchase_Order_Line_Reference).toBeDefined();
+        });
+
+        it('still moves a saved freight-described line with no PO line reference to header freight', async () => {
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [
+                { Line_Order: 1, Item_Description: 'Delivery Charge', Quantity: '1', Unit_Cost: '400', Extended_Amount: '400' },
+                { Line_Order: 2, Item_Description: 'Widgets', Quantity: '1', Unit_Cost: '100', Extended_Amount: '100' },
+              ],
+            } } } });
+          });
+          let updated: any;
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            updated = request;
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          await annotateSupplierInvoice(mockContext, { invoiceWorkdayID: mockInvoiceWorkdayID, notes: 'notes only' });
+
+          const resubmitted = updated.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(resubmitted.Freight_Amount).toBe(400);
+          expect(resubmitted.Invoice_Line_Replacement_Data.map((line: any) => line.Item_Description)).toEqual(['Widgets']);
+        });
+
+        it('keeps the supplier description on a credit line', async () => {
+          const [credit] = await submittedLines({
+            finalLines: [{ ...matchedLine, description: 'Credit for March', quantity: 1, unitCost: -250, extendedAmount: -250 }],
+          });
+          expect(credit.Purchase_Order_Line_Reference).toBeUndefined();
+          expect(credit.Item_Description).toBe('Credit for March');
+        });
+      });
+
       describe('closed PO line references', () => {
         const closedPoFault = {
           Validation_Fault: {
@@ -4291,6 +4416,82 @@ describe('Workday utilities', () => {
           expect(result.priorFailures).toEqual([
             { attempt: 1, message: 'The Purchase Order Line referenced is from a PO that is Closed or Pending Close.' },
           ]);
+        });
+
+        it('tells AP when a closed-PO retry unlinks a saved line that holds freight-like PO wording', async () => {
+          const { mockClient } = setupMockClient();
+          const poWordingLine = {
+            Line_Order: 1,
+            Item_Description: 'Delivery Charge',
+            Quantity: '1',
+            Unit_Cost: '400',
+            Extended_Amount: '400',
+            Purchase_Order_Line_Reference: { ID: [{ $attributes: { type: 'Purchase_Order_Line_ID' }, $value: 'POL-001' }] },
+            Worktags_Reference: [{ ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-PO' }] }],
+          };
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [
+                poWordingLine,
+                { Line_Order: 2, Item_Description: 'Widgets', Quantity: '1', Unit_Cost: '100', Extended_Amount: '100' },
+              ],
+            } } } });
+          });
+          const capturedRequests: any[] = [];
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            capturedRequests.push(request);
+            if (capturedRequests.length === 1) {
+              callback(closedPoFault, null);
+              return;
+            }
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          const result = await submitSupplierInvoiceUpdateForTest();
+
+          const [first, retry] = capturedRequests.map(r => r.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data);
+          expect(first.Invoice_Line_Replacement_Data).toHaveLength(2);
+          expect(first).not.toHaveProperty('Freight_Amount');
+          expect(retry.Invoice_Line_Replacement_Data).toHaveLength(2);
+          expect(retry).not.toHaveProperty('Freight_Amount');
+          expect(retry.Invoice_Line_Replacement_Data[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(retry.Invoice_Line_Replacement_Data[0].Worktags_Reference).toBeDefined();
+          expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+            expect.objectContaining({
+              field: 'purchaseOrderLineWording',
+              label: expect.stringContaining('Check the description and coding of 1 invoice line ("Delivery Charge")'),
+            }),
+          ]));
+        });
+
+        it('does not warn about PO wording when the unlinked saved line reads as ordinary merchandise', async () => {
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [{
+                Line_Order: 1,
+                Item_Description: 'Quarterly lawn care',
+                Quantity: '1',
+                Unit_Cost: '500',
+                Extended_Amount: '500',
+                Purchase_Order_Line_Reference: { ID: [{ $attributes: { type: 'Purchase_Order_Line_ID' }, $value: 'POL-001' }] },
+              }],
+            } } } });
+          });
+
+          const result = await submitSupplierInvoiceUpdateForTest({ omitPurchaseOrderLineReference: true });
+
+          expect(result.appliedFallbacks.some(f => f.field === 'purchaseOrderLineWording')).toBe(false);
         });
 
         it('does not loop when the closed-PO fault repeats after omitting the reference', async () => {

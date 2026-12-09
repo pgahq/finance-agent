@@ -28,6 +28,7 @@ import {
   overlayPoLineOfBusiness,
   overlayPoWorktagsFromPurchaseOrder,
   overlaySharedPoWorktagsOnUnmatchedLines,
+  submittedItemDescription,
   prepareInvoiceCharges,
   reconcileSubmittedCharges,
   requiresPositivePoQuantity,
@@ -271,6 +272,56 @@ describe('overlayPoWorktagsFromPurchaseOrder', () => {
 
     expect(lines[0].poPassthroughWorktagsReference).toEqual([venue]);
     expect(lines[0].supplierInvoiceSplitLineData).toBeUndefined();
+  });
+});
+
+describe('PO line description on matched lines', () => {
+  const base = {
+    lineOfBusinessId: null, costCenterId: null, fundId: null, spendCategoryId: null,
+    worktagsReference: [], description: null, memo: null, shipToAddressId: null, splitLineData: [],
+  };
+
+  it('carries the matched PO line description and leaves the invoice description alone', () => {
+    const result = overlayPoWorktagsFromPurchaseOrder(
+      [
+        { lineOrder: 1, description: 'Supplier wording', purchaseOrderLineId: 'POL-001' },
+        { lineOrder: 2, description: 'Unmatched row', purchaseOrderLineId: null },
+      ],
+      [{ ...base, lineOrder: 1, purchaseOrderLineId: 'POL-001', description: '  Quarterly lawn care  ' }]
+    );
+    expect(result[0]).toMatchObject({ description: 'Supplier wording', purchaseOrderLineDescription: 'Quarterly lawn care' });
+    expect(result[1].purchaseOrderLineDescription).toBeUndefined();
+  });
+
+  it('records no description for a PO line that has none', () => {
+    const result = overlayPoWorktagsFromPurchaseOrder(
+      [
+        { lineOrder: 1, description: 'Row A', purchaseOrderLineId: 'POL-001' },
+        { lineOrder: 2, description: 'Row B', purchaseOrderLineId: 'POL-002' },
+      ],
+      [
+        { ...base, lineOrder: 1, purchaseOrderLineId: 'POL-001', description: null },
+        { ...base, lineOrder: 2, purchaseOrderLineId: 'POL-002', description: '   ' },
+      ]
+    );
+    expect(result.map(line => line.purchaseOrderLineDescription)).toEqual([null, null]);
+  });
+
+  it('drops the PO line description when the line is detached from the PO', () => {
+    const [matched] = overlayPoWorktagsFromPurchaseOrder(
+      [{ lineOrder: 1, description: 'Supplier wording', purchaseOrderLineId: 'POL-001' }],
+      [{ ...base, lineOrder: 1, purchaseOrderLineId: 'POL-001', description: 'Quarterly lawn care' }]
+    );
+    const [detached] = overlaySharedPoWorktagsOnUnmatchedLines([matched], undefined);
+    expect(detached.purchaseOrderLineDescription).toBeUndefined();
+  });
+
+  it('submits the PO line description only for a line that links its PO line', () => {
+    const line = { description: 'Supplier wording', purchaseOrderLineDescription: 'Quarterly lawn care' };
+    expect(submittedItemDescription(line, true)).toBe('Quarterly lawn care');
+    expect(submittedItemDescription(line, false)).toBe('Supplier wording');
+    expect(submittedItemDescription({ description: 'Supplier wording', purchaseOrderLineDescription: null }, true)).toBe('Supplier wording');
+    expect(submittedItemDescription({ description: 'Supplier wording' }, true)).toBe('Supplier wording');
   });
 });
 

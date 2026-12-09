@@ -143,6 +143,8 @@ export interface FinalInvoiceLine {
   purchaseOrderLineQuantity?: number | null;
   /** Unit cost of the matched PO line; set only for goods lines ordered by quantity. */
   purchaseOrderLineUnitCost?: number | null;
+  /** Description of the matched PO line; the submitted Item Description when the PO line reference is sent. */
+  purchaseOrderLineDescription?: string | null;
   /** Unit cost taken from the line total because it differs from the PO unit cost only by rounding. */
   unitCostFromLineTotal?: boolean;
   /** Workday rejected quantity 0 on a PO-linked line, so it must submit a positive quantity. */
@@ -167,6 +169,16 @@ export function isDiscountLine(line: Pick<FinalInvoiceLine, 'hasDiscount' | 'ext
   if (amount != null && amount < 0) return true;
   if (line.hasDiscount !== true) return false;
   return amount == null || amount <= 0;
+}
+
+// A line that submits a PO line reference takes that PO line's description; every other line, and a PO line with
+// no description, keeps the supplier's. Only the submitted Item_Description changes: classification, matching and
+// notes keep reading the invoice wording.
+export function submittedItemDescription(
+  line: Pick<FinalInvoiceLine, 'description' | 'purchaseOrderLineDescription'>,
+  linksPoLine: boolean
+): string {
+  return (linksPoLine && line.purchaseOrderLineDescription?.trim()) || line.description;
 }
 
 // Workday rejects quantity 0 on an invoice line tied to a PO line ordered by quantity. Lines on a
@@ -433,6 +445,13 @@ function lineDescription(line: { description?: string | null; Item_Description?:
   return line.description ?? line.Item_Description ?? undefined;
 }
 
+// A row billed against a PO line is not moved to header freight or tax: the pin names it on a new line, and a saved
+// Workday line shows it by its Purchase_Order_Line_Reference. A saved line's Item_Description can be the PO line's wording,
+// which says nothing about the supplier's row.
+function billedAgainstPoLine(line: { pinnedPurchaseOrderLineId?: string | null; Purchase_Order_Line_Reference?: unknown }): boolean {
+  return Boolean(line.pinnedPurchaseOrderLineId) || Boolean(line.Purchase_Order_Line_Reference);
+}
+
 function lineAmount(line: {
   totalPrice?: string | null;
   unitCost?: string | number | null;
@@ -470,12 +489,13 @@ export function splitFreightLines<T extends {
   quantity?: number | null;
   Quantity?: number | string | null;
   pinnedPurchaseOrderLineId?: string | null;
+  Purchase_Order_Line_Reference?: unknown;
 }>(lines: T[]): { merchandiseLines: T[]; freightLines: T[]; freightAmountFromLines?: number } {
   const merchandiseLines: T[] = [];
   const freightLines: T[] = [];
   for (const line of lines) {
     // A row matched to a PO service line is billed against that line, not moved to header freight.
-    if (!line.pinnedPurchaseOrderLineId && isFreightOrHandlingLine(lineDescription(line))) {
+    if (!billedAgainstPoLine(line) && isFreightOrHandlingLine(lineDescription(line))) {
       freightLines.push(line);
     } else {
       merchandiseLines.push(line);
@@ -517,6 +537,7 @@ type ChargeLine = Parameters<typeof lineAmount>[0] & {
   description?: string | null;
   Item_Description?: string | null;
   pinnedPurchaseOrderLineId?: string | null;
+  Purchase_Order_Line_Reference?: unknown;
 };
 
 type ChargeAmount = string | number | null | undefined;
@@ -626,8 +647,8 @@ export function reconcileSubmittedCharges<T extends ChargeLine>(
     return { ...unchanged, unreconciled: { lineTotal: sumCents(entries) / 100, freight, tax, amountDue } };
   }
 
-  const isFreightEntry = (entry: CentsLine<T>) => !entry.line.pinnedPurchaseOrderLineId && isFreightOrHandlingLine(lineDescription(entry.line));
-  const isTaxEntry = (entry: CentsLine<T>) => !entry.line.pinnedPurchaseOrderLineId && isTaxChargeDescription(lineDescription(entry.line));
+  const isFreightEntry = (entry: CentsLine<T>) => !billedAgainstPoLine(entry.line) && isFreightOrHandlingLine(lineDescription(entry.line));
+  const isTaxEntry = (entry: CentsLine<T>) => !billedAgainstPoLine(entry.line) && isTaxChargeDescription(lineDescription(entry.line));
   let freightDuplicates: CentsLine<T>[] | undefined;
   let taxDuplicates: CentsLine<T>[] | undefined;
   if (freightCents > 0 && excessCents === freightCents) {
@@ -1418,6 +1439,7 @@ export function overlayPoWorktagsFromPurchaseOrder(
         ...(poLine.splitLineData.length > 0 && { supplierInvoiceSplitLineData: poLine.splitLineData }),
         purchaseOrderLineQuantity: poLine.quantity,
         purchaseOrderLineUnitCost: poLine.unitCost,
+        purchaseOrderLineDescription: poLine.description?.trim() || null,
       };
     }
     if (fallbackPassthrough.length === 0 || line.poPassthroughWorktagsReference?.length) return line;
@@ -1434,6 +1456,7 @@ export function overlaySharedPoWorktagsOnUnmatchedLines(
     purchaseOrderLineId: null,
     purchaseOrderLineQuantity: undefined,
     purchaseOrderLineUnitCost: undefined,
+    purchaseOrderLineDescription: undefined,
     unitCostFromLineTotal: undefined,
     forcePositivePoQuantity: undefined,
     poPassthroughWorktagsReference: undefined,

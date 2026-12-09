@@ -1619,6 +1619,7 @@ export function settlePlacedSummaryLines(
       purchaseOrderLineId: null,
       purchaseOrderLineQuantity: null,
       purchaseOrderLineUnitCost: null,
+      purchaseOrderLineDescription: null,
       forcePositivePoQuantity: undefined,
       omitPurchaseOrderLineReference: undefined,
     }

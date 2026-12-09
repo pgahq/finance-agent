@@ -7,7 +7,7 @@ import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
 import { creditAdjustmentNote, toCreditAdjustmentLines, type CreditAdjustmentOutcome, type OriginalInvoiceCandidate, type OriginalInvoiceLink, type OriginalInvoiceLookup } from './credit_memo.js';
-import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines } from './invoice_lines.js';
+import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, isFreightOrHandlingLine, isTaxChargeDescription, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines, submittedItemDescription } from './invoice_lines.js';
 import {
   DEFAULT_LINE_OF_BUSINESS_ID,
   asArray,
@@ -596,8 +596,8 @@ interface CreditAdjustmentSubmission {
   original?: OriginalInvoiceLink;
 }
 
-type FallbackField = 'supplier' | 'invoiceDate' | 'dueDate' | 'paymentTerms' | 'worktag:fund' | 'worktag:costCenter' | 'worktag:spendCategory' | 'worktag:event' | 'worktag:lob' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation' | 'currency';
-type ClassifierFallbackField = Exclude<FallbackField, 'currency' | 'dueDate' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation'>;
+type FallbackField = 'supplier' | 'invoiceDate' | 'dueDate' | 'paymentTerms' | 'worktag:fund' | 'worktag:costCenter' | 'worktag:spendCategory' | 'worktag:event' | 'worktag:lob' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'purchaseOrderLineWording' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation' | 'currency';
+type ClassifierFallbackField = Exclude<FallbackField, 'currency' | 'dueDate' | 'invoiceLineAmounts' | 'positiveQuantityPurchaseOrderLine' | 'assignee' | 'taxApplicability' | 'intercompany' | 'purchaseOrderLine' | 'purchaseOrderLineWording' | 'consumedPurchaseOrderLine' | 'quantityPurchaseOrderLine' | 'shipToAddress' | 'poPassthroughWorktags' | 'duplicateWorktags' | 'conversationUrl' | 'suppliersInvoiceNumber' | 'chargeReconciliation'>;
 
 export function intercompanyOmittedLabel(lines: FinalInvoiceLine[] | undefined): string {
   const moved = (lines ?? [])
@@ -1083,6 +1083,10 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
 
   if (options.omitPurchaseOrderLineReference && submittedLinesCarryPurchaseOrderLineReference(options)) {
     fallbacks.push({ field: 'purchaseOrderLine', label: OMITTED_PO_LINE_REFERENCE_LABEL });
+    const keptPoWording = savedLinesKeepingPoWording(submittedCharges ?? resolveSubmittedCharges(options));
+    if (keptPoWording.length > 0) {
+      fallbacks.push({ field: 'purchaseOrderLineWording', label: savedDescriptionWarningLabel(keptPoWording) });
+    }
   } else if (finalLinesDropConsumedPurchaseOrderLineReference(options)) {
     fallbacks.push({ field: 'consumedPurchaseOrderLine', label: CONSUMED_PO_LINE_REFERENCE_LABEL });
   }
@@ -1111,6 +1115,37 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
   fallbacks.push(...chargeReconciliationFallbacks(options, submittedCharges ?? resolveSubmittedCharges(options)));
 
   return fallbacks;
+}
+
+// A saved line is resubmitted as is when no final lines were built, so one that carried a PO line reference keeps the
+// PO wording an earlier write gave it. The supplier's wording is not on the draft, so it cannot be restored; once the
+// reference is gone a freight- or tax-like wording would let a later update move the line to header freight or tax.
+function savedLinesKeepingPoWording(charges: SubmittedCharges): string[] {
+  if (charges.providedFinalLines && charges.merchandiseFinalLines.length > 0) return [];
+  return ([] as any[])
+    .concat(charges.merchandiseOcrLines ?? [])
+    .filter((line: any) => line.Purchase_Order_Line_Reference
+      && (isFreightOrHandlingLine(line.Item_Description) || isTaxChargeDescription(line.Item_Description)))
+    .map((line: any) => String(line.Item_Description));
+}
+
+const SAVED_DESCRIPTION_LABEL_PREFIX = 'Check the description and coding of ';
+const SAVED_DESCRIPTION_EXAMPLES_SHOWN = 3;
+const SAVED_DESCRIPTION_EXAMPLE_LENGTH = 40;
+
+// One short sentence for the Workday note and Slack: the action first, the count, and a few clipped examples, so a
+// saved invoice with many such lines cannot push the note or a Slack section past its size limit.
+export function savedDescriptionWarningLabel(descriptions: string[]): string {
+  const plural = descriptions.length > 1;
+  const shown = descriptions.slice(0, SAVED_DESCRIPTION_EXAMPLES_SHOWN).map(description => {
+    const clipped = description.length > SAVED_DESCRIPTION_EXAMPLE_LENGTH
+      ? `${description.slice(0, SAVED_DESCRIPTION_EXAMPLE_LENGTH - 1).trimEnd()}…`
+      : description;
+    return `"${clipped}"`;
+  });
+  const more = descriptions.length - shown.length;
+  const examples = `${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return `${SAVED_DESCRIPTION_LABEL_PREFIX}${descriptions.length} invoice line${plural ? 's' : ''} (${examples}) after the PO line reference was removed. The retry kept the saved description${plural ? 's' : ''} and the draft holds no fresh supplier text to check ${plural ? 'them' : 'it'} against; a saved description can be the supplier's own or the PO line's. If ${plural ? 'one' : 'it'} reads as freight or tax, a later update may move the line to the header.`;
 }
 
 function fallbackLobExcludeIds(): string[] {
@@ -2081,7 +2116,7 @@ function buildSubmitInvoiceData(options: buildSubmitInvoiceDataOptions, diagnost
       ...(line.intercompanyAffiliateId && !options.omitIntercompanyAffiliate && {
         Intercompany_Affiliate_Reference: createReference('Company_Reference_ID', line.intercompanyAffiliateId),
       }),
-      Item_Description: line.description,
+      Item_Description: submittedItemDescription(line, linksPoLine),
       ...(isDiscountOverride || isExtendedAmountOnly
         ? {
             Quantity: 0,
@@ -3876,6 +3911,7 @@ export function purchaseOrderLineFallbackNote(label: string, purchaseOrderNumber
   if (label === QUANTITY_PO_LINE_REFERENCE_LABEL) return quantityPurchaseOrderLineNote(purchaseOrderNumber);
   if (label === OMITTED_PO_LINE_REFERENCE_LABEL) return closedPurchaseOrderLineNote(purchaseOrderNumber);
   if (label === CONSUMED_PO_LINE_REFERENCE_LABEL) return consumedPurchaseOrderLinesNote(purchaseOrderNumber);
+  if (label.startsWith(SAVED_DESCRIPTION_LABEL_PREFIX)) return label;
   return undefined;
 }
 
@@ -3883,9 +3919,15 @@ export function isPurchaseOrderLineFallback(fallback: Pick<AppliedFallback, 'fie
   return fallback.field === 'purchaseOrderLine' || fallback.field === 'consumedPurchaseOrderLine' || fallback.field === 'quantityPurchaseOrderLine';
 }
 
+// Fallbacks whose sentence goes in the PO-lines note and the Slack PO notes. The saved-description warning is not an
+// isPurchaseOrderLineFallback: it does not mean the invoice was coded without PO line links.
+export function isPurchaseOrderLineNoteFallback(fallback: Pick<AppliedFallback, 'field'>): boolean {
+  return isPurchaseOrderLineFallback(fallback) || fallback.field === 'purchaseOrderLineWording';
+}
+
 export function formatPurchaseOrderLineFallbackNotes(fallbacks: AppliedFallback[], purchaseOrderNumber?: string): string {
   const notes = [...new Set(fallbacks
-    .filter(isPurchaseOrderLineFallback)
+    .filter(isPurchaseOrderLineNoteFallback)
     .map((fallback) => purchaseOrderLineFallbackNote(fallback.label, purchaseOrderNumber))
     .filter((note): note is string => !!note))];
   return notes.map((note) => `\n\nPurchase order lines: ${note}`).join('');
