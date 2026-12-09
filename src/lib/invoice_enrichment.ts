@@ -464,7 +464,8 @@ export function formatFreightAmountNotes(freightAmount: string | undefined, frei
   return `\n\nFreight Amount (from document): ${freightAmount}`;
 }
 
-export function formatTaxAmountNotes(taxAmount: string | undefined, taxCleared: boolean, breakdown?: string, computedFromRate?: boolean): string {
+export function formatTaxAmountNotes(taxAmount: string | undefined, taxCleared: boolean, breakdown?: string, computedFromRate?: boolean, taxesNotBilled?: boolean): string {
+  if (taxCleared && taxesNotBilled) return `\n\nTax Amount: none billed (the printed taxes${breakdown ? ` ${breakdown}` : ''} are not billed on this final balance)`;
   if (taxCleared) return '\n\nTax Amount (from document): none';
   if (!taxAmount) return '';
   const source = computedFromRate ? 'computed from printed rate' : 'from document';

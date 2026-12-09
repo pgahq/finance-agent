@@ -19,7 +19,9 @@ import {
   sumExtractedLineCents,
   type BalanceInvoiceInput,
   type PartialPaymentInput,
+  verifiedBalanceReason,
 } from '../lib/partial_payment.js';
+import { smallDueConsumedPoLine, smallDueEmailBalance, smallDueEmailBody, smallDueHeader, smallDueOpenPoLine, smallDueRows } from './fixtures/event_final_balance_small_due.js';
 import {
   supin470584Header,
   supin470584PoLines,
@@ -2277,5 +2279,173 @@ describe('several PO lines for the balance amount (fictional fixture)', () => {
       expect(await resolveBalancePoLineTie(undefined, tiedInput(), code)).toBeUndefined();
       expect(code).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('planBalanceInvoice when the amount due is not more than the printed taxes (settled final bill, fictional fixture)', () => {
+  const settledBill = (overrides: Partial<BalanceInvoiceInput> = {}): BalanceInvoiceInput => ({
+    priorPayments: smallDueHeader.extractedPriorPayments,
+    emailBalanceDue: null,
+    lineSubtotal: smallDueHeader.extractedLineSubtotal,
+    amountDue: smallDueHeader.extractedAmountDue,
+    freightAmount: null,
+    taxAmount: smallDueHeader.extractedTaxAmount,
+    taxLabel: smallDueHeader.extractedTaxLabel,
+    lines: smallDueRows,
+    summaryCharges: smallDueHeader.extractedSummaryCharges,
+    otherCharges: smallDueHeader.extractedOtherCharges,
+    poLines: smallDueConsumedPoLine,
+    ...overrides,
+  });
+
+  it('books the whole amount due as one line with no header tax, coded from the PO but not linked to its fully invoiced line', () => {
+    const plan = planBalanceInvoice(settledBill({ emailBalanceDue: smallDueEmailBalance, balanceReason: 'gratuity increased' }))!;
+
+    expect(plan.applied).toBe(true);
+    expect(plan.line).toEqual(expect.objectContaining({
+      description: 'Final balance - gratuity increased',
+      quantity: 1,
+      unitCost: '$200.00',
+      totalPrice: '$200.00',
+      pinnedPurchaseOrderLineId: 'PL-SD1',
+    }));
+    expect(plan.headerTax).toEqual({ amount: '0.00', breakdown: '"Sales Tax" $2,400.00 + "Mixed Beverage Tax" $600.00', cleared: true, settled: true });
+    expect(plan.poLines).toEqual([smallDueConsumedPoLine[0]]);
+    expect(plan.amountDueNote).toBe('final balance after $36,800.00 paid');
+    expect(plan.note).toContain('The printed charges and taxes ("Charges" $30,000.00 + "Service Fee" $4,000.00, taxes $3,000.00 ("Sales Tax" $2,400.00 + "Mixed Beverage Tax" $600.00)) total $37,000.00, and $36,800.00 was already paid, which leaves the $200.00 amount due (4 printed lines).');
+    expect(plan.note).toContain('The amount due is not more than the $3,000.00 of printed taxes, so the invoice bills only the $200.00 balance with no header tax or freight, instead of the printed lines and taxes.');
+    expect(plan.note).toContain('The printed taxes are not booked on this invoice.');
+    expect(plan.note).toContain('The email gives the reason as "gratuity increased".');
+    expect(plan.note).toContain('The PO line "Event venue and catering" is already fully invoiced or closed, so the balance line was coded from it and no new link to it was added');
+    expect(plan.note).not.toContain('No printed charge was dropped');
+    expect(plan.note).not.toContain('under that line');
+    expect(plan.slackLines[0]).toContain('$37,000.00 less $36,800.00 already paid is the $200.00 due. Submitted as a $200.00 balance with no header tax (the $3,000.00 of printed taxes is not billed), not the printed lines.');
+  });
+
+  it('uses the generic description when no reason is given', () => {
+    const plan = planBalanceInvoice(settledBill())!;
+    expect(plan.applied).toBe(true);
+    expect(plan.line?.description).toBe('Final balance');
+    expect(plan.note).not.toContain('The email gives the reason');
+  });
+
+  it('books the balance with no PO link when no PO line is used', () => {
+    const plan = planBalanceInvoice(settledBill({ poLines: undefined }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.poLines).toBeUndefined();
+    expect(plan.line).not.toHaveProperty('pinnedPurchaseOrderLineId');
+  });
+
+  it('links an open PO line larger than the balance and notes how far under it the invoice came in', () => {
+    const plan = planBalanceInvoice(settledBill({ poLines: smallDueOpenPoLine }))!;
+    expect(plan.applied).toBe(true);
+    expect(plan.poLines).toEqual([smallDueOpenPoLine[0]]);
+    expect(plan.line).not.toHaveProperty('pinnedPurchaseOrderLineId');
+    expect(plan.note).toContain('The invoice was booked for $200.00 on the PO\'s "Event venue and catering" line ($37,000.00), $36,800.00 under that line.');
+    expect(plan.note).not.toContain('already fully invoiced');
+  });
+
+  it('does not guess among several PO lines that are all fully invoiced', () => {
+    const plan = planBalanceInvoice(settledBill({
+      poLines: [...smallDueConsumedPoLine, { ...smallDueConsumedPoLine[0], lineOrder: 2, purchaseOrderLineId: 'PL-SD2', description: 'Event staffing' }],
+    }))!;
+    expect(plan.applied).toBe(false);
+    expect(plan.line).toBeUndefined();
+    expect(plan.headerTax).toBeUndefined();
+  });
+
+  describe('boundary with the amount due less tax', () => {
+    // Taxes are $3,000.00, so a $3,000.00 amount due leaves nothing after tax.
+    const due = (amountDue: string, paid: string) => settledBill({ amountDue, priorPayments: [{ label: 'Payments Received', amount: paid }], poLines: smallDueOpenPoLine });
+
+    it('applies when the amount due equals the taxes', () => {
+      const plan = planBalanceInvoice(due('$3,000.00', '$34,000.00'))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.line?.totalPrice).toBe('$3,000.00');
+      expect(plan.headerTax?.cleared).toBe(true);
+    });
+
+    it('applies when the amount due is one cent under the taxes', () => {
+      const plan = planBalanceInvoice(due('$2,999.99', '$34,000.01'))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.line?.totalPrice).toBe('$2,999.99');
+    });
+
+    it('keeps the line plus header tax when the amount due is one cent over the taxes', () => {
+      const plan = planBalanceInvoice(due('$3,000.01', '$33,999.99'))!;
+      expect(plan.applied).toBe(true);
+      expect(plan.line?.totalPrice).toBe('$0.01');
+      expect(plan.headerTax).toEqual({ amount: '3000.00', breakdown: '"Sales Tax" $2,400.00 + "Mixed Beverage Tax" $600.00' });
+      expect(plan.note).toContain('No printed charge was dropped');
+    });
+  });
+
+  describe('fails closed', () => {
+    it('when the payments are one cent off, so the printed total does not reconcile', () => {
+      const plan = planBalanceInvoice(settledBill({ priorPayments: [{ label: 'Payments Received', amount: '($36,799.99)' }] }))!;
+      expect(plan.applied).toBe(false);
+      expect(plan.line).toBeUndefined();
+      expect(plan.headerTax).toBeUndefined();
+      expect(plan.note).toContain('so the printed lines were submitted unchanged');
+    });
+
+    it('when no payments are printed', () => {
+      expect(planBalanceInvoice(settledBill({ priorPayments: null, emailBalanceDue: smallDueEmailBalance }))?.applied ?? false).toBe(false);
+    });
+
+    it('when header freight is printed, which is not cleared automatically', () => {
+      const plan = planBalanceInvoice(settledBill({ freightAmount: '$100.00', amountDue: '$300.00', priorPayments: [{ label: 'Payments Received', amount: '($36,800.00)' }] }))!;
+      expect(plan.applied).toBe(false);
+      expect(plan.line).toBeUndefined();
+    });
+
+    it('when the draft being updated already carries freight that would stay above the amount due', () => {
+      const plan = planBalanceInvoice(settledBill({ savedFreightAmount: 125 }))!;
+      expect(plan.applied).toBe(false);
+      expect(plan.line).toBeUndefined();
+      expect(plan.note).toContain('already carries $125.00 of freight');
+      const credit = planBalanceInvoice(settledBill({ savedFreightAmount: -25 }))!;
+      expect(credit.applied).toBe(false);
+      expect(credit.note).toContain('already carries a freight credit of $25.00');
+      expect(planBalanceInvoice(settledBill({ savedFreightAmount: 0 }))!.applied).toBe(true);
+    });
+
+    it('when the email calls a different amount the remaining balance', () => {
+      const plan = planBalanceInvoice(settledBill({ emailBalanceDue: { amount: '$250.00', phrase: 'a remaining $250.00' } }))!;
+      expect(plan.applied).toBe(false);
+      expect(plan.note).toContain('the email calls $250.00 the remaining balance, not the amount due $200.00');
+    });
+
+    it('when an unsigned discount can be read as a charge or a credit and both readings tie', () => {
+      const plan = planBalanceInvoice(settledBill({
+        summaryCharges: [{ label: 'Promo Discount', amount: '$500.00' }, { label: 'Coupon Discount', amount: '$500.00' }],
+        priorPayments: [{ label: 'Payments Received', amount: '($29,800.00)' }],
+      }));
+      expect(plan?.applied ?? false).toBe(false);
+    });
+
+    it('on a payroll recharge and on a pay application', () => {
+      expect(planBalanceInvoice(settledBill({ payrollInvoice: true }))?.applied ?? false).toBe(false);
+      expect(planBalanceInvoice(settledBill({ retainage: { label: 'Retainage', percent: null, amount: '$0.00' } }))?.applied ?? false).toBe(false);
+    });
+  });
+});
+
+describe('verifiedBalanceReason', () => {
+  it('keeps a reason that is words in the email, ignoring case, spacing, and curly quotes', () => {
+    expect(verifiedBalanceReason('Gratuity  increased', 'Payment was received except the remaining $200 because the gratuity increased.')).toBe('Gratuity increased');
+    expect(verifiedBalanceReason('the client\u2019s tip rose', "because the client's tip rose")).toBe("the client\u2019s tip rose");
+  });
+
+  it('drops a reason the email does not contain, an empty one, or one that is too long', () => {
+    expect(verifiedBalanceReason('champagne tower surcharge', smallDueEmailBody)).toBeUndefined();
+    expect(verifiedBalanceReason(null, smallDueEmailBody)).toBeUndefined();
+    expect(verifiedBalanceReason('gratuity increased', undefined)).toBeUndefined();
+    const long = 'a'.repeat(121);
+    expect(verifiedBalanceReason(long, long)).toBeUndefined();
+  });
+
+  it('keeps a verified phrase from the fixture email', () => {
+    expect(verifiedBalanceReason(smallDueEmailBalance.reason, smallDueEmailBody)).toBe('gratuity increased');
   });
 });

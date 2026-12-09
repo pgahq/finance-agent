@@ -478,6 +478,19 @@ function lineAmount(line: {
   return Math.round(unitCost * multiplier * 100) / 100;
 }
 
+/**
+ * The freight an update carries over from the saved invoice when the new payload names none: its header
+ * Freight_Amount, else the freight rows among its saved lines (the fallback `resolveSubmittedCharges` applies).
+ */
+export function savedInvoiceFreightAmount(currentInvoice: unknown): number {
+  const saved = (currentInvoice as { Freight_Amount?: unknown; Invoice_Line_Replacement_Data?: unknown } | undefined) ?? {};
+  const raw = saved.Freight_Amount;
+  const header = typeof raw === 'string' || typeof raw === 'number' ? chargeAmount(raw) : undefined;
+  if (header != null) return header;
+  const rows = ([] as any[]).concat(saved.Invoice_Line_Replacement_Data ?? []);
+  return rows.length ? splitFreightLines(rows).freightAmountFromLines ?? 0 : 0;
+}
+
 export function splitFreightLines<T extends {
   description?: string | null;
   Item_Description?: string | null;
@@ -2754,6 +2767,12 @@ export async function buildFinalInvoiceLines(
     emailBody: emailBody ?? null,
   };
 
+  // A pinned row on a consumed PO line is coding only, so a failed or empty merge must not leave it linked.
+  const pinnedFallbackLines = (lines: FinalInvoiceLine[]) => {
+    const pinned = applyPinnedPoLines(lines, extractedLines, parsedPoLines);
+    return poLineSelection ? markConsumedPoLineReferences(pinned, parsedPoLines) : pinned;
+  };
+
   let mergeResult: MergeInvoiceLinesResult;
   try {
     mergeResult = await getAiResponse({
@@ -2770,13 +2789,13 @@ export async function buildFinalInvoiceLines(
     }
     debug('Failed to merge invoice lines via AI, falling back to extracted lines with fallback worktags:', error);
     const fallback = buildFallbackLines(extractedLines, fallbackIds);
-    return finalizeInvoiceLines(applyPinnedPoLines(fallback.lines, extractedLines, parsedPoLines), fallback.appliedFallbacks, parsedPoLines, emailWorktags, relatedLobLookup, fallbackIds);
+    return finalizeInvoiceLines(pinnedFallbackLines(fallback.lines), fallback.appliedFallbacks, parsedPoLines, emailWorktags, relatedLobLookup, fallbackIds);
   }
 
   if (!mergeResult?.lines?.length) {
     debug('AI merge returned no lines, falling back to extracted lines with fallback worktags');
     const fallback = buildFallbackLines(extractedLines, fallbackIds);
-    return finalizeInvoiceLines(applyPinnedPoLines(fallback.lines, extractedLines, parsedPoLines), fallback.appliedFallbacks, parsedPoLines, emailWorktags, relatedLobLookup, fallbackIds);
+    return finalizeInvoiceLines(pinnedFallbackLines(fallback.lines), fallback.appliedFallbacks, parsedPoLines, emailWorktags, relatedLobLookup, fallbackIds);
   }
 
   const { lines, appliedFallbacks } = applyFallbacks(mergeResult.lines, fallbackIds);

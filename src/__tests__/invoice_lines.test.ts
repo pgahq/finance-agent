@@ -41,6 +41,7 @@ import {
   resolveHeaderChargeAmounts,
   resolveInvoiceLineQuantityDisplayed,
   restoreClearedFreightFromRows,
+  savedInvoiceFreightAmount,
   splitFreightLines,
   statesServicePeriod,
   type EmailBudgetSplit,
@@ -964,6 +965,29 @@ describe('buildFinalInvoiceLines', () => {
     } as any);
     const unlinked = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {});
     expect(unlinked.lines[0].purchaseOrderLineId).toBe('POL-001');
+  });
+
+  it('keeps a pinned balance line on a consumed PO line coding-only when the merge fails or returns no PO line', async () => {
+    const pinned = [{ ...extracted[0], pinnedPurchaseOrderLineId: 'POL-001' }];
+    const consumed = [poLine({ availableForInvoicing: false })];
+    const context = { invoiceDate: '2026-09-01' };
+
+    mockGetAiResponse.mockRejectedValue(new Error('merge unavailable'));
+    const failed = await buildFinalInvoiceLines(pinned, consumed, undefined, {}, undefined, undefined, undefined, context);
+    expect(failed.lines[0]).toMatchObject({ purchaseOrderLineId: 'POL-001', omitPurchaseOrderLineReference: true });
+
+    mockGetAiResponse.mockResolvedValue({
+      lines: [{
+        lineOrder: 1, description: 'Janitorial', memo: null, quantity: 1, unitCost: 100, extendedAmount: 100,
+        costCenterId: null, fundId: null, spendCategoryId: null, lineOfBusinessId: null, eventId: null,
+        shipToAddressId: null, purchaseOrderLineId: null, hasDiscount: null,
+      }]
+    } as any);
+    const unlinked = await buildFinalInvoiceLines(pinned, consumed, undefined, {}, undefined, undefined, undefined, context);
+    expect(unlinked.lines[0]).toMatchObject({ purchaseOrderLineId: 'POL-001', omitPurchaseOrderLineReference: true });
+
+    const open = await buildFinalInvoiceLines(pinned, [poLine()], undefined, {}, undefined, undefined, undefined, context);
+    expect(open.lines[0].omitPurchaseOrderLineReference).toBeUndefined();
   });
 
   it('rethrows AI errors when the deadline signal has aborted', async () => {
@@ -1985,6 +2009,23 @@ describe('isFreightOrHandlingLine', () => {
     expect(isFreightOrHandlingLine(null)).toBe(false);
     expect(isFreightOrHandlingLine('')).toBe(false);
     expect(isFreightOrHandlingLine('   ')).toBe(false);
+  });
+});
+
+describe('savedInvoiceFreightAmount', () => {
+  it('reads the saved header freight, else the freight rows among the saved lines, else none', () => {
+    expect(savedInvoiceFreightAmount({ Freight_Amount: '125.00' })).toBe(125);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: '-25.00' })).toBe(-25);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: '($25.00)' })).toBe(-25);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: { $value: '40.00' }, Invoice_Line_Replacement_Data: [{ Item_Description: 'Shipping', Extended_Amount: '15.00' }] })).toBe(15);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: { $value: '40.00' } })).toBe(0);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: 0, Invoice_Line_Replacement_Data: [{ Item_Description: 'Freight', Extended_Amount: '40.00' }] })).toBe(0);
+    expect(savedInvoiceFreightAmount({ Invoice_Line_Replacement_Data: [
+      { Item_Description: 'Widgets', Extended_Amount: '100.00' },
+      { Item_Description: 'Shipping & Handling', Extended_Amount: '15.00' },
+    ] })).toBe(15);
+    expect(savedInvoiceFreightAmount({ Invoice_Line_Replacement_Data: { Item_Description: 'Widgets', Extended_Amount: '100.00' } })).toBe(0);
+    expect(savedInvoiceFreightAmount(undefined)).toBe(0);
   });
 });
 

@@ -282,6 +282,27 @@ describe('invoice OCR pass', () => {
     expect(row.hasDiscount).toBe(true);
   });
 
+  it('sends the email balance reason as a required nullable field, because strict structured output needs every property required', async () => {
+    const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
+    const jsonSchema: any = await zodSchema(InvoiceMatchingSchema).jsonSchema;
+    const optional: string[] = [];
+    const visit = (node: any, path: string) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.properties) {
+        for (const key of Object.keys(node.properties)) {
+          if (!(node.required ?? []).includes(key)) optional.push(`${path}.${key}`);
+          visit(node.properties[key], `${path}.${key}`);
+        }
+      }
+      if (node.items) visit(node.items, `${path}[]`);
+      for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) visit(branch, path);
+    };
+    visit(jsonSchema, '$');
+
+    expect(jsonSchema.properties.emailBalanceDue).toBeDefined();
+    expect(optional).toEqual([]);
+  });
+
   it('reads the statement balances as one string, because a second field or a nested object overflows the compiled grammar (SUPIN-478192)', async () => {
     const { zodSchema } = jest.requireActual<typeof import('ai')>('ai');
     const jsonSchema: any = await zodSchema(InvoiceOcrSchema).jsonSchema;
@@ -1354,7 +1375,7 @@ describe('invoice OCR pass', () => {
 
     it('carries prior payments and the email balance through the merge, and is empty without OCR', () => {
       const payments = [{ label: 'Payments Received', amount: '$17,977.50' }];
-      const emailBalanceDue = { amount: '$5,909.50', phrase: 'remaining balance' };
+      const emailBalanceDue = { amount: '$5,909.50', phrase: 'remaining balance', reason: 'gratuity increased' };
       const merged = mergeInvoiceEnrichment({ ...matchingResult, emailBalanceDue }, { ...ocrResult, extractedPriorPayments: payments });
       expect(merged.extractedPriorPayments).toEqual(payments);
       expect(merged.emailBalanceDue).toEqual(emailBalanceDue);
