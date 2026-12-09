@@ -156,6 +156,16 @@ so a dropped classification never creates an extra supplier invoice.
 - Parser throw: Slack-then-throw like other processor failures. Async retries
   stay off (`MaximumRetryAttempts: 0`).
 
+## Statement series (several statements of one account)
+
+Several statements of one account sent together (a member's October and November statements) are not backup for one invoice: each is its own bill. `groupStatementSeries` runs first in `clusterClassifiedAttachments` and returns `statementSeries: { accountNumber, supplierName }` when **all** of these hold, else clustering is exactly as above:
+
+- The classifier set `isAccountStatement` and an `accountNumber` (both are required fields of the `parse_invoice_attachments` schema) on at least two files, and none of the statements carries a real invoice number. A real `supplier_invoice` with its own number, in the same submission, means no series.
+- One supplier and one account number across the statements, and every statement date reads as `YYYY-MM-DD`.
+- At least two distinct statement dates. Same-date copies (a corrected resend) merge into one statement through the normal superseded-copy rules.
+
+The result is one cluster per statement date, **oldest first**. Every cluster's `supporting` carries the other statements and any non-statement backup, so each invoice is read with all of the data. The first cluster is processed inline and the rest are fanned out as before. Reading the figures and billing what is owed is in `integrations-and-external-contracts` ("Statement series"): the clusters only decide the grouping. A missing or unreadable date, a different account, or a single date keeps today's clustering (the fallback cluster or one cluster per real invoice).
+
 ## One PDF, several invoices
 
 Clustering works per file: a PDF that bundles several supplier invoices (one per page) is one `supplier_invoice`, so one SUPIN is created from its first invoice and the rest are not entered. The classifier does not look inside the file. Instead OCR lists every invoice number in the primary file and `create_invoice` adds a review note to the Workday note and Slack telling AP to enter the rest manually (see `integrations-and-external-contracts`, "Several invoices in one PDF"). Splitting such a file into one SUPIN per invoice is not implemented.
