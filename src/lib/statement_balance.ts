@@ -117,6 +117,14 @@ export const PRIOR_INVOICE_LOOKUP_TIMEOUT_MS = 20_000;
  */
 export async function lookupPriorInvoices(
   carry: StatementCarryForward,
+  options: Parameters<typeof lookupInvoicesByTotal>[1]
+): Promise<PriorInvoiceLookup> {
+  return lookupInvoicesByTotal(carry.previousBalanceCents, options);
+}
+
+/** The same bounded, never-throwing search for any total, used by the previous-balance and statement-series notes. */
+export async function lookupInvoicesByTotal(
+  totalCents: number,
   options: {
     supplierWID: string | undefined;
     defaultSupplierWID?: string;
@@ -131,15 +139,15 @@ export async function lookupPriorInvoices(
     const timedOut = new Promise<'timeout'>(resolve => {
       timer = setTimeout(() => resolve('timeout'), timeoutMs);
     });
-    const found = await Promise.race([find(supplierWID, carry.previousBalanceCents), timedOut]);
+    const found = await Promise.race([find(supplierWID, totalCents), timedOut]);
     if (found === 'timeout') {
-      debug('Earlier invoice lookup for the previous balance timed out', { timeoutMs });
+      debug('Earlier invoice lookup timed out', { timeoutMs });
       return { status: 'not_checked' };
     }
     const invoiceNumbers = [...new Set(found)];
     return invoiceNumbers.length ? { status: 'found', invoiceNumbers } : { status: 'none' };
   } catch (error) {
-    debug('Earlier invoice lookup for the previous balance failed', error);
+    debug('Earlier invoice lookup failed', error);
     return { status: 'not_checked' };
   } finally {
     clearTimeout(timer);

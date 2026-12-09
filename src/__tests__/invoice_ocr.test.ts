@@ -1402,6 +1402,7 @@ describe('invoice OCR pass', () => {
         amount: '$15,000',
         percent: null,
         equalShare: null,
+        sourceHeading: null,
         company: null,
         event: null,
         lineOfBusiness: null,

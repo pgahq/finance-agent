@@ -8,6 +8,7 @@ import type { PresignedAttachment } from './types.js';
 import { amountDueGapCents, amountDueShortfallCents, isRetainageHeldLabel, lineSubtotalShortfallCents, NOT_BILLED_WORDS, subtotalFreightCents, sumExtractedLineCents } from './partial_payment.js';
 import { deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, planSummaryTieOut, summaryCreditCents, type PayrollTaxContext } from './header_charges.js';
 import { chargeAmount, formatChargeDollars, normalizeLabel, removeFreeRows, removeRateOnlyRows } from './invoice_lines.js';
+import { foldPerRowServiceCharges } from './per_row_charges.js';
 import { applyStatementCurrentCharges } from './statement_balance.js';
 
 export interface InvoiceAttachmentRole {
@@ -116,6 +117,24 @@ export async function extractInvoiceDocuments(
   debug('Invoice OCR result:', result);
   // A bill that carries a previous balance forward books only its new charges, so the missing-row check below judges the right amount.
   result = applyStatementCurrentCharges(result);
+  // Per-row Service/Gratuity columns belong to their rows; folding them in lets the missing-row check and tax placement see the true gap.
+  const perRowFold = foldPerRowServiceCharges({
+    lines: result.extractedInvoiceLines,
+    summaryCharges: result.extractedSummaryCharges,
+    otherCharges: result.extractedOtherCharges,
+    amountDue: result.extractedAmountDue,
+    freight: result.extractedFreightAmount,
+    tax: result.extractedTaxAmount,
+  });
+  if (perRowFold) {
+    debug('Per-row service charges folded into their rows', { note: perRowFold.note });
+    result = {
+      ...result,
+      extractedInvoiceLines: perRowFold.lines as typeof result.extractedInvoiceLines,
+      extractedSummaryCharges: perRowFold.summaryCharges,
+      extractedPerRowChargeNote: perRowFold.note,
+    };
+  }
 
   const firstReadMs = Date.now() - startedAt;
   const retryPlan = options.retryMissingRows === false ? undefined : missingRowsPlan(result);
@@ -394,6 +413,7 @@ export function mergeInvoiceEnrichment(
       extractedLineSubtotal: null,
       extractedRowsAddedOnSecondRead: null,
       extractedSecondReadOutcome: null,
+      extractedPerRowChargeNote: null,
       extractedPartialPayment: null,
       extractedPriorPayments: null,
       extractedStatementBalances: null,
@@ -447,6 +467,7 @@ export function mergeInvoiceEnrichment(
     extractedLineSubtotal: ocr.extractedLineSubtotal,
     extractedRowsAddedOnSecondRead: ocr.extractedRowsAddedOnSecondRead ?? null,
     extractedSecondReadOutcome: ocr.extractedSecondReadOutcome ?? null,
+    extractedPerRowChargeNote: ocr.extractedPerRowChargeNote ?? null,
     extractedPartialPayment: ocr.extractedPartialPayment,
     extractedPriorPayments: ocr.extractedPriorPayments,
     extractedStatementBalances: ocr.extractedStatementBalances,

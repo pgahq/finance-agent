@@ -49,6 +49,7 @@ import {
   parseAndClusterInvoiceAttachments,
   type ClassifiedAttachment,
   type ClusterableAttachment,
+  type InvoiceAttachmentCluster,
 } from './lib/invoice_attachment_clustering.js';
 import { invoiceAttachmentClusteringMode } from './lib/invoice_attachment_clustering_flag.js';
 import { snapshotAgentWrite } from './lib/invoice_snapshots.js';
@@ -123,6 +124,19 @@ import {
 } from './lib/invoice_lines.js';
 import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
+import {
+  applyStatementSeries,
+  formatStatementSeriesNotes,
+  lookupDoublePaymentLeads,
+  planStatementSeries,
+  readStatementSeries,
+  selectSeriesBudgets,
+  statementSeriesAmountDueNote,
+  statementSeriesContext,
+  statementSeriesLines,
+  statementSeriesManualEntry,
+  type StatementSeriesContext,
+} from './lib/statement_series.js';
 import { hasPrintedRetainage, reviewAmountDueGapCents, subtotalFreightCents, formatLineSubtotalNotes, formatPartialPaymentNotes, lineSubtotalReviewNote, planBalanceInvoice, type BalanceInvoiceInput, planPartialPayment, poTotalReviewNote, resolveBalancePoLineTie, resolveLumpSumPoLine, secondReadRowsNote } from './lib/partial_payment.js';
 import {
   findNotePurchaseOrders,
@@ -503,6 +517,8 @@ export interface CreateInvoiceRequest {
   /** Cluster plan row this fanned-out record processes (`invoice_cluster_plans`). */
   planId?: string;
   clusterIndex?: number;
+  /** Set when this cluster is one dated statement of a series of the same account; carries what the series says is owed. */
+  statementSeries?: StatementSeriesContext;
   conversationPdf?: {
     s3Key: string;
     fileName: string;
@@ -549,7 +565,7 @@ async function fanOutCluster(
   clusterFiles: CreateInvoiceAttachment[],
   shared: Pick<
     CreateInvoiceRequest,
-    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex'
+    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex' | 'statementSeries'
   >
 ): Promise<void> {
   if (!process.env.AWS_STACK_NAME) {
@@ -608,6 +624,37 @@ async function reportShadowClustering(
   }
 }
 
+type StatementSeriesResolution =
+  | { status: 'manual'; reason: string }
+  | { status: 'ok'; contexts: StatementSeriesContext[] };
+
+/**
+ * Reads the figures of a series of statements twice, checks that they agree and tie to the cent, and says what is
+ * still owed on each. Anything that cannot be confirmed stops the run with a manual-entry message: booking each
+ * statement at its printed balance would pay the carried-forward balance twice.
+ */
+async function resolveStatementSeries(
+  clusters: InvoiceAttachmentCluster[],
+  buffers: Map<string, Buffer>,
+  abortSignal?: AbortSignal
+): Promise<StatementSeriesResolution> {
+  const documents = clusters.map((cluster) => ({
+    fileName: cluster.primary.fileName,
+    contentType: cluster.primary.contentType,
+    buffer: buffers.get(cluster.primary.s3Key),
+  }));
+  if (documents.some((document) => !document.buffer)) {
+    return { status: 'manual', reason: 'a statement could not be loaded to read its figures' };
+  }
+  const read = await readStatementSeries(documents as Array<{ fileName: string; contentType: string; buffer: Buffer }>, abortSignal);
+  if (read.status === 'failed') return { status: 'manual', reason: read.reason };
+  const plan = planStatementSeries(read.statements);
+  if (!plan.ok) return { status: 'manual', reason: plan.reason };
+  const datesMatch = plan.statements.every((statement, index) => statement.statementDate === clusters[index].primary.invoiceDate);
+  if (!datesMatch) return { status: 'manual', reason: 'the statement dates read from the documents do not match the dates the attachments were grouped by' };
+  return { status: 'ok', contexts: plan.statements.map((_, index) => statementSeriesContext(plan, index)) };
+}
+
 async function processNewInvoice(
   context: ProcessingContext,
   request: CreateInvoiceRequest,
@@ -638,6 +685,7 @@ async function processNewInvoice(
     supersededFileNames,
     planId: requestPlanId,
     clusterIndex: requestClusterIndex,
+    statementSeries: requestStatementSeries,
   } = request;
   const clusteringEnabled = isInvoiceAttachmentClusteringEnabled();
 
@@ -663,6 +711,7 @@ async function processNewInvoice(
     let firstOtherClustersLatestReceivedAt: number | undefined;
     let firstSupersededFileNames: string[] = [];
     let unrelated: ClassifiedAttachment[] = [];
+    let seriesContexts: Array<StatementSeriesContext | undefined> = [];
     const preloadedBuffers = new Map<string, Buffer>();
     const planId = randomUUID();
     let clusterCount = 0;
@@ -680,10 +729,38 @@ async function processNewInvoice(
       if (clustering.clusters.length === 0) {
         throw new Error('Invoice attachment clustering returned no clusters');
       }
-      const clusterFiles = clustering.clusters.map((cluster) => [cluster.primary, ...cluster.supporting]);
+      let clusters = clustering.clusters;
+      seriesContexts = clusters.map(() => undefined);
+      if (clustering.statementSeries) {
+        const resolved = await resolveStatementSeries(clusters, preloadedBuffers, abortSignal);
+        if (resolved.status === 'manual') {
+          debug('Statement series not booked', { reason: resolved.reason });
+          await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+            attachments: requestFilenames(request),
+            statementSeriesManualEntry: statementSeriesManualEntry(resolved.reason, clusters.map((cluster) => cluster.primary.fileName)),
+          }, conversationId, intercomAppId));
+          return;
+        }
+        const settled = clusters.flatMap((cluster, index) => resolved.contexts[index].statements[index].owedCents <= 0 ? [{ cluster, index }] : []);
+        if (settled.length) {
+          const lines = settled.map(({ cluster, index }) => {
+            const statement = resolved.contexts[index].statements[index];
+            return `${cluster.primary.fileName} (statement dated ${statement.statementDate}) is fully covered by payments on a later statement, so no invoice was created for it.`;
+          });
+          await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+            attachments: requestFilenames(request),
+            statementSeriesSettled: lines,
+          }, conversationId, intercomAppId));
+        }
+        const keep = clusters.map((_, index) => resolved.contexts[index].statements[index].owedCents > 0);
+        clusters = clusters.filter((_, index) => keep[index]);
+        seriesContexts = resolved.contexts.filter((_, index) => keep[index]);
+        if (clusters.length === 0) return;
+      }
+      const clusterFiles = clusters.map((cluster) => [cluster.primary, ...cluster.supporting]);
       const othersLatest = (index: number) =>
         clusterMaxReceivedAt(clusterFiles.filter((_, other) => other !== index).flat());
-      const supersededNames = (index: number) => (clustering.clusters[index].superseded ?? []).map((file) => file.fileName);
+      const supersededNames = (index: number) => (clusters[index].superseded ?? []).map((file) => file.fileName);
       firstClusterFiles = clusterFiles[0];
       firstSupersededFileNames = supersededNames(0);
       firstOtherClustersLatestReceivedAt = othersLatest(0);
@@ -707,6 +784,7 @@ async function processNewInvoice(
             clusterIndex: offset + 1,
             ...(supersededNames(offset + 1).length ? { supersededFileNames: supersededNames(offset + 1) } : {}),
             ...(otherLatest != null ? { otherClustersLatestReceivedAt: otherLatest } : {}),
+            ...(seriesContexts[offset + 1] ? { statementSeries: seriesContexts[offset + 1] } : {}),
           });
         })
       );
@@ -748,6 +826,7 @@ async function processNewInvoice(
         otherClustersLatestReceivedAt: firstOtherClustersLatestReceivedAt,
         clusterCount,
         supersededFileNames: firstSupersededFileNames,
+        ...(seriesContexts[0] ? { statementSeries: seriesContexts[0] } : {}),
         preloadedBuffers,
         plan: { planId, clusterIndex: 0 },
         startTime,
@@ -789,6 +868,7 @@ async function processNewInvoice(
       otherClustersLatestReceivedAt,
       ...(requestClusterCount != null ? { clusterCount: requestClusterCount } : {}),
       supersededFileNames,
+      ...(requestStatementSeries ? { statementSeries: requestStatementSeries } : {}),
       ...(clustered && requestPlanId && requestClusterIndex != null
         ? { plan: { planId: requestPlanId, clusterIndex: requestClusterIndex } }
         : {}),
@@ -855,6 +935,7 @@ interface ClusterInvoiceInput {
   otherClustersLatestReceivedAt?: number;
   clusterCount?: number;
   supersededFileNames?: string[];
+  statementSeries?: StatementSeriesContext;
   /** Buffers already downloaded for classification in this invocation, keyed by S3 key. */
   preloadedBuffers?: Map<string, Buffer>;
   /** Cluster plan row this run owns; claimed before any work so a duplicate delivery does nothing. */
@@ -1046,6 +1127,7 @@ async function processInvoiceCluster(
     otherClustersLatestReceivedAt,
     clusterCount,
     supersededFileNames,
+    statementSeries,
     preloadedBuffers,
     startTime,
     clustered,
@@ -1166,7 +1248,7 @@ async function processInvoiceCluster(
     const parsedPo = prefetchedPo.purchaseOrder;
     const stubCompany = enrichmentStubCompany(parsedPo);
 
-    const result = await enrichInvoiceFromAttachments(
+    const enriched = await enrichInvoiceFromAttachments(
       stubInvoice,
       processedAttachments,
       undefined,
@@ -1178,7 +1260,26 @@ async function processInvoiceCluster(
       undefined,
       reimbursement
     );
-    debug('Enrichment result:', result);
+    debug('Enrichment result:', enriched);
+
+    // One statement of a series bills what the series says is still owed, with the budgets the email lists for it.
+    const seriesBudgets = statementSeries
+      ? selectSeriesBudgets(
+        (enriched.emailBudgetSplits ?? []).filter((split) => split != null),
+        statementSeries,
+        (enriched.extractedInvoiceLines ?? []).flatMap((line) => {
+          const amount = line.totalPrice ? parseExtractedAmount(line.totalPrice) : undefined;
+          return amount != null && amount > 0 ? [Math.round(amount * 100)] : [];
+        })
+      )
+      : undefined;
+    const result: typeof enriched = statementSeries && seriesBudgets
+      ? {
+        ...applyStatementSeries(enriched, statementSeries),
+        ...(enriched.emailBudgetSplits?.length ? { emailBudgetSplits: seriesBudgets.splits } : {}),
+      }
+      : enriched;
+    if (statementSeries) debug('Statement series applied', { index: statementSeries.index, amountDue: result.extractedAmountDue, budgets: seriesBudgets?.splits.length, uncoded: seriesBudgets?.uncodedResidualCents });
 
     if (result.supplier.status === 'error') {
       throw new Error(`Invoice enrichment returned error status: ${result.supplier.reason}`);
@@ -1861,6 +1962,7 @@ async function processInvoiceCluster(
           chargeWithheld,
         }),
         ...budgetCompanies,
+        ...(seriesBudgets?.uncodedResidualCents ? { uncodedResidualCents: seriesBudgets.uncodedResidualCents } : {}),
       });
 
     if (balancePlan?.applied && balancePlan.lumpSum) {
@@ -2085,6 +2187,7 @@ async function processInvoiceCluster(
       poLineNote && `PO line review: ${poLineNote}`,
       poQuantityNote && `PO line quantity: ${poQuantityNote}`,
       emailBudgetSplit?.review && `Budget split review: ${emailBudgetSplit.review}`,
+      seriesBudgets?.review && `Budget split review: ${seriesBudgets.review}`,
       codingReferenceReviewLine(codingReferenceOutcome),
     ].filter((note): note is string => Boolean(note));
 
@@ -2178,6 +2281,22 @@ async function processInvoiceCluster(
         ...(extractedSuppliersInvoiceNumber ? { excludeSuppliersInvoiceNumber: extractedSuppliersInvoiceNumber } : {}),
       }),
     });
+    // A statement whose balance a later statement partly paid may already be covered in Workday; look for leads, never block.
+    const doublePaymentLeads = statementSeries
+      ? await lookupDoublePaymentLeads(statementSeries.statements[statementSeries.index], {
+        supplierWID: submitSupplierWID,
+        defaultSupplierWID: DEFAULT_SUPPLIER_WID,
+        find: (supplierWID, totalCents) => findSupplierInvoiceNumbersByTotal(context, {
+          supplierWID,
+          totalCents,
+          ...earlierInvoiceWindow(undefined),
+          ...(extractedSuppliersInvoiceNumber ? { excludeSuppliersInvoiceNumber: extractedSuppliersInvoiceNumber } : {}),
+        }),
+      })
+      : undefined;
+    const seriesNotes = formatStatementSeriesNotes(statementSeries, doublePaymentLeads)
+      + (seriesBudgets?.review ? `\n\nBudget split review: ${seriesBudgets.review}` : '');
+    const seriesSlackLines = statementSeries ? statementSeriesLines(statementSeries, doublePaymentLeads) : [];
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
@@ -2189,7 +2308,7 @@ async function processInvoiceCluster(
       && !(extractedSuppliersInvoiceNumber.startsWith(`${composedFromDate}-`) && /^\d+$/.test(extractedSuppliersInvoiceNumber.slice(composedFromDate.length + 1)))
       ? extractedSuppliersInvoiceNumber
       : undefined;
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + seriesNotes + (result.extractedPerRowChargeNote ? `\n\nPer-row charges: ${result.extractedPerRowChargeNote}` : '') + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -2291,6 +2410,7 @@ async function processInvoiceCluster(
         amountDue: extractedAmountDue,
         ...(billedPlan?.amountDueNote && billedPlanApplied ? { amountDueNote: billedPlan.amountDueNote } : {}),
         ...(result.extractedStatementCarryForward ? { amountDueNote: statementAmountDueNote(result.extractedStatementCarryForward) } : {}),
+        ...(statementSeries ? { amountDueNote: statementSeriesAmountDueNote(statementSeries) } : {}),
         suppliersInvoiceNumber: extractedSuppliersInvoiceNumber,
         freightAmount: extractedFreightAmount,
         taxAmount: billedTaxAmount,
@@ -2320,6 +2440,7 @@ async function processInvoiceCluster(
       ...(balancePlan?.slackLines.length ? { balanceInvoice: balancePlan.slackLines } : {}),
       ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement) } : {}),
       ...(emailBudgetSplit?.applied ? { budgetSplit: describeEmailBudgetSplit(emailBudgetSplit) } : {}),
+      ...(seriesSlackLines.length ? { statementSeries: seriesSlackLines } : {}),
     };
 
     // This document already produced an invoice, under its reserved number or under another supplier an earlier

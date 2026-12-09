@@ -25,6 +25,8 @@ export const ParsedInvoiceAttachmentSchema = z.object({
   purchaseOrderNumber: z.string().nullable().describe('Purchase order number as shown on this document. Null if not visible.'),
   invoiceDate: z.string().nullable().describe('Invoice/document date as shown, normalized to YYYY-MM-DD when readable. Null if not visible.'),
   amountDue: z.string().nullable().describe('Total/amount due as shown on this document. Null if not visible.'),
+  accountNumber: z.string().nullable().describe('The customer account number printed on this document (an account or member number the supplier bills under). Null if none is printed. Never a bank, routing, or remittance account number.'),
+  isAccountStatement: z.boolean().describe('True only when the document is a periodic account statement: a dated summary of an account with a previous balance, payments, new charges, or an aging summary, rather than a bill for one transaction. False for an invoice, folio, receipt, or any other document.'),
   confidence: z.number().min(0).max(1).describe('Confidence in kind for this document.'),
   reason: z.string().describe('One sentence explaining the kind decision.'),
 });
@@ -45,7 +47,7 @@ For every file, return kind:
 - supporting: backup that belongs alongside an invoice but is not itself a bill — packing slip, delivery receipt, W-9, account statement, contract or terms, quote, shipping confirmation, or correspondence about the invoice. It may reference an invoice number, PO, supplier, or amount. Set supportingKind to the closest value.
 - unrelated: not AP backup for any invoice in this batch — a different transaction, marketing, or a file you cannot relate to an invoice.
 
-Also extract clustering keys from each document as shown: supplierName, invoiceNumber, purchaseOrderNumber, invoiceDate (YYYY-MM-DD when readable), amountDue. Use null when a key is not on the document — do not copy keys across files.
+Also extract clustering keys from each document as shown: supplierName, invoiceNumber, purchaseOrderNumber, invoiceDate (YYYY-MM-DD when readable; for an account statement use the statement date), amountDue, accountNumber. Use null when a key is not on the document — do not copy keys across files. Set isAccountStatement to true for a periodic account statement (previous balance, payments, new charges, aging) and false for everything else; an account statement is isAccountStatement even when it also shows a total due.
 
 Rules:
 - Classify each file from its own content only.

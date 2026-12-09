@@ -1575,7 +1575,7 @@ interface BudgetSplitShares {
   includesHeaderCharges?: boolean;
 }
 
-function budgetSplitCents(splits: EmailBudgetSplit[], baseCents: number, grossCents?: number | null): BudgetSplitShares {
+function budgetSplitCents(splits: EmailBudgetSplit[], baseCents: number, grossCents?: number | null, residualCents = 0): BudgetSplitShares {
   const kinds = splits.map(split => (
     split.amount?.trim() ? 'amount'
       : split.percent != null ? 'percent'
@@ -1595,7 +1595,7 @@ function budgetSplitCents(splits: EmailBudgetSplit[], baseCents: number, grossCe
       return { problem: 'a budget amount in the email could not be read as a positive dollar amount' };
     }
     const cents = amounts.map(amount => toCents(amount as number));
-    const total = cents.reduce((sum, value) => sum + value, 0);
+    const total = cents.reduce((sum, value) => sum + value, 0) + residualCents;
     if (total === baseCents) return { cents };
     // An email that budgets the full amount due has each budget carry its share of header tax and freight.
     if (grossCents != null && grossCents > baseCents && total === grossCents) {
@@ -1604,8 +1604,9 @@ function budgetSplitCents(splits: EmailBudgetSplit[], baseCents: number, grossCe
     const expected = grossCents != null && grossCents > baseCents
       ? `${formatCents(baseCents)} before freight and tax or ${formatCents(grossCents)} with them`
       : formatCents(baseCents);
-    return { problem: `the budget amounts total ${formatCents(total)}, not ${expected}` };
+    return { problem: `the budget amounts total ${formatCents(total)}${residualCents ? ` with the ${formatCents(residualCents)} the email does not code` : ''}, not ${expected}` };
   }
+  if (residualCents) return { problem: 'an amount the email does not code can only be set apart when the email gives a dollar amount for every budget' };
 
   if (kinds[0] === 'percent') {
     const percents = splits.map(split => split.percent as number);
@@ -1662,7 +1663,8 @@ export function applyEmailBudgetSplits(
   purchaseOrderLinked: boolean
 ): { lines: FinalInvoiceLine[]; outcome?: EmailBudgetSplitOutcome } {
   const splits = emailWorktags?.budgetSplits;
-  if (!emailWorktags || !splits || splits.length < 2) return { lines };
+  const residualCents = emailWorktags?.uncodedResidualCents ?? 0;
+  if (!emailWorktags || !splits || (splits.length < 2 && !(residualCents > 0 && splits.length === 1))) return { lines };
 
   const reject = (reason: string): { lines: FinalInvoiceLine[]; outcome: EmailBudgetSplitOutcome } => {
     debug(`Email budget split not applied: ${reason}`);
@@ -1690,7 +1692,7 @@ export function applyEmailBudgetSplits(
     return reject(`no cost center or spend category was found for ${budgetSplitName(splits[missingCoding], missingCoding)}`);
   }
 
-  const { cents, problem, includesHeaderCharges } = budgetSplitCents(splits, baseCents, emailWorktags.budgetSplitGrossCents);
+  const { cents, problem, includesHeaderCharges } = budgetSplitCents(splits, baseCents, emailWorktags.budgetSplitGrossCents, residualCents);
   if (!cents) return reject(problem as string);
 
   const first = lines[0];
@@ -1716,18 +1718,43 @@ export function applyEmailBudgetSplits(
   }));
 
   const review = budgetSplitReviewNotes(splits, emailWorktags);
+  const budgets: EmailBudgetSplitOutcome['budgets'] = splits.map((split, index) => ({
+    label: budgetSplitName(split, index),
+    amountCents: cents[index],
+    costCenterId: splitLines[index].costCenterId ?? null,
+    spendCategoryId: splitLines[index].spendCategoryId ?? null,
+    ...(splitLines[index].intercompanyAffiliateId ? { companyId: splitLines[index].intercompanyAffiliateId } : {}),
+  }));
+  if (residualCents > 0) {
+    // The row the email left out is set apart with no email coding at all, never folded into a budget's coding.
+    const matchingRows = lines.filter(line => toCents(submittedLineAmount(line) as number) === residualCents);
+    splitLines.push({
+      lineOrder: splitLines.length + 1,
+      description: matchingRows.length === 1 ? matchingRows[0].description : description,
+      memo: null,
+      quantity: 0,
+      unitCost: 0,
+      extendedAmount: residualCents / 100,
+      hasDiscount: null,
+      costCenterId: null,
+      fundId: null,
+      spendCategoryId: null,
+      lineOfBusinessId: null,
+      eventId: null,
+      eventWid: null,
+      shipToAddressId: first.shipToAddressId ?? null,
+      intercompanyAffiliateId: null,
+      purchaseOrderLineId: null,
+    });
+    budgets.push({ label: 'Not coded in the email', amountCents: residualCents, costCenterId: null, spendCategoryId: null, uncoded: true });
+    review.push(`${formatCents(residualCents)} is on the statement but not in the email's coding, so that line has no email coding. Get its coding from the requester before approving.`);
+  }
   return {
     lines: splitLines,
     outcome: {
       applied: true,
       ...(review.length ? { review: review.join(' ') } : {}),
-      budgets: splits.map((split, index) => ({
-        label: budgetSplitName(split, index),
-        amountCents: cents[index],
-        costCenterId: splitLines[index].costCenterId ?? null,
-        spendCategoryId: splitLines[index].spendCategoryId ?? null,
-        ...(splitLines[index].intercompanyAffiliateId ? { companyId: splitLines[index].intercompanyAffiliateId } : {}),
-      })),
+      budgets,
       ...(includesHeaderCharges
         ? { headerChargesRolledIn: { amountDueCents: emailWorktags.budgetSplitGrossCents as number, lineTotalCents: baseCents } }
         : {}),
@@ -1869,6 +1896,8 @@ export interface EmailBudgetSplit {
   lobReferenceId?: string | null;
   fundReferenceId?: string | null;
   spendCategoryReferenceId?: string | null;
+  /** The email heading this budget is listed under when the email groups budgets by statement or month. */
+  sourceHeading?: string | null;
   /** Company the email names for this budget, when it names one. */
   companyReferenceId?: string | null;
   companyName?: string | null;
@@ -1892,6 +1921,8 @@ export interface EmailWorktags {
   companyReferenceId?: string | null;
   /** Set by the caller when a split must not apply (all-freight invoice, unreadable header charge). */
   budgetSplitBlockedReason?: string | null;
+  /** The part of the invoice no email budget codes (a statement row the email left out); it becomes its own line without email coding. */
+  uncodedResidualCents?: number | null;
 }
 
 export interface EmailBudgetSplitOutcome {
@@ -1906,6 +1937,8 @@ export interface EmailBudgetSplitOutcome {
     spendCategoryId: string | null;
     /** Company set on this budget's line when it differs from the invoice company. */
     companyId?: string | null;
+    /** True for the line that carries an amount the email gave no coding for. */
+    uncoded?: boolean;
   }>;
   /**
    * Set when the email's amounts total the amount due: the budget lines carry the header tax and freight, so the

@@ -34,6 +34,8 @@ export interface EmailWorktagOptions {
   budgetSplitGrossCents?: number | null;
   /** Why a budget split must not apply to this invoice, when the caller already knows. */
   budgetSplitBlockedReason?: string | null;
+  /** The part of the invoice the email's budgets leave uncoded; see `EmailWorktags.uncodedResidualCents`. */
+  uncodedResidualCents?: number | null;
   /** Each budget's company after `resolveBudgetSplitCompanies`, in the order of the email's budgets. */
   budgetCompanies?: Array<BudgetCompanyResolution | undefined>;
   /**
@@ -72,7 +74,8 @@ export function buildEmailWorktags(
   });
 
   // One budget is not a split: its coding is the invoice's coding.
-  if (splits.length === 1) {
+  const residual = options.uncodedResidualCents ?? 0;
+  if (splits.length === 1 && residual <= 0) {
     const [only] = splits;
     return {
       costCenterId: only.costCenterId ?? shared.costCenterId,
@@ -85,8 +88,9 @@ export function buildEmailWorktags(
 
   return {
     ...shared,
-    ...(splits.length > 1 ? {
+    ...(splits.length > 1 || residual > 0 ? {
       budgetSplits: splits,
+      uncodedResidualCents: residual > 0 ? residual : null,
       budgetSplitBaseCents: options.budgetSplitBaseCents ?? null,
       budgetSplitGrossCents: options.budgetSplitGrossCents ?? null,
       companyReferenceId: options.headerCompanyReferenceId !== undefined ? options.headerCompanyReferenceId : emailCompany?.referenceId ?? null,

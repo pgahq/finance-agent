@@ -728,6 +728,7 @@ function formatBudgetAmount(cents: number): string {
 export function describeEmailBudgetSplit(outcome: EmailBudgetSplitOutcome | undefined): string[] {
   if (!outcome?.applied) return [];
   return outcome.budgets.map(budget => {
+    if (budget.uncoded) return `${formatBudgetAmount(budget.amountCents)} ${budget.label} (no email coding; default coding applies only if Workday requires it)`;
     const coding = [
       budget.companyId && `Company ${budget.companyId}`,
       budget.costCenterId && `Cost Center ${budget.costCenterId}`,
