@@ -2313,13 +2313,13 @@ describe('planBalanceInvoice when the amount due is not more than the printed ta
     expect(plan.poLines).toEqual([smallDueConsumedPoLine[0]]);
     expect(plan.amountDueNote).toBe('final balance after $36,800.00 paid');
     expect(plan.note).toContain('The printed charges and taxes ("Charges" $30,000.00 + "Service Fee" $4,000.00, taxes $3,000.00 ("Sales Tax" $2,400.00 + "Mixed Beverage Tax" $600.00)) total $37,000.00, and $36,800.00 was already paid, which leaves the $200.00 amount due (4 printed lines).');
-    expect(plan.note).toContain('The amount due is not more than the $3,000.00 of printed taxes, so the invoice bills only the $200.00 balance as one line with no header tax or freight, instead of the printed lines and taxes.');
+    expect(plan.note).toContain('The amount due is not more than the $3,000.00 of printed taxes, so the invoice bills only the $200.00 balance with no header tax or freight, instead of the printed lines and taxes.');
     expect(plan.note).toContain('The printed taxes are not booked on this invoice.');
     expect(plan.note).toContain('The email gives the reason as "gratuity increased".');
-    expect(plan.note).toContain('The PO line "Event venue and catering" is already fully invoiced or closed, so the balance line was coded from it but not linked to it');
+    expect(plan.note).toContain('The PO line "Event venue and catering" is already fully invoiced or closed, so the balance line was coded from it and no new link to it was added');
     expect(plan.note).not.toContain('No printed charge was dropped');
     expect(plan.note).not.toContain('under that line');
-    expect(plan.slackLines[0]).toContain('$37,000.00 less $36,800.00 already paid is the $200.00 due. Submitted as one $200.00 balance line with no header tax (the $3,000.00 of printed taxes is not billed), not the printed lines.');
+    expect(plan.slackLines[0]).toContain('$37,000.00 less $36,800.00 already paid is the $200.00 due. Submitted as a $200.00 balance with no header tax (the $3,000.00 of printed taxes is not billed), not the printed lines.');
   });
 
   it('uses the generic description when no reason is given', () => {
@@ -2397,6 +2397,14 @@ describe('planBalanceInvoice when the amount due is not more than the printed ta
       const plan = planBalanceInvoice(settledBill({ freightAmount: '$100.00', amountDue: '$300.00', priorPayments: [{ label: 'Payments Received', amount: '($36,800.00)' }] }))!;
       expect(plan.applied).toBe(false);
       expect(plan.line).toBeUndefined();
+    });
+
+    it('when the draft being updated already carries freight that would stay above the amount due', () => {
+      const plan = planBalanceInvoice(settledBill({ savedFreightAmount: 125 }))!;
+      expect(plan.applied).toBe(false);
+      expect(plan.line).toBeUndefined();
+      expect(plan.note).toContain('already carries $125.00 of freight');
+      expect(planBalanceInvoice(settledBill({ savedFreightAmount: 0 }))!.applied).toBe(true);
     });
 
     it('when the email calls a different amount the remaining balance', () => {

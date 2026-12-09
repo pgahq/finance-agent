@@ -238,7 +238,7 @@ export const InvoiceEnrichmentSchema = z.object({
   emailBalanceDue: z.object({
     amount: z.string().describe('The amount the email asks AP to pay as the remaining balance, exactly as written (e.g. "$5,909.50"). Never compute it.'),
     phrase: z.string().describe('The short phrase from the email that calls the amount a remaining balance (e.g. "pay the remaining $5,909.50").'),
-    reason: z.string().nullable().optional().describe('A short phrase copied exactly from the email that says why this balance remains (e.g. "gratuity increased"). Null when the email gives no reason. Never paraphrase or infer one.'),
+    reason: z.string().nullable().describe('A short phrase copied exactly from the email that says why this balance remains (e.g. "gratuity increased"). Null when the email gives no reason. Never paraphrase or infer one.'),
   }).nullable().describe('Set only when the email explicitly says the amount to pay is the remaining balance or the final payment of a larger contract or project. A bare "balance due" does not count. Null otherwise.'),
 
 });

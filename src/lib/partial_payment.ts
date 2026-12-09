@@ -537,6 +537,8 @@ export interface BalanceInvoiceInput {
   payrollInvoice?: boolean;
   /** The PO line the printed lines were matched to, which breaks a tie between several PO lines for the balance (`resolveBalancePoLineTie`). */
   linkedPoLineId?: string;
+  /** Freight a draft being updated would keep (its saved header freight, else its freight rows); a settled balance books none, so any is refused. */
+  savedFreightAmount?: number;
   /** Why the balance remains, copied from the email and already checked against it (`verifiedBalanceReason`); used only when a settled balance is booked. */
   balanceReason?: string | null;
 }
@@ -814,6 +816,10 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
     if (freightCents > 0) {
       return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line, and header freight is not cleared automatically`);
     }
+    const savedFreightCents = toCents(input.savedFreightAmount ?? 0);
+    if (savedFreightCents > 0) {
+      return balanceNotApplied(`the invoice being updated already carries ${money(savedFreightCents)} of freight, which would stay on the draft above the ${money(dueCents)} amount due`);
+    }
     const emailDueCents = parseCanonicalChargeAmount(input.emailBalanceDue?.amount);
     if (emailDueCents != null && toCents(emailDueCents) !== dueCents) {
       return balanceNotApplied(`the email calls ${money(toCents(emailDueCents))} the remaining balance, not the amount due ${money(dueCents)}`);
@@ -851,7 +857,7 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
   const linkedClause = linkedPoLineClause(selection, `several PO lines are for ${lineText}`, input.lines.length);
   const consumedLineText = selection.status === 'matched' ? `"${printable(selection.line.description) || selection.line.purchaseOrderLineId}"` : '';
   const poLineNote = settledOnConsumedLine
-    ? ` The PO line ${consumedLineText} is already fully invoiced or closed, so the balance line was coded from it but not linked to it; AP may need to follow up with the PO owner.`
+    ? ` The PO line ${consumedLineText} is already fully invoiced or closed, so the balance line was coded from it and no new link to it was added; AP may need to follow up with the PO owner.`
     : `${selection.status === 'matched' && selection.consumed
       ? ' The PO line for this amount is already fully invoiced or closed; check whether this balance was billed before approving.'
       : ''}${linkedClause}`;
@@ -870,10 +876,10 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
       line: { description: reason ? `Final balance - ${reason}` : 'Final balance', quantity: 1, unitCost: amount, totalPrice: amount, hasDiscount: null, tableNumber: 1, ...pin },
       ...poLines,
       headerTax: { amount: '0.00', breakdown: taxBreakdown, cleared: true, settled: true },
-      note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The amount due is not more than the ${money(taxCents)} of printed taxes, so the invoice bills only the ${dueText} balance as one line with no header tax or freight, instead of the printed lines and taxes. The printed taxes are not booked on this invoice. The full line list is below and on the attached PDF.${reasonClause}${poLineNote}${overage.note}`,
+      note: `The printed charges and taxes (${componentText}) total ${money(totalCents)}, and ${paidText} was already paid, which leaves the ${dueText} amount due${printedLines}. The amount due is not more than the ${money(taxCents)} of printed taxes, so the invoice bills only the ${dueText} balance with no header tax or freight, instead of the printed lines and taxes. The printed taxes are not booked on this invoice. The full line list is below and on the attached PDF.${reasonClause}${poLineNote}${overage.note}`,
       amountDueNote: `final balance after ${paidText} paid`,
       slackLines: [
-        `${componentText}: ${money(totalCents)} less ${paidText} already paid is the ${dueText} due. Submitted as one ${dueText} balance line with no header tax (the ${money(taxCents)} of printed taxes is not billed), not the printed lines.`,
+        `${componentText}: ${money(totalCents)} less ${paidText} already paid is the ${dueText} due. Submitted as a ${dueText} balance with no header tax (the ${money(taxCents)} of printed taxes is not billed), not the printed lines.`,
         ...(poLineNote ? [poLineNote.trim()] : []),
         ...overage.slack,
       ],

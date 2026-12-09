@@ -5721,6 +5721,33 @@ describe('create_invoice', () => {
       expect(slackDetails).not.toHaveProperty('chargeCheck');
     });
 
+    it('does not claim one line in the notes or Slack when an email budget split turns the balance into several lines', async () => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue(finalBillEnrichment({
+        ...smallDueHeader,
+        extractedInvoiceLines: smallDueRows,
+      }));
+      const share = (lineOrder: number) => ({
+        lineOrder, description: 'Final balance', quantity: 1, unitCost: 100, extendedAmount: 100,
+      });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+        lines: [share(1), share(2)],
+        appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+        relatedLobByCostCenter: new Map(),
+      });
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-small-due-split/invoice.pdf')] } as any);
+      const { workday, slack } = mocks;
+
+      const submitArgs = workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines).toHaveLength(2);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('the invoice bills only the $200.00 balance with no header tax or freight');
+      expect(notes).not.toMatch(/as one line|one \$200\.00 balance line/);
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.lineCount).toBe(2);
+      expect(slackDetails.balanceInvoice.join(' ')).not.toMatch(/one \$200\.00 balance line/);
+    });
+
     it('hands an email budget split the balance line total and the amount due, not the printed tax', async () => {
       const { processor, invoiceEnrichment, invoiceLines, workday } = freshRequire();
       const { findDocumentsByReferenceIds } = require('../lib/database.js');
