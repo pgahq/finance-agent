@@ -775,15 +775,16 @@ describe('releaseGeneratedInvoiceNumber', () => {
 });
 
 describe('findGeneratedInvoicesByBaseNumber', () => {
-  it('asks for recorded drafts of the base number in this conversation, leaving out the excluded document', async () => {
+  it('asks for reservations of the base number by letters and digits, leaving out only the excluded document and supplier', async () => {
     const query = jest.fn().mockResolvedValue([{ supplier_wid: 'w', assigned_number: '40417SEP26-2', workday_invoice_wid: 'wid-1', statement_date: '2026-09-25' }]);
     const db = { query, close: jest.fn() } as unknown as DatabaseConnection;
 
-    const found = await findGeneratedInvoicesByBaseNumber(db, { conversationId: '123', numbers: ['40417SEP26', '40417SEP26'], excludeDocumentHash: 'h'.repeat(64) });
+    const found = await findGeneratedInvoicesByBaseNumber(db, { conversationId: '123', numbers: ['40417SEP26', '40417-sep26'], excludeReservation: { documentHash: 'h'.repeat(64), supplierWid: 'w' } });
 
     expect(found).toEqual([{ supplierWid: 'w', assignedNumber: '40417SEP26-2', workdayInvoiceWid: 'wid-1', statementDate: '2026-09-25' }]);
-    expect(query.mock.calls[0][0]).toContain('base_number = ANY');
-    expect(query.mock.calls[0][1]).toEqual(['123', ['40417SEP26'], 'h'.repeat(64)]);
+    expect(query.mock.calls[0][0]).toContain("regexp_replace(base_number, '[^A-Za-z0-9]', '', 'g')");
+    expect(query.mock.calls[0][0]).not.toContain('workday_invoice_wid IS NOT NULL');
+    expect(query.mock.calls[0][1]).toEqual(['123', ['40417SEP26'], 'h'.repeat(64), 'w']);
   });
 
   it('does not query when there is no number', async () => {

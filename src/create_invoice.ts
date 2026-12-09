@@ -681,27 +681,28 @@ function suppliersCompatible(a: string, b: string): boolean {
  * statement's account plus month (its generated number's base), looked up in both the printed-number table and the
  * generated-number table under any supplier of the conversation, then narrowed by the statement's full date: a row
  * kept for another date is a different bill and is left out, and a row that cannot prove its date or supplier is
- * reported as a possible match. `excludeDocumentHash` leaves out the document being processed, which the
- * same-document path covers. `supplierWid` is this run's supplier when it is known.
+ * reported as a possible match. `excludeReservation` leaves out only the reservation this run will reuse (the same
+ * document under the same supplier), which the same-document path covers; the same file under another supplier is still
+ * looked at. `supplierWid` is this run's supplier when it is known.
  */
 async function findLiveStatementDrafts(
   context: ProcessingContext,
   conversationId: string,
   accountNumber: string | null,
   statementDate: string,
-  options: { excludeDocumentHash?: string; supplierWid?: string } = {}
+  options: { excludeReservation?: { documentHash: string; supplierWid: string }; supplierWid?: string } = {}
 ): Promise<LiveStatementDraft[]> {
   const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber: normalizeStatementAccount(accountNumber), invoiceDate: statementDate }).number;
   if (!number) throw new Error('no statement key');
   const drafts = new Map<string, LiveStatementDraft>();
-  const printed = options.excludeDocumentHash ? undefined : await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
+  const printed = options.excludeReservation ? undefined : await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
   if (printed && await supplierDocumentIsLive(context, printed.workdayInvoiceWid)) {
     drafts.set(printed.workdayInvoiceWid, { label: printed.workdayInvoiceNumber ?? printed.workdayInvoiceWid, number, match: 'possible' });
   }
   const generated = await findGeneratedInvoicesByBaseNumber(context.dbConnection, {
     conversationId,
     numbers: [number],
-    ...(options.excludeDocumentHash ? { excludeDocumentHash: options.excludeDocumentHash } : {}),
+    ...(options.excludeReservation ? { excludeReservation: options.excludeReservation } : {}),
   });
   for (const held of generated) {
     if (held.statementDate && held.statementDate !== statementDate) continue;
@@ -730,7 +731,7 @@ async function earlierStatementDraftNote(
   try {
     const drafts = await findLiveStatementDrafts(context, conversationId, accountNumber, statementDate);
     return drafts.map((draft) => draft.match === 'unresolved'
-      ? ` The number ${draft.number} was reserved for it by an earlier submission but no Workday invoice is recorded for it, and Workday may have accepted a draft before that was saved. Search Workday for supplier invoice number ${draft.number} and cancel or correct any draft you find: the payment means it should no longer bill the full balance.`
+      ? ` The number ${draft.number}, which may be this statement's, was reserved by an earlier submission but no Workday invoice is recorded for it, and Workday may have accepted a draft before that was saved. Search Workday for supplier invoice number ${draft.number} and confirm the supplier, account, and full statement date before changing anything: if it is this statement's draft, the payment means it should no longer bill the full balance.`
       : ` A draft that may be for it, ${draft.label} (supplier invoice number ${draft.number}, same account and statement month), is still live in Workday and was left as it is. Check that it is this statement's draft before cancelling or correcting it: the payment means that draft should no longer bill the full balance.`).join('');
   } catch (error) {
     debug('Could not look for an earlier draft of a settled statement', { error });
@@ -1571,7 +1572,7 @@ async function processInvoiceCluster(
       }
       run.invoiceClaim = claim;
       const heldDrafts = await findLiveStatementDrafts(context, conversationId, planned.accountNumber, planned.statementDate, {
-        excludeDocumentHash: generatedNumberDocumentHash,
+        excludeReservation: { documentHash: generatedNumberDocumentHash, supplierWid: submitSupplierWID ?? '' },
         supplierWid: submitSupplierWID ?? '',
       });
       if (heldDrafts.length) {
@@ -1582,7 +1583,7 @@ async function processInvoiceCluster(
           ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
           skipped: true,
           skipReason: held.match === 'unresolved'
-            ? `This statement's number ${held.number} was reserved by an earlier copy, but no Workday invoice is recorded for it, and Workday may have accepted a draft before the run saved its id, so no second invoice was created. Search Workday for supplier invoice number ${held.number}: if there is a draft, check it and correct it if this copy's ${formatChargeDollars(planned.owedCents / 100)} differs; if there is none, re-trigger with the original files or enter this statement by hand.`
+            ? `This statement's number ${held.number} was reserved by an earlier copy, but no Workday invoice is recorded for it, and Workday may have accepted a draft before the run saved its id, so no second invoice was created. Search Workday for supplier invoice number ${held.number} and confirm the supplier, account, and full statement date before changing anything: if there is a draft for this statement, correct it if this copy's ${formatChargeDollars(planned.owedCents / 100)} differs; if there is none, re-trigger with the original files or enter this statement by hand.`
             : `${held.match === 'confirmed'
             ? `This statement already has a live draft in Workday, ${held.label} (supplier invoice number ${held.number}), from an earlier copy of it, so no second invoice was created.`
             : `A live draft that may be this statement's, ${held.label} (supplier invoice number ${held.number}, same account and statement month), is in Workday, and it could not be confirmed to be this statement's (its date or supplier was not recorded or differs), so no second invoice was created.`

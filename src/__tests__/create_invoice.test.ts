@@ -7940,7 +7940,7 @@ describe('create_invoice', () => {
 
       await processor(seriesRequest);
 
-      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ conversationId: '1234567890', numbers: ['40417SEP26'], excludeDocumentHash: expect.any(String) }));
+      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ conversationId: '1234567890', numbers: ['40417SEP26'], excludeReservation: { documentHash: expect.any(String), supplierWid: expect.any(String) } }));
       expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
       expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
       expect(slack.notifyResult).toHaveBeenCalledWith(
@@ -8080,6 +8080,54 @@ describe('create_invoice', () => {
         expect.any(Number),
         expect.objectContaining({ skipReason: expect.stringContaining('no Workday invoice is recorded for it') })
       );
+    });
+
+    it('looks past only the reservation this run reuses, so a changed supplier still meets an unsaved first write', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'default-supplier', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: '2026-09-25' }]);
+
+      await processor(seriesRequest);
+
+      const lookup = registry.findGeneratedInvoicesByBaseNumber.mock.calls[0][1];
+      expect(lookup.excludeReservation).toEqual({ documentHash: expect.any(String), supplierWid: expect.any(String) });
+      expect(lookup).not.toHaveProperty('excludeDocumentHash');
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+    });
+
+    it('holds a corrected copy against a draft numbered with the old punctuated account and no statement date', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40-417SEP26', workdayInvoiceWid: 'wid-old-draft', statementDate: null }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipReason: expect.stringContaining('40-417SEP26') })
+      );
+    });
+
+    it('tells AP to confirm supplier, account and date before changing a settled statement\'s unresolved reservation', async () => {
+      const { processor, slack, registry } = arrange([figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }), figures({
+        fileName: 'oct.pdf',
+        statementDate: '2026-10-25',
+        previousBalanceCents: 10_000,
+        payments: [{ label: 'ACH Payment Received', date: '2026-10-05', amountCents: 10_000 }],
+        newChargesCents: 0,
+        balanceDueCents: 0,
+      })]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'another-supplier', assignedNumber: '40417SEP26', workdayInvoiceWid: null, statementDate: null }]);
+
+      await processor(seriesRequest);
+
+      const settled = slack.notifyResult.mock.calls.map((call: unknown[]) => call[3]).find((details: any) => details?.statementSeriesSettled) as any;
+      expect(settled.statementSeriesSettled[0]).toContain('which may be this statement');
+      expect(settled.statementSeriesSettled[0]).toContain('confirm the supplier, account, and full statement date before changing anything');
+      expect(settled.statementSeriesSettled[0]).not.toContain('cancel or correct');
     });
 
     it('ignores an unsaved reservation kept for a different statement date', async () => {

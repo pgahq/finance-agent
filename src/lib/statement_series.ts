@@ -538,6 +538,8 @@ function headingStatementIndex(heading: string | null | undefined, statements: P
     .filter(({ statement }) => {
       const [year, month, day] = statement.statementDate.split('-').map(Number);
       if (yearMatch && Number(yearMatch[1]) !== year) return false;
+      const fullNumeric = text.match(/\b\d{1,2}[/-]\d{1,2}[/-](?:\d{4}|\d{2})\b/);
+      if (fullNumeric) return normalizePrintedDate(fullNumeric[0]) === statement.statementDate;
       const name = MONTH_NAMES[month - 1];
       const monthWord = `(?:${name}|${name.slice(0, 3)}\\.?)`;
       if (new RegExp(`\\b${monthWord}(?![a-z])`).test(text)) {

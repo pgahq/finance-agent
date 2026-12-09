@@ -507,6 +507,19 @@ describe('selectSeriesBudgets', () => {
     expect(sep('September 2026 statement').splits.map((split) => split.label)).toEqual(['A']);
   });
 
+  it('compares a whole numeric date in a heading, including a two-digit year', () => {
+    const sep = (heading: string) => selectSeriesBudgets([
+      { label: 'A', amount: '$20,000.00', sourceHeading: heading },
+      { label: 'B', amount: '$25,000.00', sourceHeading: 'October 25, 2026 statement' },
+    ], contextFor([september, october], 0), []);
+
+    expect(sep('09/25/26').splits.map((split) => split.label)).toEqual(['A']);
+    expect(sep('09/25/2026').splits.map((split) => split.label)).toEqual(['A']);
+    expect(sep('09/25/25').splits).toEqual([]);
+    expect(sep('9-25-2025').splits).toEqual([]);
+    expect(sep('09/05/26').splits).toEqual([]);
+  });
+
   describe('a single dollar budget when only one statement is billed', () => {
     const settled = [
       figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),

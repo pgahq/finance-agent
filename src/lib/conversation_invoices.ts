@@ -273,25 +273,31 @@ export async function findGeneratedNumberHoldersAcrossConversations(
     .map((row) => ({ assignedNumber: row.assigned_number, workdayInvoiceWid: row.workday_invoice_wid ?? null, sameDocument: row.same_document === true }));
 }
 
+function comparableBaseNumber(number: string): string {
+  return number.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
 /**
  * Reservations of this conversation (under any supplier) whose base number is one of `numbers`, excluding the
- * document `excludeDocumentHash` when given. A reservation with no Workday invoice recorded is included: Workday can
+ * reservation `excludeReservation` (a document and supplier) when given. Base numbers compare by letters and digits only,
+ * so a row written before accounts were normalized (`A-123SEP26`) still matches `A123SEP26`. A reservation with no Workday invoice recorded is included: Workday can
  * accept a draft before the run saves its id, so the missing id does not prove that nothing was created. A statement's number is its account plus its month, so a
  * corrected copy of a statement with new bytes finds the invoice the earlier copy created even though the
  * reservation by document hash would hand it a -2 suffix.
  */
 export async function findGeneratedInvoicesByBaseNumber(
   db: DatabaseConnection,
-  params: { conversationId: string; numbers: string[]; excludeDocumentHash?: string }
+  params: { conversationId: string; numbers: string[]; excludeReservation?: { documentHash: string; supplierWid: string } }
 ): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string | null; statementDate: string | null }>> {
-  const numbers = [...new Set(params.numbers.filter(Boolean))];
+  const numbers = [...new Set(params.numbers.map(comparableBaseNumber).filter(Boolean))];
   if (numbers.length === 0) return [];
   const rows = (await db.query(
     `SELECT supplier_wid, assigned_number, workday_invoice_wid, statement_date
        FROM conversation_generated_invoice_numbers
-      WHERE conversation_id = $1 AND base_number = ANY($2::text[])
-        AND ($3::text IS NULL OR document_hash <> $3)`,
-    [params.conversationId, numbers, params.excludeDocumentHash ?? null]
+      WHERE conversation_id = $1
+        AND upper(regexp_replace(base_number, '[^A-Za-z0-9]', '', 'g')) = ANY($2::text[])
+        AND NOT ($3::text IS NOT NULL AND document_hash = $3 AND supplier_wid = $4)`,
+    [params.conversationId, numbers, params.excludeReservation?.documentHash ?? null, params.excludeReservation?.supplierWid ?? '']
   )) as GeneratedInvoiceNumberRow[];
   return rows.map((row) => ({
     supplierWid: row.supplier_wid ?? '',
