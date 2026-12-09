@@ -236,13 +236,15 @@ function groupStatementSeries(
   const statements = classified.filter((attachment) => attachment.isAccountStatement && attachment.kind !== 'unrelated');
   if (statements.length < 2) return undefined;
   if (classified.some((attachment) => attachment.kind === 'supplier_invoice' && !attachment.isAccountStatement)) return undefined;
-  if (statements.some((statement) => statement.kind === 'supplier_invoice' && normalizeClusterInvoiceNumber(statement.invoiceNumber))) return undefined;
+  if (statements.some((statement) => normalizeClusterInvoiceNumber(statement.invoiceNumber))) return undefined;
 
   const accounts = new Set(statements.map((statement) => normalizeAccountNumber(statement.accountNumber)));
   const [account] = [...accounts];
   if (accounts.size !== 1 || !account) return undefined;
-  const supplierSample = statements.find((statement) => normalizeClusterSupplierName(statement.supplierName));
-  if (statements.some((statement) => !supplierNamesAgree(statement.supplierName, supplierSample?.supplierName))) return undefined;
+  // An account number alone never ties statements together: each one must name the same known supplier.
+  if (statements.some((statement) => !normalizeClusterSupplierName(statement.supplierName))) return undefined;
+  const supplierSample = statements[0];
+  if (statements.some((statement) => !supplierNamesAgree(statement.supplierName, supplierSample.supplierName))) return undefined;
   if (statements.some((statement) => !statement.invoiceDate || !STATEMENT_DATE.test(statement.invoiceDate))) return undefined;
 
   const { kept, superseded } = splitLatestCopies(statements, conversationOrder);
@@ -272,7 +274,7 @@ function groupStatementSeries(
   return {
     clusters,
     unrelated: classified.filter((attachment) => attachment.kind === 'unrelated'),
-    statementSeries: { accountNumber: account, supplierName: supplierSample?.supplierName ?? null },
+    statementSeries: { accountNumber: account, supplierName: supplierSample.supplierName ?? null },
   };
 }
 

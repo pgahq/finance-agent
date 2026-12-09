@@ -523,6 +523,8 @@ interface buildSubmitInvoiceDataOptions {
   defaultSupplierWID?: string;
   /** The supplier was chosen for a reason the default supplier cannot stand in for (a reimbursement payee): never retry on it. */
   keepSupplier?: boolean;
+  /** The amount this draft must bill (a statement's owed amount): every attempt must carry it and reconcile, or nothing is sent. */
+  requireTotalCents?: number;
   companyWID?: string;
   companyReferenceType?: string;
   workQueueTags?: WorkQueueTag[];
@@ -2607,6 +2609,12 @@ async function submitSupplierInvoiceWithRepair({
   for (let attemptNumber = 1; attemptNumber <= MAX_SUPPLIER_INVOICE_SUBMIT_ATTEMPTS; attemptNumber += 1) {
     // One resolution per attempt, so the note's amount check describes exactly the payload sent.
     const submittedCharges = resolveSubmittedCharges(attemptBuildOptions);
+    if (attemptBuildOptions.requireTotalCents != null) {
+      const controlCents = Math.round((soapAmount(submittedCharges.controlAmountTotal) ?? Number.NaN) * 100);
+      if (controlCents !== attemptBuildOptions.requireTotalCents || submittedCharges.reconciliations.some(reconciliation => reconciliation.unreconciled)) {
+        throw new Error(`The invoice lines, freight and tax of attempt ${attemptNumber} do not add up to the $${(attemptBuildOptions.requireTotalCents / 100).toFixed(2)} this statement bills; no invoice was created, so enter this statement manually`);
+      }
+    }
     const appliedFallbacks = getAppliedFallbacks(attemptBuildOptions, submittedCharges).map(f =>
       validationTriggeredFields.has(f.field) ? { ...f, dueToValidationError: true as const } : f
     );
@@ -3505,6 +3513,8 @@ export interface SubmitNewSupplierInvoiceParams {
   conversationUrl?: string;
   /** Never retry on the default supplier: a payment to this supplier must not move to a generic one. */
   keepSupplier?: boolean;
+  /** The amount this draft must bill; see `buildSubmitInvoiceDataOptions.requireTotalCents`. */
+  requireTotalCents?: number;
   /** The documents print supplier bank details; adds the banking-info work queue tag when one is configured. */
   bankingInfoIncluded?: boolean;
   /** Book a credit memo as a Supplier Invoice Adjustment; `original` is the invoice it adjusts, when one was matched. */
@@ -3544,6 +3554,7 @@ export async function submitNewSupplierInvoice(
     omitPurchaseOrderLineReference,
     conversationUrl,
     keepSupplier,
+    requireTotalCents,
     bankingInfoIncluded,
     creditAdjustment,
   }: SubmitNewSupplierInvoiceParams
@@ -3632,6 +3643,7 @@ export async function submitNewSupplierInvoice(
       omitPurchaseOrderLineReference,
       conversationUrl,
       ...(keepSupplier ? { keepSupplier } : {}),
+      ...(requireTotalCents != null ? { requireTotalCents } : {}),
       ...(creditAdjustment ? { creditAdjustment: { reasonId: creditAdjustment.reasonId, ...(creditOutcome?.original ? { original: creditOutcome.original } : {}) } } : {}),
     },
     buildNotes: creditOutcome

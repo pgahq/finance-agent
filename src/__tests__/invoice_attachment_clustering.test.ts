@@ -665,6 +665,9 @@ describe('statement series clustering', () => {
       'a statement beside a real invoice',
       [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25'), classified({ fileName: 'inv.pdf', kind: 'supplier_invoice', invoiceNumber: 'INV-7', isAccountStatement: false })],
     ],
+    ['a statement with no supplier name', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25', { supplierName: null })]],
+    ['every statement with no supplier name', [statement('a.pdf', '2026-09-25', { supplierName: null }), statement('b.pdf', '2026-10-25', { supplierName: null })]],
+    ['a statement that prints an invoice number although it is backup', [statement('a.pdf', '2026-09-25'), statement('b.pdf', '2026-10-25', { invoiceNumber: 'ST-2' })]],
     [
       'a numbered statement-like invoice',
       [statement('a.pdf', '2026-09-25', { kind: 'supplier_invoice', invoiceNumber: 'ST-1' }), statement('b.pdf', '2026-10-25', { kind: 'supplier_invoice', invoiceNumber: 'ST-2' })],

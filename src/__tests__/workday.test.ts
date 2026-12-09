@@ -8986,6 +8986,41 @@ describe('Workday utilities', () => {
         .toBe(mockSupplierID);
     });
 
+    describe('a draft that must bill an exact amount (statement series)', () => {
+      const created = (callback: any) => callback(null, {
+        Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] },
+      });
+
+      it('sends nothing when the lines do not add up to the amount the statement bills', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => created(callback));
+
+        await expect(submitNewSupplierInvoiceForTest({ extractedAmountDue: '$100.00', requireTotalCents: 10000, finalLines: [{ lineOrder: 1, description: 'Rows', quantity: 1, unitCost: 80 }] }))
+          .rejects.toThrow('do not add up to the $100.00 this statement bills');
+        expect(mockClient.Submit_Supplier_Invoice).not.toHaveBeenCalled();
+      });
+
+      it('sends nothing when the amount due is not the amount the statement bills', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => created(callback));
+
+        await expect(submitNewSupplierInvoiceForTest({ extractedAmountDue: '$100.00', requireTotalCents: 6000 }))
+          .rejects.toThrow('do not add up to the $60.00 this statement bills');
+        expect(mockClient.Submit_Supplier_Invoice).not.toHaveBeenCalled();
+      });
+
+      it('creates the draft when the lines reconcile to the amount the statement bills', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => created(callback));
+
+        const outcome = await submitNewSupplierInvoiceForTest({ extractedAmountDue: '$100.00', requireTotalCents: 10000 });
+
+        expect(outcome.success).toBe(true);
+        expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(1);
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls[0][0].Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Submit).toBe(false);
+      });
+    });
+
     describe('invoice currency', () => {
       const created = (callback: any) => callback(null, {
         Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] },

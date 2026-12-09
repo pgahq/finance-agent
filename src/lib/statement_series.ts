@@ -163,6 +163,10 @@ function figuresAgree(a: StatementFigures, b: StatementFigures): string | undefi
   if (a.newChargesCents !== b.newChargesCents) return `the new charges of ${a.fileName}`;
   if (a.balanceDueCents !== b.balanceDueCents) return `the balance due of ${a.fileName}`;
   if (sortedPaymentKey(a.payments) !== sortedPaymentKey(b.payments)) return `the payments of ${a.fileName}`;
+  const agingKey = (figures: StatementFigures) => (figures.aging
+    ? [figures.aging.currentCents, figures.aging.days30Cents, figures.aging.days60Cents, figures.aging.days90PlusCents].map((value) => value ?? 'none').join(',')
+    : 'none');
+  if (agingKey(a) !== agingKey(b)) return `the aging summary of ${a.fileName}`;
   return undefined;
 }
 
@@ -231,6 +235,23 @@ export async function readStatementSeries(documents: SeriesDocument[], abortSign
   return { status: 'agreed', statements: first.figures };
 }
 
+function agingContradiction(statement: StatementFigures, unpaidBeforeCents: number): string | undefined {
+  const aging = statement.aging;
+  if (!aging) return undefined;
+  const buckets = [aging.currentCents, aging.days30Cents, aging.days60Cents, aging.days90PlusCents];
+  if (buckets.some((value) => value == null)) return undefined;
+  const label = `the ${longDate(statement.statementDate)} statement`;
+  const total = buckets.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+  if (total !== statement.balanceDueCents) {
+    return `the aging summary of ${label} totals ${money(total)}, not its balance due ${money(statement.balanceDueCents)}`;
+  }
+  const pastDue = (aging.days30Cents ?? 0) + (aging.days60Cents ?? 0) + (aging.days90PlusCents ?? 0);
+  if (pastDue !== unpaidBeforeCents) {
+    return `the aging summary of ${label} shows ${money(pastDue)} past due, but the payments it lists leave ${money(unpaidBeforeCents)} unpaid from earlier statements`;
+  }
+  return undefined;
+}
+
 /**
  * What is still owed from each statement's own charges. Every statement must reconcile (previous balance - payments +
  * new charges = balance due), each statement's previous balance must be the one before it's balance due, and payments
@@ -283,6 +304,10 @@ export function planStatementSeries(figures: StatementFigures[]): StatementSerie
     }
     if (toApply > 0) return { ok: false, reason: `the payments on ${label} (${money(paid)}) are more than the balance they were applied to` };
 
+    // The aging summary shows what was already unpaid when this statement was printed; it must be the plan's figure.
+    const agingProblem = agingContradiction(statement, ledger.reduce((sum, entry) => sum + entry.remainingCents, 0));
+    if (agingProblem) return { ok: false, reason: agingProblem };
+
     ledger.push({ remainingCents: charges, statementIndex: index });
     planned.push({
       fileName: statement.fileName,
@@ -305,17 +330,8 @@ export function planStatementSeries(figures: StatementFigures[]): StatementSerie
   });
 
   const last = ordered[ordered.length - 1];
-  if (last.aging) {
-    const buckets = [last.aging.currentCents, last.aging.days30Cents, last.aging.days60Cents, last.aging.days90PlusCents];
-    if (buckets.every((value) => value != null)) {
-      const total = buckets.reduce<number>((sum, value) => sum + (value ?? 0), 0);
-      if (total !== last.balanceDueCents) {
-        return { ok: false, reason: `the aging summary of the ${longDate(last.statementDate)} statement totals ${money(total)}, not its balance due ${money(last.balanceDueCents)}` };
-      }
-    }
-    if (ordered.length === 2 && last.aging.days30Cents != null && last.aging.days30Cents === planned[0].owedCents) {
-      planned[0].agingCorroborated = true;
-    }
+  if (ordered.length === 2 && last.aging && last.aging.days30Cents != null && last.aging.days30Cents === planned[0].owedCents) {
+    planned[0].agingCorroborated = true;
   }
 
   return { ok: true, statements: planned };
@@ -344,6 +360,7 @@ export interface SeriesResultFields {
   extractedStatementBalances?: unknown | null;
   extractedStatementCarryForward?: unknown | null;
   extractedRetainage?: unknown | null;
+  extractedPerRowChargeNote?: string | null;
 }
 
 function dollars(cents: number): string {
@@ -401,6 +418,7 @@ export function applyStatementSeries<T extends SeriesResultFields>(result: T, se
     extractedSummaryCategories: null,
     extractedLineSubtotal: null,
     extractedRetainage: null,
+    extractedPerRowChargeNote: null,
   };
 }
 
@@ -435,7 +453,7 @@ export function statementSeriesLines(series: StatementSeriesContext, leads?: Dou
     lines.push(
       `The ${longDate(statement.statementDate)} statement prints ${money(statement.printedBalanceDueCents)}, but ${later
         .map((entry) => `the ${longDate(entry.statementDate)} statement shows payments of ${paymentList(entry.payments)}`)
-        .join(' and ')}, applied oldest balance first. Only the ${money(statement.owedCents)} still owed was booked, as one line.`
+        .join(' and ')}, applied oldest balance first. Only the ${money(statement.owedCents)} still owed was billed.`
     );
     const printedLeads = leads ? leadList(leads.sameAsPrintedBalance) : undefined;
     const paymentLeads = leads ? leadList(leads.sameAsPayment) : undefined;
@@ -550,54 +568,79 @@ function rowsCanSumTo(target: number, rowCents: number[]): boolean {
   return subsetsWithTotal(rows, (total) => total === target, MAX_ROW_SUBSET_ITEMS).length > 0;
 }
 
+const MAX_ASSIGNMENTS = 1_000_000;
+
 /**
- * An email that codes several statements lists all their budgets together. This picks the budgets of one statement:
- * by the heading the email lists them under when every budget has one, otherwise by the single set of budgets whose
- * amounts total what the statement bills (or total it less one printed row or set of rows the email left out, which
- * is reported as uncoded). A set that is not unique, or ties to nothing, leaves the budgets untouched so the usual
- * checks reject the split and AP is told.
+ * An email that codes several statements lists all their budgets together. This picks the budgets of one statement
+ * from a single assignment of every budget across the whole series, so two statements can never claim the same
+ * budget. A budget listed under a heading that names one statement belongs to that statement; the rest are placed so
+ * that every statement that is still billed gets at least one budget and its budgets total what it bills (the current
+ * statement may fall short by one printed row or an exact set of printed rows, which is reported as uncoded). When no
+ * assignment fits, or more than one does, nothing is chosen: no budget is applied to this statement and the review
+ * text tells AP, so a partial or guessed set is never used as the coding of the whole invoice.
  */
 export function selectSeriesBudgets<T extends SeriesBudget>(
   splits: T[],
   series: StatementSeriesContext,
   printedRowCents: number[]
 ): SeriesBudgetSelection<T> {
-  const target = series.statements[series.index].owedCents;
   const amounts = splits.map((split) => centsOf(split.amount));
   if (splits.length < 2 || amounts.some((amount) => amount == null || amount === undefined || amount <= 0)) return { splits };
   const cents = amounts as number[];
-  const total = (indices: number[]) => indices.reduce((sum, index) => sum + cents[index], 0);
-  const pick = (indices: number[]) => indices.map((index) => splits[index]);
+  const none = (review: string): SeriesBudgetSelection<T> => ({ splits: [], review });
+
+  const billed = series.statements.flatMap((statement, index) => (statement.owedCents > 0 ? [index] : []));
+  const current = series.index;
+  const targets = new Map(billed.map((index) => [index, series.statements[index].owedCents]));
+  const totalOf = (indices: number[]) => indices.reduce((sum, index) => sum + cents[index], 0);
+
+  const fixed = new Map<number, number[]>(billed.map((index) => [index, []]));
+  const free: number[] = [];
+  splits.forEach((split, position) => {
+    const heading = headingStatementIndex(split.sourceHeading, series.statements);
+    if (heading === undefined) free.push(position);
+    else fixed.get(heading)?.push(position);
+  });
+  if (billed.length > 1 && billed.length ** free.length > MAX_ASSIGNMENTS) {
+    return none('The email lists too many budgets to tell which statement each belongs to, so the invoice was not split by budget.');
+  }
+
   const rowSums = new Map<number, boolean>();
   const rowsSumTo = (gap: number): boolean => {
     if (!rowSums.has(gap)) rowSums.set(gap, rowsCanSumTo(gap, printedRowCents));
     return rowSums.get(gap) as boolean;
   };
-  const residualFor = (indices: number[]): number | undefined => {
-    const gap = target - total(indices);
-    if (gap === 0) return 0;
-    return gap > 0 && rowsSumTo(gap) ? gap : undefined;
+
+  const choices = new Map<string, { picked: number[]; residual: number }>();
+  const owners = new Array<number>(free.length).fill(0);
+  const evaluate = () => {
+    const assigned = new Map<number, number[]>(billed.map((index) => [index, [...(fixed.get(index) ?? [])]]));
+    free.forEach((position, slot) => assigned.get(billed[owners[slot]])?.push(position));
+    for (const index of billed) {
+      const picked = assigned.get(index) as number[];
+      if (picked.length === 0) return;
+      const gap = (targets.get(index) as number) - totalOf(picked);
+      if (gap < 0) return;
+      if (index === current && gap > 0 && !rowsSumTo(gap)) return;
+    }
+    const picked = [...(assigned.get(current) as number[])].sort((a, b) => a - b);
+    choices.set(picked.join(','), { picked, residual: (targets.get(current) as number) - totalOf(picked) });
   };
+  const place = (slot: number) => {
+    if (slot === free.length) return evaluate();
+    for (let owner = 0; owner < billed.length; owner++) {
+      owners[slot] = owner;
+      place(slot + 1);
+    }
+  };
+  if (billed.includes(current)) place(0);
 
-  const headingIndexes = splits.map((split) => headingStatementIndex(split.sourceHeading, series.statements));
-  if (headingIndexes.every((index) => index !== undefined)) {
-    const mine = headingIndexes.flatMap((index, position) => (index === series.index ? [position] : []));
-    const residual = mine.length ? residualFor(mine) : undefined;
-    if (residual !== undefined && mine.length > 0) return { splits: pick(mine), ...(residual > 0 ? { uncodedResidualCents: residual } : {}) };
-    return {
-      splits: pick(mine),
-      review: `The budgets the email lists under this statement total ${money(total(mine))}, not the ${money(target)} billed, and the difference is not a single printed row, so the invoice was not split by budget.`,
-    };
+  if (choices.size === 1) {
+    const [{ picked, residual }] = [...choices.values()];
+    return { splits: picked.map((position) => splits[position]), ...(residual > 0 ? { uncodedResidualCents: residual } : {}) };
   }
-
-  const exact = subsetsWithTotal(cents, (sum) => sum === target);
-  if (exact.length === 1) return { splits: pick(exact[0]) };
-  if (exact.length > 1) {
-    return { splits, review: `More than one set of the email's budgets totals the ${money(target)} billed for this statement, so the budgets could not be told apart.` };
+  if (choices.size > 1) {
+    return none(`More than one way of dividing the email's budgets among the statements gives this statement the ${money(targets.get(current) ?? 0)} it bills, so the budgets could not be told apart and the invoice was not split by budget.`);
   }
-  const withResidual = subsetsWithTotal(cents, (sum) => sum < target && rowsSumTo(target - sum));
-  if (withResidual.length === 1) {
-    return { splits: pick(withResidual[0]), uncodedResidualCents: target - total(withResidual[0]) };
-  }
-  return { splits };
+  return none(`The email's budgets cannot be divided among the statements so that each statement's budgets total what it bills (${money(targets.get(current) ?? 0)} for this one, the difference being at most printed rows), so the invoice was not split by budget.`);
 }

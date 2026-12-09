@@ -124,6 +124,16 @@ describe('planStatementSeries', () => {
       [september, { ...october, aging: { currentCents: 2_500_000, days30Cents: 1_000_000, days60Cents: 0, days90PlusCents: 0 } }],
       /aging summary/,
     ],
+    [
+      'an aging summary that shows nothing past due although earlier charges are unpaid',
+      [september, { ...october, aging: { currentCents: 4_500_000, days30Cents: 0, days60Cents: 0, days90PlusCents: 0 } }],
+      /shows \$0\.00 past due, but the payments it lists leave \$20,000\.00 unpaid/,
+    ],
+    [
+      'an aging summary whose past due is more than the plan leaves unpaid',
+      [september, { ...october, aging: { currentCents: 2_000_000, days30Cents: 2_500_000, days60Cents: 0, days90PlusCents: 0 } }],
+      /shows \$25,000\.00 past due/,
+    ],
   ])('refuses %s', (_name, input, reason) => {
     const result = planStatementSeries(input as StatementFigures[]);
 
@@ -177,6 +187,12 @@ describe('applyStatementSeries', () => {
     expect(applied.extractedLineSubtotal).toBeNull();
   });
 
+  it('drops a per-row charge note that described the lines it replaced', () => {
+    const applied = applyStatementSeries(readResult({ extractedPerRowChargeNote: 'Service charges were folded into the rows.' }), contextFor([september, october], 0));
+
+    expect(applied.extractedPerRowChargeNote).toBeNull();
+  });
+
   it('books only the new charges of a statement that carries a balance forward, keeping its own lines', () => {
     const read = readResult({
       extractedAmountDue: '$45,000.00',
@@ -225,7 +241,7 @@ describe('statement series notes', () => {
     expect(lines[0]).toContain('Statement 1 of 2 from account 40417');
     expect(lines.join(' ')).toContain('prints $80,000.00');
     expect(lines.join(' ')).toContain('payments of $60,000.00 on 10/5 (ACH Payment Received)');
-    expect(lines.join(' ')).toContain('Only the $20,000.00 still owed was booked, as one line.');
+    expect(lines.join(' ')).toContain('Only the $20,000.00 still owed was billed.');
     expect(lines.join(' ')).toContain('Possible double payment');
   });
 
@@ -299,7 +315,7 @@ describe('selectSeriesBudgets', () => {
     expect(selectSeriesBudgets(headed, contextFor([september, october], 1), []).splits.map((split) => split.label)).toEqual(['C']);
   });
 
-  it('does not override a heading with amounts that do not tie', () => {
+  it('applies no budget when the heading budgets do not tie to what the statement bills', () => {
     const headed = [
       { label: 'A', amount: '$5,000.00', sourceHeading: 'September' },
       { label: 'B', amount: '$1,000.00', sourceHeading: 'September' },
@@ -308,8 +324,68 @@ describe('selectSeriesBudgets', () => {
 
     const selection = selectSeriesBudgets(headed, series, []);
 
-    expect(selection.splits.map((split) => split.label)).toEqual(['A', 'B']);
-    expect(selection.review).toContain('total $6,000.00, not the $20,000.00 billed');
+    expect(selection.splits).toEqual([]);
+    expect(selection.review).toContain('cannot be divided among the statements');
+  });
+
+  it('never hands one undersized budget on as the coding of a whole statement', () => {
+    const sixtyOfHundred = contextFor(
+      [figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }), figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, payments: [{ label: 'Payment', date: null, amountCents: 10_000 }], newChargesCents: 10_000, balanceDueCents: 10_000 })],
+      0
+    );
+    const headed = [
+      { label: 'A', amount: '$60.00', sourceHeading: 'September' },
+      { label: 'B', amount: '$100.00', sourceHeading: 'October' },
+    ];
+
+    const selection = selectSeriesBudgets(headed, sixtyOfHundred, [10_000]);
+
+    expect(selection.splits).toEqual([]);
+    expect(selection.review).toBeDefined();
+  });
+
+  it('gives two statements with equal totals the same pair of budgets to neither', () => {
+    const equal = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, newChargesCents: 10_000, balanceDueCents: 20_000 }),
+    ];
+    const pair = [
+      { label: 'A', amount: '$30.00', sourceHeading: null },
+      { label: 'B', amount: '$70.00', sourceHeading: null },
+    ];
+
+    for (const index of [0, 1]) {
+      const selection = selectSeriesBudgets(pair, contextFor(equal, index), []);
+      expect(selection.splits).toEqual([]);
+      expect(selection.review).toBeDefined();
+    }
+  });
+
+  it('divides interchangeable budgets only when exactly one division fits, and never gives a budget to two statements', () => {
+    const equal = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 20_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 20_000, newChargesCents: 20_000, balanceDueCents: 40_000 }),
+    ];
+    const four = ['A', 'B', 'C', 'D'].map((label) => ({ label, amount: '$100.00', sourceHeading: null }));
+
+    const first = selectSeriesBudgets(four, contextFor(equal, 0), []);
+    const second = selectSeriesBudgets(four, contextFor(equal, 1), []);
+
+    expect(first.splits).toEqual([]);
+    expect(first.review).toContain('could not be told apart');
+    expect(second.splits).toEqual([]);
+  });
+
+  it('keeps a known heading for one budget when other budgets have no heading', () => {
+    const mixed = [
+      { label: 'A', amount: '$7,000.00', sourceHeading: 'From October Statement' },
+      { label: 'B', amount: '$12,000.00', sourceHeading: null },
+      { label: 'C', amount: '$8,000.00', sourceHeading: null },
+      { label: 'D', amount: '$18,000.00', sourceHeading: null },
+    ];
+
+    expect(selectSeriesBudgets(mixed, series, []).splits.map((split) => split.label)).toEqual(['B', 'C']);
+    expect(selectSeriesBudgets(mixed, contextFor([september, october], 1), []).splits.map((split) => split.label)).toEqual(['A', 'D']);
   });
 
   it('sets apart one printed row the email leaves uncoded', () => {
@@ -327,7 +403,7 @@ describe('selectSeriesBudgets', () => {
     expect(selection.uncodedResidualCents).toBe(20_000);
   });
 
-  it('leaves the budgets alone when the difference matches no printed row', () => {
+  it('applies no budget when the difference matches no printed row', () => {
     const partial = [
       { label: 'A', amount: '$12,000.00', sourceHeading: null },
       { label: 'B', amount: '$7,800.00', sourceHeading: null },
@@ -335,8 +411,9 @@ describe('selectSeriesBudgets', () => {
 
     const selection = selectSeriesBudgets(partial, series, [10_000]);
 
-    expect(selection.splits).toBe(partial);
+    expect(selection.splits).toEqual([]);
     expect(selection.uncodedResidualCents).toBeUndefined();
+    expect(selection.review).toBeDefined();
   });
 
   it('reports budgets it cannot tell apart', () => {
@@ -348,8 +425,8 @@ describe('selectSeriesBudgets', () => {
 
     const selection = selectSeriesBudgets(twins, series, []);
 
-    expect(selection.splits).toBe(twins);
-    expect(selection.review).toContain('could not be told apart');
+    expect(selection.splits).toEqual([]);
+    expect(selection.review).toBeDefined();
   });
 
   it('leaves percentage budgets to the usual checks', () => {
@@ -396,6 +473,19 @@ describe('readStatementSeries', () => {
     const outcome = await readStatementSeries(documents);
 
     expect(outcome).toEqual({ status: 'failed', reason: 'two reads of the statements disagree on the payments of oct.pdf' });
+  });
+
+  it('fails closed when the two reads disagree on the aging summary', async () => {
+    const withAging = (current: string, past: string) => {
+      const result = read();
+      Object.assign(result.statements[1], { agingCurrent: current, aging30: past, aging60: '0', aging90Plus: '0' });
+      return result;
+    };
+    mockGetAiResponse.mockResolvedValueOnce(withAging('25,000.00', '20,000.00') as never).mockResolvedValueOnce(withAging('45,000.00', '0') as never);
+
+    const outcome = await readStatementSeries(documents);
+
+    expect(outcome).toEqual({ status: 'failed', reason: 'two reads of the statements disagree on the aging summary of oct.pdf' });
   });
 
   it('fails closed when a read cannot be used', async () => {
