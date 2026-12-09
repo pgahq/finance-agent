@@ -2404,6 +2404,9 @@ describe('planBalanceInvoice when the amount due is not more than the printed ta
       expect(plan.applied).toBe(false);
       expect(plan.line).toBeUndefined();
       expect(plan.note).toContain('already carries $125.00 of freight');
+      const credit = planBalanceInvoice(settledBill({ savedFreightAmount: -25 }))!;
+      expect(credit.applied).toBe(false);
+      expect(credit.note).toContain('already carries a freight credit of $25.00');
       expect(planBalanceInvoice(settledBill({ savedFreightAmount: 0 }))!.applied).toBe(true);
     });
 

@@ -817,8 +817,9 @@ function planFullChargeBalance(input: BalanceInvoiceInput, dueCents: number): Pa
       return balanceNotApplied(`the amount due ${money(dueCents)} less ${money(taxCents)} tax and ${money(freightCents)} freight leaves nothing to book as the balance line, and header freight is not cleared automatically`);
     }
     const savedFreightCents = toCents(input.savedFreightAmount ?? 0);
-    if (savedFreightCents > 0) {
-      return balanceNotApplied(`the invoice being updated already carries ${money(savedFreightCents)} of freight, which would stay on the draft above the ${money(dueCents)} amount due`);
+    if (savedFreightCents !== 0) {
+      const kind = savedFreightCents < 0 ? 'a freight credit of' : '';
+      return balanceNotApplied(`the invoice being updated already carries ${kind ? `${kind} ${money(-savedFreightCents)}` : `${money(savedFreightCents)} of freight`}, which would stay on the draft against the ${money(dueCents)} amount due`);
     }
     const emailDueCents = parseCanonicalChargeAmount(input.emailBalanceDue?.amount);
     if (emailDueCents != null && toCents(emailDueCents) !== dueCents) {
