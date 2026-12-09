@@ -2015,6 +2015,8 @@ describe('isFreightOrHandlingLine', () => {
 describe('savedInvoiceFreightAmount', () => {
   it('reads the saved header freight, else the freight rows among the saved lines, else none', () => {
     expect(savedInvoiceFreightAmount({ Freight_Amount: '125.00' })).toBe(125);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: '-25.00' })).toBe(-25);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: '($25.00)' })).toBe(-25);
     expect(savedInvoiceFreightAmount({ Freight_Amount: 0, Invoice_Line_Replacement_Data: [{ Item_Description: 'Freight', Extended_Amount: '40.00' }] })).toBe(0);
     expect(savedInvoiceFreightAmount({ Invoice_Line_Replacement_Data: [
       { Item_Description: 'Widgets', Extended_Amount: '100.00' },

@@ -484,8 +484,7 @@ function lineAmount(line: {
  */
 export function savedInvoiceFreightAmount(currentInvoice: unknown): number {
   const saved = (currentInvoice as { Freight_Amount?: unknown; Invoice_Line_Replacement_Data?: unknown } | undefined) ?? {};
-  const raw = saved.Freight_Amount;
-  const header = typeof raw === 'number' && Number.isFinite(raw) ? raw : typeof raw === 'string' ? parseExtractedAmount(raw) : undefined;
+  const header = chargeAmount(saved.Freight_Amount as ChargeAmount);
   if (header != null) return header;
   const rows = ([] as any[]).concat(saved.Invoice_Line_Replacement_Data ?? []);
   return rows.length ? splitFreightLines(rows).freightAmountFromLines ?? 0 : 0;

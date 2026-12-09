@@ -3065,6 +3065,67 @@ describe('enrich_invoice', () => {
     expect(params.buildNotes([])).toContain('already carries a freight credit of $25.00');
   });
 
+  it('does not settle a final balance on one line when the draft being updated already carries a negative header freight (fictional fixture)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate, getSupplierInvoiceWithAttachments } = require('../lib/workday.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { smallDueRows, smallDueHeader } = require('./fixtures/event_final_balance_small_due.js');
+
+    getSupplierInvoiceWithAttachments.mockResolvedValueOnce({
+      invoice: { Invoice_ID: 'test-invoice-id', Freight_Amount: '-25.00', Attachment_Data: [] },
+      presignedAttachments: [{
+        id: 'ocr-pdf',
+        fileName: 'ocr.pdf',
+        contentType: 'application/pdf',
+        presignedUrl: 'https://example.com/ocr.pdf',
+        expiresAt: new Date('2026-05-12T00:00:00Z'),
+        s3Key: 'attachments/test-invoice-id/ocr.pdf',
+        buffer: Buffer.from('ocr-pdf')
+      }]
+    });
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'A Fictional Venue', memo: 'event services' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...smallDueHeader,
+      extractedInvoiceLines: smallDueRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementationOnce(async (extracted: Array<{ description: string }>) => ({
+      lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: 1, unitCost: 100, extendedAmount: 100 })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const built = invoiceLines.buildFinalInvoiceLines.mock.calls.at(-1);
+    expect(built[0]).toHaveLength(4);
+    expect(built[0].map((line: any) => line.description)).not.toContain('Final balance');
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.buildNotes([])).toContain('already carries a freight credit of $25.00');
+  });
+
   it('settles a final balance when the document prints Freight $0.00 over a draft that carries freight, because the write clears it (fictional fixture)', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate, getSupplierInvoiceWithAttachments } = require('../lib/workday.js');
