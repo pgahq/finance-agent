@@ -315,6 +315,7 @@ describe('enrichInvoiceFromAttachments supplier name check', () => {
       amount: 1000,
       amountLabel: '$1,000.00',
       invoiceDate: '2026-11-02',
+      invoiceDateSource: 'form' as const,
       description: 'Hotel reimbursement',
     };
     (getAiResponse as jest.Mock).mockResolvedValue({

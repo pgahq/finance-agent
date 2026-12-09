@@ -56,10 +56,14 @@ import {
   acquireConversationInvoiceClaim,
   getConversationSupplierInvoice,
   findGeneratedInvoicesForDocument,
+  findGeneratedHoldersOfDocuments,
   generatedNumberAmountKey,
   recordGeneratedInvoiceNumberInvoice,
   releaseConversationInvoiceClaim,
   reserveGeneratedInvoiceNumber,
+  findLikelyDuplicatesOfGeneratedNumber,
+  findGeneratedNumberHoldersAcrossConversations,
+  releaseGeneratedInvoiceNumber,
   settleGeneratedInvoiceNumber,
   upsertConversationSupplierInvoice,
   type ConversationSupplierInvoice,
@@ -77,6 +81,9 @@ import {
   reimbursementCodingLine,
   reimbursementCodingNote,
   reimbursementNote,
+  reimbursementEventDay,
+  reimbursementFormFileIndex,
+  invoiceDateWasReplaced,
   reimbursementSlackLines,
 } from './lib/reimbursement_packet.js';
 import { getCostCenterRelatedLobsByCodes, getCostCenterWorkdayIdsByCodes, getOrgWorktagKindsByIds } from './lib/database.js';
@@ -163,17 +170,30 @@ import {
   markInvoiceClusterUndispatched,
   releaseInvoiceCluster,
 } from './lib/invoice_cluster_plans.js';
-import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier } from './lib/po_supplier.js';
+import { formatPurchaseOrderSupplierNotes, purchaseOrderSupplierReviewLine, resolvePurchaseOrderSupplier, supplierToSubmit } from './lib/po_supplier.js';
+import { formatEventNotAppliedNotes, formatEventRejectedNotes } from './lib/event_worktag.js';
 import { detectInvoiceCurrency, formatCurrencyNotes, resolveInvoiceCurrency, type InvoiceCurrencyDecision } from './lib/invoice_currency.js';
+import {
+  creditAdjustmentSlackLine,
+  detectCreditMemo,
+  findOriginalInvoiceCandidates,
+  resolveOriginalInvoice,
+  type OriginalInvoiceCandidate,
+  type OriginalInvoiceLookup,
+} from './lib/credit_memo.js';
 import {
   formatPurchaseOrderLineFallbackNotes,
   findSupplierInvoiceNumbersByTotal,
   getSupplierAcceptedCurrencies,
+  getSupplierInvoiceAdjustmentStatus,
   getSupplierInvoiceEditability,
+  getSupplierInvoiceSupplierWid,
   isPurchaseOrderClosedForInvoicing,
   isPurchaseOrderLineFallback,
   loadPurchaseOrder,
+  lookupOriginalInvoice,
   markPurchaseOrderLineAvailability,
+  summarizeSoapError,
   purchaseOrderLineFallbackNote,
   submitNewSupplierInvoice,
   submitSupplierInvoiceUpdate,
@@ -465,6 +485,8 @@ export interface CreateInvoiceRequest {
   attachments?: CreateInvoiceAttachment[];
   clustered?: boolean;
   shadow?: boolean;
+  /** When the single attachment of a per-file request arrived (the per-file trigger sends it). */
+  receivedAt?: number;
   emailContext?: InvoiceData['emailContext'];
   conversationId?: string;
   intercomAppId?: string;
@@ -473,6 +495,8 @@ export interface CreateInvoiceRequest {
   latestMessageAt?: number;
   /** Newest `receivedAt` among files grouped into the conversation's other invoice clusters. */
   otherClustersLatestReceivedAt?: number;
+  /** How many invoice clusters (separate claims or invoices) the conversation's attachments were grouped into. */
+  clusterCount?: number;
   /** File names of older copies of a document left out of this cluster; reported in Slack only. */
   supersededFileNames?: string[];
   /** Cluster plan row this fanned-out record processes (`invoice_cluster_plans`). */
@@ -524,7 +548,7 @@ async function fanOutCluster(
   clusterFiles: CreateInvoiceAttachment[],
   shared: Pick<
     CreateInvoiceRequest,
-    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'supersededFileNames' | 'planId' | 'clusterIndex'
+    'emailContext' | 'conversationId' | 'intercomAppId' | 'assigneeEmail' | 'conversationCreatedAt' | 'conversationPdf' | 'latestMessageAt' | 'otherClustersLatestReceivedAt' | 'clusterCount' | 'supersededFileNames' | 'planId' | 'clusterIndex'
   >
 ): Promise<void> {
   if (!process.env.AWS_STACK_NAME) {
@@ -600,6 +624,7 @@ async function processNewInvoice(
     contentType,
     attachments,
     clustered,
+    receivedAt: requestReceivedAt,
     emailContext,
     conversationId,
     intercomAppId,
@@ -608,6 +633,7 @@ async function processNewInvoice(
     conversationPdf,
     latestMessageAt,
     otherClustersLatestReceivedAt,
+    clusterCount: requestClusterCount,
     supersededFileNames,
     planId: requestPlanId,
     clusterIndex: requestClusterIndex,
@@ -670,7 +696,7 @@ async function processNewInvoice(
         conversationId,
         clusterFiles.map((files) => files.map((file) => file.fileName))
       );
-      const shared = { emailContext, conversationId, intercomAppId, assigneeEmail, conversationCreatedAt, conversationPdf, latestMessageAt };
+      const shared = { emailContext, conversationId, intercomAppId, assigneeEmail, conversationCreatedAt, conversationPdf, latestMessageAt, clusterCount };
       const dispatches = await Promise.allSettled(
         clusterFiles.slice(1).map((files, offset) => {
           const otherLatest = othersLatest(offset + 1);
@@ -719,6 +745,7 @@ async function processNewInvoice(
         conversationPdf,
         latestMessageAt,
         otherClustersLatestReceivedAt: firstOtherClustersLatestReceivedAt,
+        clusterCount,
         supersededFileNames: firstSupersededFileNames,
         preloadedBuffers,
         plan: { planId, clusterIndex: 0 },
@@ -759,6 +786,7 @@ async function processNewInvoice(
       conversationPdf,
       latestMessageAt,
       otherClustersLatestReceivedAt,
+      ...(requestClusterCount != null ? { clusterCount: requestClusterCount } : {}),
       supersededFileNames,
       ...(clustered && requestPlanId && requestClusterIndex != null
         ? { plan: { planId: requestPlanId, clusterIndex: requestClusterIndex } }
@@ -795,6 +823,7 @@ async function processNewInvoice(
       s3Key,
       fileName,
       contentType,
+      ...(requestReceivedAt != null ? { receivedAt: requestReceivedAt } : {}),
       ...(emailContext ? { emailContext } : {}),
     }],
     unrelated: [],
@@ -823,6 +852,7 @@ interface ClusterInvoiceInput {
   };
   latestMessageAt?: number;
   otherClustersLatestReceivedAt?: number;
+  clusterCount?: number;
   supersededFileNames?: string[];
   /** Buffers already downloaded for classification in this invocation, keyed by S3 key. */
   preloadedBuffers?: Map<string, Buffer>;
@@ -835,6 +865,7 @@ interface ClusterInvoiceInput {
 /** Set while processing a cluster so the wrapper can finish the plan row and release the invoice claim. */
 interface ClusterRunState {
   invoiceClaim?: { conversationId: string; supplierInvoiceNumber: string; claimToken: string };
+  extraInvoiceClaims?: Array<{ conversationId: string; supplierInvoiceNumber: string; claimToken: string }>;
   /** Another run held the invoice claim, so this run did no Workday or registry work. */
   invoiceClaimContended?: boolean;
   workdayInvoiceWid?: string;
@@ -888,13 +919,16 @@ async function createInvoiceFromCluster(
     }
     throw error;
   } finally {
-    const claim = run.invoiceClaim;
-    if (claim) {
+    for (const claim of [run.invoiceClaim, ...(run.extraInvoiceClaims ?? [])]) {
+      if (!claim) continue;
       await releaseConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken)
         .catch((error: unknown) => debug('Failed to release conversation invoice claim', { ...claim, error }));
     }
   }
 }
+
+// Reimbursement claims are taken under this fixed conversation id, so copies of one claim in different conversations contend.
+const REIMBURSEMENT_CLAIM_NAMESPACE = 'reimbursement-claims';
 
 async function markInvoiceClusterDone(
   context: ProcessingContext,
@@ -921,6 +955,77 @@ async function markInvoiceClusterDone(
   }
 }
 
+/** A document the agent created that is still in Workday and not canceled: a supplier invoice or a credit adjustment. */
+async function supplierDocumentIsLive(context: ProcessingContext, workdayId: string): Promise<boolean> {
+  const editability = await getSupplierInvoiceEditability(context, workdayId);
+  if (editability.found) return !editability.isCanceled && editability.status !== 'Canceled';
+  const adjustment = await getSupplierInvoiceAdjustmentStatus(context, workdayId);
+  return adjustment.found && !adjustment.isCanceled;
+}
+
+const LEGACY_CLAIM_WAIT_MS = 120_000;
+const LEGACY_CLAIM_POLL_MS = 2_000;
+
+// A slow search must leave time to book the credit unlinked within the Lambda timeout.
+const ORIGINAL_INVOICE_LOOKUP_TIMEOUT_MS = 20_000;
+
+async function resolveCreditMemoOriginal(options: {
+  supplierWID?: string;
+  texts: Array<string | null | undefined>;
+  /** AP's internal notes: a SUPIN in them counts as named even without a credit word beside it. */
+  apNotes?: string;
+  ownNumbers: string[];
+  lookup: (candidate: OriginalInvoiceCandidate, supplierWID: string) => Promise<OriginalInvoiceLookup>;
+}) {
+  const candidates = findOriginalInvoiceCandidates(options.texts, options.ownNumbers);
+  for (const candidate of findOriginalInvoiceCandidates([options.apNotes], options.ownNumbers, { anySupin: true })) {
+    if (!candidates.some((existing) => existing.kind === candidate.kind && existing.value.toLowerCase() === candidate.value.toLowerCase())) candidates.push(candidate);
+  }
+  if (candidates.length === 0) return resolveOriginalInvoice(candidates, async () => ({ status: 'not_found' }));
+  const { supplierWID } = options;
+  if (!supplierWID) {
+    return { status: 'unlinked' as const, reason: 'the supplier could not be identified in Workday, so the original invoice could not be checked' };
+  }
+  // A failed lookup must not stop the credit from being booked: it goes in unlinked and the note says why.
+  return resolveOriginalInvoice(candidates, async (candidate) => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<OriginalInvoiceLookup>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'error' }), ORIGINAL_INVOICE_LOOKUP_TIMEOUT_MS);
+      });
+      return await Promise.race([options.lookup(candidate, supplierWID), timeout]);
+    } catch (error) {
+      // The raw SOAP error can carry request headers, including the bearer token.
+      debug('Original invoice lookup failed', { candidate, error: summarizeSoapError(error) });
+      return { status: 'error' };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
+/** Whether the document the registry holds for this credit memo is still live, and what to tell AP when it is. */
+const isSupplierFallback = (fallback: { field?: string }) => fallback.field === 'supplier';
+
+async function priorCreditMemoDocument(
+  context: ProcessingContext,
+  existing: ConversationSupplierInvoice
+): Promise<{ live: false } | { live: true; reason: string; needsManualReview: boolean }> {
+  const label = existing.workdayInvoiceNumber ?? existing.workdayInvoiceWid;
+  if (existing.documentKind === 'credit_adjustment') {
+    const status = await getSupplierInvoiceAdjustmentStatus(context, existing.workdayInvoiceWid);
+    if (!status.found || status.isCanceled) return { live: false };
+    return { live: true, needsManualReview: false, reason: `This credit memo already has credit adjustment ${label} in Workday, so no duplicate was created.` };
+  }
+  const editability = await getSupplierInvoiceEditability(context, existing.workdayInvoiceWid);
+  if (!editability.found || editability.isCanceled || editability.status === 'Canceled') return { live: false };
+  return {
+    live: true,
+    needsManualReview: true,
+    reason: `An earlier run booked this credit memo as regular invoice ${label}. No credit adjustment was created; cancel that invoice and re-trigger the conversation, or enter the adjustment manually.`,
+  };
+}
+
 async function processInvoiceCluster(
   context: ProcessingContext,
   input: ClusterInvoiceInput,
@@ -938,6 +1043,7 @@ async function processInvoiceCluster(
     conversationPdf,
     latestMessageAt,
     otherClustersLatestReceivedAt,
+    clusterCount,
     supersededFileNames,
     preloadedBuffers,
     startTime,
@@ -1017,10 +1123,11 @@ async function processInvoiceCluster(
     // otherwise use Default OCR Company.
     const stubInvoice: WorkdayInvoice = {};
     // A reimbursement packet pays the person the form names, so the folio inside it is never read as a supplier invoice.
+    const reimbursementRead = await readReimbursementPacket(processedAttachments, emailContext, abortSignal);
     const reimbursementDecision = await decideReimbursement(
       context.dbConnection,
-      await readReimbursementPacket(processedAttachments, emailContext, abortSignal),
-      { defaultSupplierWid: DEFAULT_SUPPLIER_WID, emailContext }
+      reimbursementRead,
+      { defaultSupplierWid: DEFAULT_SUPPLIER_WID, emailContext, conversationCreatedAt, ...(clusterCount != null ? { claimCount: clusterCount } : {}) }
     );
     if (reimbursementDecision.outcome === 'manual_entry') {
       debug('Reimbursement packet not booked', reimbursementDecision.manual);
@@ -1032,6 +1139,23 @@ async function processInvoiceCluster(
       return;
     }
     const reimbursement = reimbursementDecision.outcome === 'apply' ? reimbursementDecision.reimbursement : undefined;
+    const reimbursementFormIndex = reimbursement && loaded.length > 1 ? reimbursementFormFileIndex(reimbursementRead, processedAttachments) : undefined;
+    // With several files and no event day, an AP note's date is all that numbers the packet. The reads may name the form
+    // in one run and not in another, which gives the same packet two document hashes, so nothing would link the copies.
+    if (reimbursement && reimbursement.invoiceDateSource === 'ap_note' && loaded.length > 1 && reimbursementFormIndex === undefined) {
+      const manual = {
+        reason: 'the invoice date comes from an AP note, the packet has several attachments, and the reads could not tell which one is the reimbursement form, so a copy of this packet could not be matched to it',
+        payeeName: reimbursement.payee.nameOnForm,
+        formAmount: reimbursement.amountLabel,
+      };
+      debug('Reimbursement packet not booked', manual);
+      await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+        attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+        ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+        reimbursementManualEntry: manual,
+      }, conversationId, intercomAppId));
+      return;
+    }
     // A PO named in a reimbursement email does not apply: the payment is to a person, not against an order.
     const notePurchaseOrders = reimbursement ? [] : findNotePurchaseOrders(emailContext?.adminConversationParts);
     const emailPurchaseOrders = reimbursement ? {} : findEmailPurchaseOrders(emailContext, fileName, notePurchaseOrders);
@@ -1153,8 +1277,9 @@ async function processInvoiceCluster(
         phone: result.supplier.extractedInformation?.phone,
         email: result.supplier.extractedInformation?.email,
       },
+      purchaseOrderClosed: isPurchaseOrderClosedForInvoicing(matchedPo),
     });
-    const submitSupplierWID = purchaseOrderSupplier?.workdayId ?? targetSupplierWID;
+    const submitSupplierWID = supplierToSubmit(purchaseOrderSupplier, targetSupplierWID);
 
     // Key resends on the number printed on the document, never a generated submit value: a number composed
     // from the supplier name and date would give two unnumbered invoices on the same day one registry row.
@@ -1162,36 +1287,183 @@ async function processInvoiceCluster(
     // A number the agent made up is reserved per source document within the conversation, early in the run so a
     // sibling invoice that generates the same number sees it: the first takes the supplier plus invoice date, a
     // sibling takes the supplier plus service date, then -2, -3 ... A re-trigger of the same document keeps its number.
-    const generatedNumberDocumentHash = createHash('sha256').update(buffer).digest('hex');
+    // A reimbursement packet is identified by its form, not by whichever attachment happens to come first (a folio or a
+    // backup that changed between resends). When the reads cannot pin the form to one file, the whole attachment set is
+    // the identity, so only an identical packet matches.
+    const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+    const generatedNumberDocumentHash = !reimbursement || loaded.length === 1
+      ? sha256(buffer)
+      : reimbursementFormIndex !== undefined
+        ? sha256(loaded[reimbursementFormIndex].buffer)
+        : sha256(Buffer.from(loaded.map((file) => sha256(file.buffer)).sort().join(':')));
     const needsGeneratedNumberReservation = Boolean(
       composedSuppliersInvoiceNumber.generated && composedSuppliersInvoiceNumber.number && conversationId && !registryNumber
     );
     // The same document may already have a live invoice under another supplier (a re-trigger often resolves the
     // default supplier to a real one). Look before reserving, so a skipped run leaves no empty reservation behind.
+    // A grouped reimbursement booked before the form hash existed was keyed on its first attachment, so that hash is
+    // looked up too, and a live draft under it goes to AP the same way.
+    const legacyDocumentHashes = reimbursement && loaded.length > 1 && sha256(buffer) !== generatedNumberDocumentHash ? [sha256(buffer)] : [];
     const earlierInvoicesForDocument = needsGeneratedNumberReservation && conversationId
-      ? await findGeneratedInvoicesForDocument(context.dbConnection, {
+      ? (await Promise.all([generatedNumberDocumentHash, ...legacyDocumentHashes].map((documentHash) => findGeneratedInvoicesForDocument(context.dbConnection, {
         conversationId,
         supplierWid: submitSupplierWID ?? '',
-        documentHash: generatedNumberDocumentHash,
-      })
+        documentHash,
+      })))).flat()
       : [];
     let liveEarlierInvoice: { assignedNumber: string; workdayInvoiceWid: string; otherSupplier: boolean } | undefined;
     for (const earlier of earlierInvoicesForDocument) {
-      const earlierEditability = await getSupplierInvoiceEditability(context, earlier.workdayInvoiceWid);
-      if (earlierEditability.found && !earlierEditability.isCanceled && earlierEditability.status !== 'Canceled') {
+      if (await supplierDocumentIsLive(context, earlier.workdayInvoiceWid)) {
         liveEarlierInvoice = { assignedNumber: earlier.assignedNumber, workdayInvoiceWid: earlier.workdayInvoiceWid, otherSupplier: true };
         break;
       }
+    }
+    // A payment to a person must not be made twice. A re-exported copy of a claim already invoiced in this conversation
+    // has new bytes, so the reservation would give it a -2 suffix and Workday would accept a second draft. A signed
+    // resend of a blank form has a new date and so a new number. Another document of the same payee with the same
+    // amount (or an amount that cannot be compared and a clashing number) is treated as a resend and left to AP.
+    const reservationCandidates = [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number));
+    // The last day of the event this claim is for, when both reads gave it, and the number a copy sent with the form's
+    // date blank would have had. They link this packet to copies in other conversations that got a different number.
+    const eventDay = reimbursement ? reimbursementEventDay(reimbursement) : undefined;
+    const eventBasedNumber = eventDay
+      ? describeSuppliersInvoiceNumber({
+        invoiceNumber: result.extractedSuppliersInvoiceNumber,
+        accountNumber: result.extractedAccountNumber,
+        invoiceDate: eventDay,
+        supplierName: supplierNameForInvoiceNumber(
+          result.supplier.extractedInformation?.supplierName,
+          result.supplier.resolvedSupplier?.supplierName,
+        ),
+      }).number
+      : undefined;
+    type LikelyCopy = { assignedNumber: string; status: 'confirmed' | 'unconfirmed' | 'missing'; sameFile?: boolean; sharedFirstAttachment?: boolean };
+    const findLikelyCopy = async (): Promise<LikelyCopy | undefined> => {
+      if (!reimbursement || !needsGeneratedNumberReservation || liveEarlierInvoice || !conversationId) return undefined;
+      const supplierWid = submitSupplierWID ?? '';
+      const holders = [
+        ...await findLikelyDuplicatesOfGeneratedNumber(context.dbConnection, {
+          conversationId,
+          supplierWid,
+          candidates: reservationCandidates,
+          documentHash: generatedNumberDocumentHash,
+          amountDue: result.extractedAmountDue,
+        }),
+        ...await findGeneratedNumberHoldersAcrossConversations(context.dbConnection, {
+          conversationId,
+          supplierWid,
+          numbers: eventBasedNumber ? [eventBasedNumber] : [],
+          eventLastDay: eventDay,
+          documentHash: generatedNumberDocumentHash,
+          amountDue: result.extractedAmountDue,
+        }),
+        // Last, so a holder that shares only the first attachment never hides an exact-form match from AP: the first
+        // confirmed holder in this list is the one the message names.
+        ...await findGeneratedHoldersOfDocuments(context.dbConnection, { conversationId, supplierWid, documentHashes: legacyDocumentHashes }),
+      ];
+      let unconfirmed: LikelyCopy | undefined;
+      let missing: LikelyCopy | undefined;
+      for (const holder of holders) {
+        const sameFile = 'sameDocument' in holder && holder.sameDocument ? { sameFile: true } : {};
+        const shared = 'sharedFirstAttachment' in holder ? { sharedFirstAttachment: true } : {};
+        if (!holder.workdayInvoiceWid) {
+          unconfirmed ??= { assignedNumber: holder.assignedNumber, status: 'unconfirmed', ...sameFile, ...shared };
+          continue;
+        }
+        // An earlier invoice AP canceled is not a duplicate; every holder is checked so it cannot hide a live one.
+        const editability = await getSupplierInvoiceEditability(context, holder.workdayInvoiceWid);
+        if (!editability.found) {
+          missing ??= { assignedNumber: holder.assignedNumber, status: 'missing', ...sameFile, ...shared };
+        } else if (!(editability.isCanceled || editability.status === 'Canceled')) {
+          return { assignedNumber: holder.assignedNumber, status: 'confirmed', ...sameFile, ...shared };
+        }
+      }
+      return missing ?? unconfirmed;
+    };
+    const stopAsLikelyCopy = async (copy: LikelyCopy) => {
+      debug('Reimbursement packet looks like a copy of a claim already in this conversation; not booked', { conversationId, suppliersInvoiceNumber: copy.assignedNumber, status: copy.status });
+      const held = copy.status === 'confirmed'
+        ? `already invoiced under supplier invoice number ${copy.assignedNumber}`
+        : copy.status === 'missing'
+          ? `recorded under supplier invoice number ${copy.assignedNumber} with a Workday invoice that Workday did not return when looked up (it may have been deleted, or the lookup may have failed)`
+          : `held by another run under supplier invoice number ${copy.assignedNumber}, with no Workday invoice recorded for it yet (that run may still be working, may have failed, or Workday may have accepted its draft before it was recorded)`;
+      await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+        attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+        ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+        reimbursementManualEntry: {
+          reason: copy.sharedFirstAttachment
+            ? `this packet's first attachment matches the one behind a claim ${held}, booked before packets were identified by their form. The forms may be different, so no second invoice was created. Compare the two forms and enter this one by hand if it is a separate claim`
+            : copy.sameFile
+            ? `this packet is the same file as a claim ${held} (the file is identical, so no second invoice was created even though the amount read or the date may differ). Check that claim before entering this one`
+            : `this packet looks like another copy of a claim ${held} (same payee and the same amount, or an amount that could not be compared), so no second invoice was created. Check that claim before entering this one`,
+          payeeName: reimbursement?.payee.nameOnForm,
+          formAmount: reimbursement?.amountLabel,
+        },
+      }, conversationId, intercomAppId));
+    };
+    // Copies of one claim must not check and reserve at the same time, or each sees nothing and both create a draft,
+    // even under different numbers (the event date and the signature date) and in different conversations. Three claims
+    // are held until this run ends (taken over only after the Lambda timeout): two shared by every conversation, one on
+    // the payee and the document bytes (the same file whose date came from event dates in one conversation and from an AP
+    // note in another) and one on the payee, amount and event day (a separate event of the same payee and amount does not
+    // wait on it; a packet with no agreed event day shares one key), and one for this conversation on the payee and amount
+    // alone, because within a conversation the amount is what ties a signed copy to a blank one.
+    if (reimbursement && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
+      const payeeAndAmount = `${submitSupplierWID ?? ''}:${generatedNumberAmountKey(result.extractedAmountDue) ?? 'unknown'}`;
+      const wanted = [
+        { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: `document:${submitSupplierWID ?? ''}:${generatedNumberDocumentHash}` },
+        { conversationId: REIMBURSEMENT_CLAIM_NAMESPACE, supplierInvoiceNumber: `${payeeAndAmount}:${eventDay ?? 'unknown'}` },
+        { conversationId, supplierInvoiceNumber: `reimbursement:${payeeAndAmount}` },
+      ];
+      for (const wantedClaim of wanted) {
+        const claim = { ...wantedClaim, claimToken: randomUUID() };
+        if (await acquireConversationInvoiceClaim(context.dbConnection, claim.conversationId, claim.supplierInvoiceNumber, claim.claimToken)) {
+          if (run.invoiceClaim) (run.extraInvoiceClaims ??= []).push(claim);
+          else run.invoiceClaim = claim;
+          continue;
+        }
+        debug('Another run holds the claim for this reimbursement; skipping', { conversationId, claim: wantedClaim });
+        run.invoiceClaimContended = true;
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+          ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+          skipped: true,
+          inProgressElsewhere: true,
+          skipReason: 'Another run is already processing a reimbursement for this payee and amount; skipped to avoid a duplicate. Re-trigger the conversation to check it again.',
+        }, conversationId, intercomAppId));
+        return;
+      }
+    }
+    const likelyCopy = await findLikelyCopy();
+    if (likelyCopy) {
+      await stopAsLikelyCopy(likelyCopy);
+      return;
     }
     const generatedNumberReservation = needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId && composedSuppliersInvoiceNumber.number
       ? await reserveGeneratedInvoiceNumber(context.dbConnection, {
         conversationId,
         supplierWid: submitSupplierWID ?? '',
-        candidates: [composedSuppliersInvoiceNumber.number, composedSuppliersInvoiceNumber.serviceDateNumber].filter((number): number is string => Boolean(number)),
+        candidates: reservationCandidates,
         documentHash: generatedNumberDocumentHash,
         amountDue: result.extractedAmountDue,
+        eventLastDay: eventDay,
       })
       : undefined;
+    // Two copies can both pass the read above before either reserves. Only one gets the number; a copy that was given a
+    // later candidate or a suffix looks again, now that the other's reservation is visible, and gives its own back.
+    if (reimbursement && generatedNumberReservation && !generatedNumberReservation.reused && generatedNumberReservation.clashedNumber && conversationId) {
+      const racedCopy = await findLikelyCopy();
+      if (racedCopy) {
+        await releaseGeneratedInvoiceNumber(context.dbConnection, {
+          conversationId,
+          supplierWid: submitSupplierWID ?? '',
+          documentHash: generatedNumberDocumentHash,
+          assignedNumber: generatedNumberReservation.assignedNumber,
+        });
+        await stopAsLikelyCopy(racedCopy);
+        return;
+      }
+    }
 
     const poCompanyWID = matchedPo?.company?.workdayId;
     const defaultCompany = resolveDefaultCompany();
@@ -1628,6 +1900,7 @@ async function processInvoiceCluster(
     let emailBudgetSplit = merged.emailBudgetSplit;
     const poLineNote = unlinkedPoRowsNote(merged.unlinkedPoRows, poClosedForInvoicing ? undefined : merged.modelUnlinkedPoRows);
     if (poLineNote) debug(`PO line review: ${poLineNote}`);
+    const eventNotAppliedNotes = formatEventNotAppliedNotes(merged.unresolvedEventNames);
 
     // An all-freight invoice must keep its coded freight line; if the PO merge returned none,
     // build it again without the PO, the way the remainder line below is built.
@@ -1907,7 +2180,15 @@ async function processInvoiceCluster(
     const statementNotes = (appliedFallbacks: AppliedFallback[]) => statementNotesFor(result.extractedStatementCarryForward, statementLookup, {
       supplierChanged: appliedFallbacks.some((f) => f.field === 'supplier'),
     });
-    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement)}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + formatInvoiceDateNotes(result) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
+    // A number reserved by an earlier run stays with the document even when this run read a different date, so the note
+    // may say the number uses the chosen date only when the submitted number came from it (a suffix still does).
+    const composedFromDate = composedSuppliersInvoiceNumber.number;
+    const keptReservedNumber = reimbursement && extractedSuppliersInvoiceNumber && composedFromDate
+      && extractedSuppliersInvoiceNumber !== composedFromDate
+      && !(extractedSuppliersInvoiceNumber.startsWith(`${composedFromDate}-`) && /^\d+$/.test(extractedSuppliersInvoiceNumber.slice(composedFromDate.length + 1)))
+      ? extractedSuppliersInvoiceNumber
+      : undefined;
+    const baseNotes = (appliedFallbacks: AppliedFallback[]) => formatMultiInvoiceNotes(multiInvoice) + formatSupplierNotes(result) + (reimbursement ? `\n\n${reimbursementNote(reimbursement, { replaced: invoiceDateWasReplaced(appliedFallbacks), ...(keptReservedNumber ? { numberKept: keptReservedNumber } : {}) })}` : '') + reimbursementCodingNotes + formatPurchaseOrderSupplierNotes(purchaseOrderSupplier) + formatCompanyNotes(result, undefined, { appliedRecommended, overriddenByEmail: selectedCompany.source === 'email' }) + emailCompanyNotes + (reimbursement && reimbursement.invoiceDateSource !== 'form' ? '' : formatInvoiceDateNotes(result)) + formatDueDateNotes(result, appliedFallbacks) + formatAmountNotes(result) + statementNotes(appliedFallbacks) + formatFreightAmountNotes(extractedFreightAmount, freightCleared) + formatTaxAmountNotes(billedTaxAmount, billedTaxCleared, balanceTax?.breakdown ?? taxCharges.breakdown, balanceTax ? undefined : taxCharges.computedFromRate) + formatChargeReviewNotes(balanceTax ? chargeReviewNote : freightTaxReview) + formatInvoiceNumberNotes(result) + generatedInvoiceNumberNotes + formatPurchaseOrderNotes(result) + purchaseOrderSelectionNotes + formatMemoIdentifierNotes(result) + formatInvoiceLinesNotes(result, invoiceLineQuantityDisplayed) + formatPartialPaymentNotes(billedPlan?.note, billedPlan?.noteLabel) + formatLineSubtotalNotes(lineSubtotalNote) + formatLineDiscountNotes(lineDiscounts.note) + formatBreakdownRowNotes(breakdown.note) + formatRepeatedLineNotes(repeatedLines.note) + formatTotalsChargeReviewNotes(totalsChargeReview) + formatFreeRowsNotes(freeRowsReview) + formatRateOnlyRowsNotes(rateOnlyRowsReview) + formatSupplierSummaryNotes(summaryCharges.unitemized?.note) + formatLinePriceReviewNotes(linePriceNote) + formatLineTotalReviewNotes(lineTotalReviewNote) + formatPoLineReviewNotes(poLineNote) + eventNotAppliedNotes + formatEventRejectedNotes(appliedFallbacks, finalLines) + formatPositivePoQuantityNotes(poQuantityNote) + formatPaymentTermsNotes(result) + formatBankingInfoNotes(result) + emailOrDefaultWorktagNotes + formatEmailBudgetSplitNotes(emailBudgetSplit) + formatCodingReferenceNotes(codingReferenceOutcome, appliedFallbacks);
     const isAmountCheck = (f: AppliedFallback) => f.field === CHARGE_RECONCILIATION_FALLBACK_FIELD;
     const amountCheckLines = (appliedFallbacks: AppliedFallback[]) => mergeAmountCheckMessages(
       chargeCheck,
@@ -1988,7 +2269,7 @@ async function processInvoiceCluster(
       ...(unreadableAttachments.length ? { unreadableAttachments } : {}),
       ...(multiInvoice ? { multipleInvoices: { fileName: multiInvoice.fileName, invoiceNumbers: multiInvoice.invoiceNumbers, message: multiInvoice.message } } : {}),
       ...(conversationPdf ? { conversationTranscriptFileName: conversationPdf.fileName } : {}),
-      supplier: purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' ? {
+      supplier: purchaseOrderSupplier && purchaseOrderSupplier.relation !== 'same' && !purchaseOrderSupplier.submitWithInvoiceSupplier ? {
         status: 'po',
         resolvedName: purchaseOrderSupplier.descriptor,
         isDefault: false,
@@ -1998,6 +2279,9 @@ async function processInvoiceCluster(
         status: result.supplier.status,
         resolvedName: result.supplier.resolvedSupplier?.supplierName,
         isDefault: !result.supplier.resolvedSupplier?.workdayId,
+        ...(purchaseOrderSupplier?.submitWithInvoiceSupplier && purchaseOrderSupplierReviewLine(purchaseOrderSupplier)
+          ? { review: purchaseOrderSupplierReviewLine(purchaseOrderSupplier) }
+          : {}),
       },
       company: companyNotification,
       extracted: {
@@ -2042,8 +2326,7 @@ async function processInvoiceCluster(
     // same document, so nothing is written. A canceled or deleted earlier invoice does not count.
     let skipForInvoice = liveEarlierInvoice;
     if (!skipForInvoice && generatedNumberReservation?.reused && generatedNumberReservation.workdayInvoiceWid) {
-      const existingEditability = await getSupplierInvoiceEditability(context, generatedNumberReservation.workdayInvoiceWid);
-      if (existingEditability.found && !existingEditability.isCanceled && existingEditability.status !== 'Canceled') {
+      if (await supplierDocumentIsLive(context, generatedNumberReservation.workdayInvoiceWid)) {
         skipForInvoice = {
           assignedNumber: generatedNumberReservation.assignedNumber,
           workdayInvoiceWid: generatedNumberReservation.workdayInvoiceWid,
@@ -2066,6 +2349,16 @@ async function processInvoiceCluster(
       return;
     }
 
+    // Backup the classifier marked as supporting (for example the original invoice a credit memo refers to) supplies no
+    // amounts, so its name cannot veto a credit title.
+    const creditMemo = detectCreditMemo({
+      fileNames: loaded.filter((file, index) => index === 0 || file.kind !== 'supporting').map((file) => file.fileName),
+      extractedAmountDue,
+      lines: finalLines,
+      extractedLineCount: result.extractedInvoiceLines?.length ?? 0,
+    });
+    if (creditMemo.isCreditMemo) debug('Document is a credit memo; it will be booked as a Supplier Invoice Adjustment', { basis: creditMemo.basis });
+
     const clusteringEnabled = isInvoiceAttachmentClusteringEnabled();
     const clusterReceivedAt = clusterMaxReceivedAt([...loaded, { receivedAt: latestMessageAt }]);
     const clusterFilesReceivedAt = clusterMaxReceivedAt(loaded);
@@ -2078,10 +2371,34 @@ async function processInvoiceCluster(
       : undefined;
     let replacedInvoice: ConversationSupplierInvoice | undefined;
 
-    if (clusteringEnabled && conversationId && registryNumber) {
+    // A credit is never updated, so its duplicate guard (claim and registry) runs whatever the clustering mode is. With
+    // clustering off, a scan that does not read as a credit memo takes the claim too, because the registry may hold a
+    // credit adjustment under its number and a concurrent credit run must not book beside it; it then reads the registry
+    // (a failed read stops the run) and carries on as a plain per-file invoice unless that row is a credit adjustment.
+    const legacyDocument = !clusteringEnabled && !creditMemo.isCreditMemo;
+    const registryActive = Boolean(conversationId && registryNumber);
+    // The supplier Workday books for this run, which a matched PO can set to a different one than the document's.
+    const bookedSupplierWID = isRealSupplier(submitSupplierWID) ? submitSupplierWID : undefined;
+    let legacyPath = false;
+    let otherSupplierRow = false;
+    if (registryActive && conversationId && registryNumber) {
       // Claim before reading the registry, so two racing triggers cannot both decide to create or update.
       const claimToken = randomUUID();
-      if (!(await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken))) {
+      let claimed = await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken);
+      if (!claimed && !clusteringEnabled) {
+        // The claim key has no supplier, so a per-file run for another supplier's document with this number can hold it.
+        // That run is not a duplicate of this one, and a per-file event is never retried, so wait for it instead of skipping.
+        const deadline = Date.now() + LEGACY_CLAIM_WAIT_MS;
+        while (!claimed && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, LEGACY_CLAIM_POLL_MS));
+          await throwIfDeadlineReached(abortSignal);
+          claimed = await acquireConversationInvoiceClaim(context.dbConnection, conversationId, registryNumber, claimToken);
+        }
+        if (!claimed) {
+          throw new Error(`Another run still held the claim for supplier invoice ${registryNumber} after ${LEGACY_CLAIM_WAIT_MS / 1000}s, so nothing was created; re-trigger the conversation.`);
+        }
+      }
+      if (!claimed) {
         debug('Another run holds the claim for this conversation invoice; skipping', { conversationId, registryNumber });
         run.invoiceClaimContended = true;
         await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
@@ -2093,12 +2410,25 @@ async function processInvoiceCluster(
         return;
       }
       run.invoiceClaim = { conversationId, supplierInvoiceNumber: registryNumber, claimToken };
-      const existing = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
+      const savedRow = await getConversationSupplierInvoice(context.dbConnection, conversationId, registryNumber);
+      // The key has no supplier, so the row can belong to another supplier's document with the same number. A credit
+      // compares the supplier Workday books (a matched PO can set one other than the document's) with the supplier
+      // booked on the saved document; a supplier known on one side only cannot be verified and counts as different.
+      const rowBookedSupplier = (row?: ConversationSupplierInvoice): string | null =>
+        row?.bookedSupplierWid != null ? row.bookedSupplierWid || null : isRealSupplier(row?.supplierWid) ? row.supplierWid : null;
+      const differentSupplierRow = (row?: ConversationSupplierInvoice) =>
+        Boolean(row) && rowBookedSupplier(row) !== (bookedSupplierWID ?? null);
+      otherSupplierRow = differentSupplierRow(savedRow);
+      legacyPath = legacyDocument && (savedRow?.documentKind !== 'credit_adjustment' || otherSupplierRow);
+      const existing = legacyPath ? undefined : savedRow;
       const registeredSupplierWID = isRealSupplier(existing?.supplierWid) ? existing.supplierWid : undefined;
       const supplierChanged = Boolean(
         registeredSupplierWID && resolvedSupplierWID && registeredSupplierWID !== resolvedSupplierWID
       );
-      const editability = existing && !supplierChanged
+      // A credit memo is booked as an adjustment, which the invoice editability read cannot see, so it takes its own
+      // duplicate check below; so does a document the registry holds an adjustment for.
+      const creditDocument = creditMemo.isCreditMemo || existing?.documentKind === 'credit_adjustment';
+      const editability = existing && !supplierChanged && !creditDocument
         ? await getSupplierInvoiceEditability(context, existing.workdayInvoiceWid)
         : undefined;
       const watermark = existing?.lastProcessedReceivedAt ?? undefined;
@@ -2131,6 +2461,8 @@ async function processInvoiceCluster(
               workdayInvoiceWid: existing.workdayInvoiceWid,
               workdayInvoiceNumber: existing.workdayInvoiceNumber,
               lastProcessedReceivedAt: clusterReceivedAt,
+              ...(existing.documentKind ? { documentKind: existing.documentKind } : {}),
+              bookedSupplierWid: existing.bookedSupplierWid ?? null,
             });
           } catch (error) {
             debug('Failed to advance conversation invoice registry watermark after skip:', error);
@@ -2147,6 +2479,53 @@ async function processInvoiceCluster(
           ...(skipRegistrySyncFailed ? { registrySync: 'failed' } : {}),
         }, conversationId, intercomAppId));
       };
+
+      // A row saved before the booked supplier was recorded is read from the Workday invoice; a supplier that cannot be
+      // read counts as different, so AP is asked to look and no document is called a duplicate of this one.
+      const savedDocumentSupplier = async (row: ConversationSupplierInvoice): Promise<string | null | undefined> => {
+        if (row.bookedSupplierWid != null || row.documentKind !== 'invoice') return rowBookedSupplier(row);
+        try {
+          const wid = await getSupplierInvoiceSupplierWid(context, row.workdayInvoiceWid);
+          return wid === undefined ? undefined : isRealSupplier(wid) ? wid : null;
+        } catch (error) {
+          debug('Could not read the supplier of the saved invoice:', summarizeSoapError(error));
+          return undefined;
+        }
+      };
+      if (existing && creditDocument && await savedDocumentSupplier(existing) !== (bookedSupplierWID ?? null)) {
+        // Another supplier's document under the same number: neither side may be treated as the other's duplicate or
+        // replacement, and AP is not told to cancel either one.
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          ...sharedSlackDetails,
+          invoiceWID: existing.workdayInvoiceWid,
+          invoiceNumber: existing.workdayInvoiceNumber,
+          skipped: true,
+          needsManualReview: true,
+          skipReason: `Supplier invoice number ${extractedSuppliersInvoiceNumber} is already recorded in this conversation for ${invoiceLabel} on a different supplier, so no ${creditMemo.isCreditMemo ? 'credit adjustment' : 'invoice'} was created. Enter this document in Workday by hand if it is separate; leave ${invoiceLabel} as it is.`,
+        }, conversationId, intercomAppId));
+        return;
+      }
+
+      if (existing && creditDocument) {
+        const prior = await priorCreditMemoDocument(context, existing);
+        if (prior.live) {
+          debug('Credit memo already has a live Workday document; skipping', { conversationId, invoiceLabel });
+          await skipResend(prior.reason, prior.needsManualReview ? { needsManualReview: true } : {});
+          return;
+        }
+        // A canceled regular invoice is the old booking of this credit memo, which AP cancels so it can be re-entered as an
+        // adjustment; a canceled adjustment is AP's decision, so only a newer document brings it back.
+        const knownNewerFile = watermark != null && clusterFilesReceivedAt != null && clusterFilesReceivedAt > watermark;
+        if (existing.documentKind === 'credit_adjustment' && !knownNewerFile) {
+          await skipResend(
+            `Credit adjustment ${invoiceLabel} was canceled and no newer document for it arrived, so no replacement was created.`,
+            { canceledNotReplaced: true },
+          );
+          return;
+        }
+        replacedInvoice = existing;
+        debug('Registered credit memo document is canceled or gone; creating a new credit adjustment', { conversationId, replacedInvoice: invoiceLabel });
+      }
 
       // AP canceled (or deleted) the registered invoice. Only a newer document for this invoice means
       // the supplier re-sent it; anything else in the conversation must not bring it back.
@@ -2210,7 +2589,7 @@ async function processInvoiceCluster(
             formatCurrencyNotes(currencyDecision, appliedFallbacks.some(isCurrencyFallback)) +
             (listedFallbacks.length ? `\n\nFallback values applied: ${listedFallbacks.map(f => f.label).join('; ')}` : '');
         };
-        const updateSupplierWID = purchaseOrderSupplier?.workdayId ?? resolvedSupplierWID ?? registeredSupplierWID ?? targetSupplierWID;
+        const updateSupplierWID = supplierToSubmit(purchaseOrderSupplier, resolvedSupplierWID ?? registeredSupplierWID ?? targetSupplierWID);
         const updateCurrency = await decideCurrency(updateSupplierWID, true);
         const updateOutcome = await submitSupplierInvoiceUpdate(context, {
           invoiceWorkdayID: existing.workdayInvoiceWid,
@@ -2259,6 +2638,9 @@ async function processInvoiceCluster(
             workdayInvoiceWid: existing.workdayInvoiceWid,
             workdayInvoiceNumber: existing.workdayInvoiceNumber,
             lastProcessedReceivedAt: clusterReceivedAt ?? existing.lastProcessedReceivedAt,
+            bookedSupplierWid: updateOutcome.appliedFallbacks.some(isSupplierFallback)
+              ? ''
+              : isRealSupplier(updateSupplierWID) ? updateSupplierWID : existing.bookedSupplierWid ?? null,
           });
         } catch (error) {
           debug('Failed to update conversation invoice registry after update:', error);
@@ -2279,6 +2661,7 @@ async function processInvoiceCluster(
           invoiceWID: existing.workdayInvoiceWid,
           invoiceNumber: existing.workdayInvoiceNumber,
           ...submittedSlackAmountCheck(updateOutcome.appliedFallbacks),
+          ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement, { replaced: invoiceDateWasReplaced(updateOutcome.appliedFallbacks) }) } : {}),
           appliedFallbacks: updateOutcome.appliedFallbacks.filter(f => !isAmountCheck(f)).map(f => purchaseOrderLineFallbackLabel(f.label)),
           ...(updateOutcome.priorFailures?.length ? { priorFailures: updateOutcome.priorFailures } : {}),
           ...(updateRegistrySyncFailed ? { registrySync: 'failed' } : {}),
@@ -2288,10 +2671,44 @@ async function processInvoiceCluster(
       }
     }
 
+    // A credit adjustment AP canceled is replaced by another credit adjustment, even when this scan alone would not be
+    // detected as a credit memo; it is never replaced by a regular invoice.
+    const bookAsCredit = creditMemo.isCreditMemo || replacedInvoice?.documentKind === 'credit_adjustment';
+    const creditAdjustmentReasonId = process.env.WORKDAY_CREDIT_ADJUSTMENT_REASON_ID?.trim();
+    if (bookAsCredit && !creditAdjustmentReasonId) {
+      debug('Credit memo not booked: WORKDAY_CREDIT_ADJUSTMENT_REASON_ID is not configured');
+      await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+        ...sharedSlackDetails,
+        creditMemoManualEntry: {
+          reason: 'this document is a credit memo, which is entered as a Supplier Invoice Adjustment, and no adjustment reason is configured for the agent',
+        },
+      }, conversationId, intercomAppId));
+      return;
+    }
+    const creditOriginal = bookAsCredit
+      ? await resolveCreditMemoOriginal({
+        supplierWID: isRealSupplier(submitSupplierWID) ? submitSupplierWID : undefined,
+        texts: [
+          htmlToText(rawEmailContext?.adminConversationParts ?? ''),
+          rawEmailContext?.plainTextBody,
+          htmlToText(rawEmailContext?.conversationParts ?? ''),
+          result.supplier.extractedInformation?.memo,
+          ...finalLines.map((line) => line.description),
+        ],
+        apNotes: htmlToText(rawEmailContext?.adminConversationParts ?? ''),
+        ownNumbers: [extractedSuppliersInvoiceNumber, registryNumber, replacedInvoice?.workdayInvoiceNumber].filter((value): value is string => Boolean(value)),
+        lookup: (candidate, supplierWID) => lookupOriginalInvoice(context, { supplierWID, candidate }),
+      })
+      : undefined;
+    if (creditOriginal) debug('Credit memo original invoice', creditOriginal);
+
     const replacedInvoiceLabel = replacedInvoice
       ? replacedInvoice.workdayInvoiceNumber ?? replacedInvoice.workdayInvoiceWid
       : undefined;
-    const trackResends = Boolean(clusteringEnabled && conversationId && registryNumber);
+    // A plain per-file create is recorded too, so a later run that reads the same document as a credit finds it; the
+    // registry row never drives an update for it (a legacy document reads no existing row). A row that belongs to another
+    // supplier's document is left as it is.
+    const trackResends = registryActive && !(legacyPath && otherSupplierRow);
     const createCurrency = await decideCurrency(submitSupplierWID, false);
     const createOutcome = await submitNewSupplierInvoice(context, {
       supplierWID: submitSupplierWID,
@@ -2327,12 +2744,20 @@ async function processInvoiceCluster(
       ...(poClosedForInvoicing ? { omitPurchaseOrderLineReference: true } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
       ...(reimbursement ? { keepSupplier: true } : {}),
+      ...(bookAsCredit && creditAdjustmentReasonId ? {
+        creditAdjustment: {
+          reasonId: creditAdjustmentReasonId,
+          ...(creditOriginal?.status === 'linked' ? { original: creditOriginal.original } : {}),
+          ...(creditOriginal?.status === 'unlinked' ? { unlinkedReason: creditOriginal.reason } : {}),
+        },
+      } : {}),
     });
 
     const processingTime = Date.now() - startTime;
 
     run.workdayInvoiceWid = createOutcome.invoiceWID;
-    const snapshotSaved = createOutcome.invoiceWID
+    // Agent scoring reads supplier invoices; an adjustment has no snapshot to take.
+    const snapshotSaved = createOutcome.creditAdjustment ? true : createOutcome.invoiceWID
       ? await snapshotAgentWrite(context, {
         workdayInvoiceWid: createOutcome.invoiceWID,
         source: 'create',
@@ -2368,9 +2793,11 @@ async function processInvoiceCluster(
             conversationId,
             supplierInvoiceNumber: registryNumber,
             supplierWid: resolvedSupplierWID ?? null,
+            bookedSupplierWid: createOutcome.appliedFallbacks.some(isSupplierFallback) ? '' : bookedSupplierWID ?? '',
             workdayInvoiceWid: createOutcome.invoiceWID,
             workdayInvoiceNumber: createOutcome.invoiceNumber ?? null,
             lastProcessedReceivedAt: clusterReceivedAt ?? null,
+            ...(createOutcome.creditAdjustment ? { documentKind: 'credit_adjustment' as const } : {}),
           });
         } catch (error) {
           debug('Failed to record conversation invoice registry after create:', error);
@@ -2390,6 +2817,7 @@ async function processInvoiceCluster(
       },
       invoiceWID: createOutcome.invoiceWID,
       invoiceNumber: createOutcome.invoiceNumber,
+      ...(createOutcome.creditAdjustment ? { creditAdjustment: { line: creditAdjustmentSlackLine(createOutcome.creditAdjustment) } } : {}),
       ...(replacedInvoiceLabel ? { replacesCanceledInvoice: replacedInvoiceLabel } : {}),
       ...(assigneeEmail ? { assigneeEmail } : {}),
       ...(assigneeMatch ? {
@@ -2397,6 +2825,7 @@ async function processInvoiceCluster(
         ...(assigneeName ? { assigneeName } : {}),
       } : {}),
       ...submittedSlackAmountCheck(createOutcome.appliedFallbacks),
+      ...(reimbursement ? { reimbursement: reimbursementSlackLines(reimbursement, { replaced: invoiceDateWasReplaced(createOutcome.appliedFallbacks) }) } : {}),
       appliedFallbacks: createOutcome.appliedFallbacks.filter(f => !isAmountCheck(f)).map(f => purchaseOrderLineFallbackLabel(f.label)),
       ...(createOutcome.priorFailures?.length ? { priorFailures: createOutcome.priorFailures } : {}),
       ...(registrySyncFailed ? { registrySync: 'failed' } : {}),

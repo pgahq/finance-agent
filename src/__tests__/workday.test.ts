@@ -1,5 +1,5 @@
 import { debug } from '@pga/logger';
-import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceEditability, getSupplierInvoiceWithAttachments, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
+import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceAdjustmentStatus, getSupplierInvoiceEditability, getSupplierInvoiceSupplierWid, getSupplierInvoiceWithAttachments, lookupOriginalInvoice, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
 import { isWorkdayValidationError } from '../lib/invoice_validation_failures.js';
 import { normalizeSupplierInvoiceLineAmounts, resolveHeaderChargeAmounts } from '../lib/invoice_lines.js';
@@ -612,6 +612,163 @@ describe('Workday utilities', () => {
       const result = await getSupplierInvoiceWithAttachments(mockContext, mockWorkdayID);
 
       expect(result.invoice.Invoice_Number).toBeUndefined();
+    });
+  });
+
+  describe('credit memo original invoice and adjustment lookups (fictional)', () => {
+    const mockContext = {
+      workdayConfig: { domain: 'test.workday.com', tenant: 'test-tenant', clientId: 'id', clientSecret: 'secret', refreshToken: 'refresh' },
+    };
+    const supplierWid = 's'.repeat(32);
+    const invoiceWid = 'a'.repeat(32);
+    const wid = (value: string) => ({ ID: [{ $attributes: { type: 'WID' }, $value: value }] });
+
+    function mockWorkday(options: { wql?: unknown[]; invoicePages?: any[]; adjustment?: any; adjustmentError?: unknown; invoiceError?: unknown }) {
+      (global.fetch as jest.Mock).mockImplementation((url: unknown) => Promise.resolve({
+        ok: true,
+        json: jest.fn().mockResolvedValue(String(url).includes('/token')
+          ? { access_token: 'mock-access-token' }
+          : { total: (options.wql ?? []).length, data: options.wql ?? [] }),
+      }));
+      const pages = [...(options.invoicePages ?? [])];
+      const client = {
+        setSecurity: jest.fn(),
+        setEndpoint: jest.fn(),
+        Get_Supplier_Invoices: jest.fn((_request: any, callback: any) => (
+          options.invoiceError ? callback(options.invoiceError, null) : callback(null, pages.shift() ?? { Response_Data: {} })
+        )),
+        Get_Supplier_Invoice_Adjustments: jest.fn((_request: any, callback: any) => (
+          options.adjustmentError ? callback(options.adjustmentError, null) : callback(null, options.adjustment ?? { Response_Data: {} })
+        )),
+      };
+      require('strong-soap').soap.createClient.mockImplementation((_wsdl: any, _options: any, callback: any) => callback(null, client));
+      return client;
+    }
+    const invoiceEntry = (id: string, data: Record<string, unknown>) => ({
+      Supplier_Invoice_Reference: wid(id),
+      Supplier_Invoice_Data: [data],
+    });
+    const supplierInvoicePage = (entries: unknown[]) => ({ Response_Data: { Supplier_Invoice: entries }, Response_Results: { Total_Pages: 1 } });
+
+    it('finds a SUPIN of the same supplier and reads its numbers', async () => {
+      mockWorkday({
+        wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: false }],
+        invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210', Supplier_Reference: wid(supplierWid) })])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'found', original: { workdayId: invoiceWid, invoiceNumber: 'SUPIN-400001', suppliersInvoiceNumber: 'LNS-90210' } });
+    });
+
+    it('does not link a SUPIN that belongs to another supplier', async () => {
+      mockWorkday({
+        wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: false }],
+        invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Supplier_Reference: wid('o'.repeat(32)) })])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'other_supplier' });
+    });
+
+    it('does not link a SUPIN that is canceled or unknown', async () => {
+      mockWorkday({ wql: [{ workdayID: invoiceWid, invoiceNumber: 'SUPIN-400001', isCanceled: true }] });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'not_found' });
+      mockWorkday({ wql: [] });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: 'SUPIN-400001' } }))
+        .resolves.toEqual({ status: 'not_found' });
+    });
+
+    it('rejects a malformed SUPIN without querying Workday', async () => {
+      const client = mockWorkday({});
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supin', value: "SUPIN-1' OR 1=1" } }))
+        .resolves.toEqual({ status: 'not_found' });
+      expect(client.Get_Supplier_Invoices).not.toHaveBeenCalled();
+    });
+
+    it('matches a supplier invoice number among the supplier invoices, skipping canceled ones', async () => {
+      mockWorkday({
+        invoicePages: [supplierInvoicePage([
+          invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'lns-90210' }),
+          invoiceEntry('c'.repeat(32), { Invoice_Number: 'SUPIN-400005', Suppliers_Invoice_Number: 'LNS-90210', Invoice_Cancel_Reason_Reference: wid('r'.repeat(32)) }),
+          invoiceEntry('d'.repeat(32), { Invoice_Number: 'SUPIN-400006', Suppliers_Invoice_Number: 'LNS-11111' }),
+        ])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toMatchObject({ status: 'found', original: { workdayId: invoiceWid, invoiceNumber: 'SUPIN-400001' } });
+    });
+
+    it('does not link a supplier invoice number when the supplier has more pages than were searched', async () => {
+      mockWorkday({
+        invoicePages: Array.from({ length: 10 }, (_, index) => ({
+          Response_Data: { Supplier_Invoice: index === 0 ? [invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210' })] : [] },
+          Response_Results: { Total_Pages: 11 },
+        })),
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toEqual({ status: 'incomplete' });
+    });
+
+    it('calls a supplier invoice number ambiguous when two live invoices carry it', async () => {
+      mockWorkday({
+        invoicePages: [supplierInvoicePage([
+          invoiceEntry(invoiceWid, { Invoice_Number: 'SUPIN-400001', Suppliers_Invoice_Number: 'LNS-90210' }),
+          invoiceEntry('d'.repeat(32), { Invoice_Number: 'SUPIN-400006', Suppliers_Invoice_Number: 'LNS-90210' }),
+        ])],
+      });
+      await expect(lookupOriginalInvoice(mockContext, { supplierWID: supplierWid, candidate: { kind: 'supplier_number', value: 'LNS-90210' } }))
+        .resolves.toEqual({ status: 'ambiguous' });
+    });
+
+    it('reports a live adjustment with its number', async () => {
+      mockWorkday({ adjustment: { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010', Invoice_Document_Status_Reference: { ID: [{ $attributes: { type: 'Document_Status_ID' }, $value: 'DRAFT' }] } }] }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid))
+        .resolves.toMatchObject({ found: true, isCanceled: false, adjustmentNumber: 'SUPIN-400010' });
+    });
+
+    it('reports a canceled adjustment as canceled, and a missing one as not found', async () => {
+      mockWorkday({ adjustment: { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010', Invoice_Cancel_Reason_Reference: wid('r'.repeat(32)) }] }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toMatchObject({ found: true, isCanceled: true });
+      mockWorkday({});
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toEqual({ found: false, isCanceled: false });
+    });
+
+    it('treats a validation fault as not found but lets other Workday errors through', async () => {
+      mockWorkday({ adjustmentError: { Validation_Fault: { Validation_Error: [{ Message: 'Invalid ID value.', Detail_Message: 'Invalid ID value.', Xpath: '/x' }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).resolves.toEqual({ found: false, isCanceled: false });
+      mockWorkday({ adjustmentError: { Validation_Fault: { Validation_Error: [{ Message: 'The supplier is inactive.', Detail_Message: 'The supplier is inactive.', Xpath: '/x' }] } } });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toBeDefined();
+      mockWorkday({ adjustmentError: new Error('connection reset') });
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid)).rejects.toThrow('connection reset');
+    });
+
+    it('rejects with a summary that carries no request headers', async () => {
+      mockWorkday({ adjustmentError: Object.assign(new Error('socket hang up'), { request: { headers: { Authorization: 'Bearer secret-token-value' } } }) });
+      const failure = await getSupplierInvoiceAdjustmentStatus(mockContext, invoiceWid).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('socket hang up');
+      expect(JSON.stringify(failure) + String((failure as Error).stack)).not.toContain('secret-token-value');
+    });
+
+    describe('getSupplierInvoiceSupplierWid', () => {
+      it('reads the supplier the invoice is booked on', async () => {
+        mockWorkday({ invoicePages: [supplierInvoicePage([invoiceEntry(invoiceWid, { Supplier_Reference: wid(supplierWid) })])] });
+        await expect(getSupplierInvoiceSupplierWid(mockContext, invoiceWid)).resolves.toBe(supplierWid);
+      });
+
+      it('never logs the request headers of a failed read', async () => {
+        const { debug } = require('@pga/logger');
+        debug.mockClear();
+        mockWorkday({ invoiceError: Object.assign(new Error('socket hang up'), { request: { headers: { Authorization: 'Bearer secret-token-value' } } }) });
+
+        await expect(getSupplierInvoiceSupplierWid(mockContext, invoiceWid)).rejects.toThrow();
+
+        const logged = JSON.stringify(debug.mock.calls);
+        expect(logged).toContain('socket hang up');
+        expect(logged).not.toContain('secret-token-value');
+      });
+    });
+
+    it('rejects a malformed adjustment id', async () => {
+      await expect(getSupplierInvoiceAdjustmentStatus(mockContext, 'not-a-wid')).rejects.toThrow('Invalid adjustment Workday ID');
     });
   });
 
@@ -5767,6 +5924,498 @@ describe('Workday utilities', () => {
 
       return mockClient;
     };
+
+    describe('credit memo booked as a Supplier Invoice Adjustment (fictional)', () => {
+      const original = { workdayId: 'a'.repeat(32), invoiceNumber: 'SUPIN-400001', suppliersInvoiceNumber: 'LNS-90210' };
+      const creditLines = [{ lineOrder: 1, description: 'Credit for overbilled circuit', quantity: 1, unitCost: -1250, extendedAmount: -1250 }];
+      const newInvoiceResponse = { Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] } };
+      const adjustmentResponse = { Supplier_Invoice_Adjustment_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-adjustment-wid' }] } };
+      const readBack = { Response_Data: { Supplier_Invoice_Adjustment: [{ Supplier_Invoice_Adjustment_Data: [{ Invoice_Number: 'SUPIN-400010' }] }] } };
+      const rejectedOriginal = {
+        Validation_Fault: {
+          Validation_Error: [{
+            Message: 'The original invoice must have the same company as the adjustment.',
+            Detail_Message: 'The original invoice must have the same company as the adjustment.',
+            Xpath: '/wd:Submit_Supplier_Invoice_Adjustment_Request[1]/wd:Supplier_Invoice_Adjustment_Data[1]/wd:Original_Invoice_Reference[1]',
+          }],
+        },
+      };
+      const adjustmentClient = () => {
+        const mockClient = mockSoapClient() as ReturnType<typeof mockSoapClient> & Record<string, jest.Mock>;
+        mockClient.Submit_Supplier_Invoice_Adjustment = jest.fn();
+        mockClient.Get_Supplier_Invoice_Adjustments = jest.fn((_request: any, callback: any) => callback(null, readBack));
+        return mockClient;
+      };
+      const dataOf = (request: any) => request.Submit_Supplier_Invoice_Adjustment_Request.Supplier_Invoice_Adjustment_Data;
+
+      const bookCredit = (overrides: Partial<Parameters<typeof submitNewSupplierInvoice>[1]> = {}) => submitNewSupplierInvoiceForTest({
+        finalLines: creditLines as any,
+        extractedAmountDue: '-$1,250.00',
+        suppliersInvoiceNumber: 'CM-20417',
+        invoiceDate: '2026-11-17',
+        creditAdjustment: { reasonId: 'Credit_Memo', original },
+        ...overrides,
+      });
+
+      it('sends a draft adjustment with positive credit amounts, the reason, and the original invoice', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+        const buildNotes = jest.fn().mockReturnValue('Base notes');
+
+        const result = await bookCredit({ buildNotes });
+
+        expect(result).toMatchObject({ success: true, invoiceWID: 'new-adjustment-wid', invoiceNumber: 'SUPIN-400010', creditAdjustment: { original } });
+        expect(result.message).toContain('credit adjustment SUPIN-400010');
+        expect(mockClient.Submit_Supplier_Invoice).not.toHaveBeenCalled();
+        expect(captured).toHaveLength(1);
+        expect(captured[0].Submit_Supplier_Invoice_Request).toBeUndefined();
+        const data = dataOf(captured[0]);
+        expect(data).toMatchObject({
+          Submit: false,
+          Increase_Liability: false,
+          Control_Total_Amount: 1250,
+          Suppliers_Invoice_Number: 'CM-20417',
+          Adjustment_Reason_Reference: { ID: [{ $attributes: { type: 'Adjustment_Reason_ID' }, $value: 'Credit_Memo' }] },
+          Original_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: original.workdayId }] },
+        });
+        expect(data.Adjustment_Date).toBeDefined();
+        expect(data.Control_Amount_Total).toBeUndefined();
+        expect(data.Invoice_Date).toBeUndefined();
+        expect(data.Memo).toBeUndefined();
+        const lines = ([] as any[]).concat(data.Invoice_Line_Replacement_Data);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatchObject({ Quantity: 0, Unit_Cost: 0, Extended_Amount: 1250 });
+        expect(lines[0].Purchase_Order_Line_Reference).toBeUndefined();
+        expect(JSON.stringify(data)).toContain('Adjusts SUPIN-400001 (supplier invoice number LNS-90210).');
+      });
+
+      it('sends the extended amount of a credit printed as quantity times price with no line total', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+
+        await bookCredit({
+          finalLines: [{ lineOrder: 1, description: 'Credit for two seats', quantity: 2, unitCost: 25 }] as any,
+          extractedAmountDue: '$50.00',
+          creditAdjustment: { reasonId: 'Credit_Memo' },
+        });
+
+        const lines = ([] as any[]).concat(dataOf(captured[0]).Invoice_Line_Replacement_Data);
+        expect(lines[0]).toMatchObject({ Extended_Amount: 50 });
+        expect(dataOf(captured[0]).Control_Total_Amount).toBe(50);
+      });
+
+      it('only sends top-level fields the adjustment type in the bundled WSDL defines', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+        await bookCredit({ memo: 'Memo text', dueDate: '2026-12-17', extractedTaxAmount: '$0.00' });
+
+        const wsdl = require('fs').readFileSync(`${__dirname}/../soap/Resource_Management.wsdl`, 'utf8') as string;
+        const start = wsdl.search(/complexType name="Supplier_Invoice_Adjustment_DataType"/);
+        const body = wsdl.slice(start, wsdl.indexOf('complexType>', start));
+        const defined = new Set([...body.matchAll(/element[^>]*?name="([^"]+)"/g)].map(match => match[1]));
+        expect(defined.has('Original_Invoice_Reference')).toBe(true);
+        const sent = Object.keys(dataOf(captured[0]));
+        expect(sent.filter(key => !defined.has(key))).toEqual([]);
+      });
+
+      it('books the credit unlinked and says why when no original was linked', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, adjustmentResponse);
+        });
+
+        const result = await bookCredit({ creditAdjustment: { reasonId: 'Credit_Memo', unlinkedReason: 'the credit memo and the conversation do not name an original invoice' } });
+
+        expect(result.creditAdjustment).toEqual({ unlinkedReason: 'the credit memo and the conversation do not name an original invoice' });
+        const data = dataOf(captured[0]);
+        expect(data.Original_Invoice_Reference).toBeUndefined();
+        expect(JSON.stringify(data)).toContain('No original invoice was linked: the credit memo and the conversation do not name an original invoice.');
+      });
+
+      it('retries once unlinked when Workday rejects the original invoice reference', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice_Adjustment
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(rejectedOriginal, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, adjustmentResponse);
+          });
+
+        const result = await bookCredit();
+
+        expect(result.success).toBe(true);
+        expect(captured).toHaveLength(2);
+        expect(dataOf(captured[0]).Original_Invoice_Reference).toBeDefined();
+        expect(dataOf(captured[1]).Original_Invoice_Reference).toBeUndefined();
+        expect(JSON.stringify(dataOf(captured[1]))).toContain('No original invoice was linked: Workday rejected the link to SUPIN-400001');
+        expect(result.creditAdjustment?.original).toBeUndefined();
+        expect(result.creditAdjustment?.unlinkedReason).toContain('Workday rejected the link to SUPIN-400001');
+      });
+
+      it('does not retry unlinked on an unrelated Workday rejection', async () => {
+        const mockClient = adjustmentClient();
+        mockClient.Submit_Supplier_Invoice_Adjustment.mockImplementation((_request: any, callback: any) => callback({
+          Validation_Fault: { Validation_Error: [{ Message: 'The adjustment reason is not valid.', Detail_Message: 'The adjustment reason is not valid.', Xpath: '/wd:Adjustment_Reason_Reference' }] },
+        }, null));
+
+        await expect(bookCredit()).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice_Adjustment).toHaveBeenCalledTimes(1);
+      });
+
+      it('leaves an ordinary invoice on Submit_Supplier_Invoice with no adjustment fields', async () => {
+        const mockClient = adjustmentClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+          captured.push(request);
+          callback(null, newInvoiceResponse);
+        });
+
+        await submitNewSupplierInvoiceForTest({ extractedAmountDue: '$100.00' });
+
+        expect(mockClient.Submit_Supplier_Invoice_Adjustment).not.toHaveBeenCalled();
+        const data = captured[0].Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+        expect(data.Increase_Liability).toBeUndefined();
+        expect(data.Adjustment_Reason_Reference).toBeUndefined();
+        expect(data.Control_Amount_Total).toBe(100);
+      });
+    });
+
+    describe('an event worktag Workday does not recognise', () => {
+      const EVENT_TEXT = '2026 Spring Demo Summit';
+      const newInvoiceResponse = { Supplier_Invoice_Reference: { ID: [{ $attributes: { type: 'WID' }, $value: 'new-invoice-wid' }] } };
+      const invalidIdFault = (value: string) => ({
+        Validation_Fault: {
+          Validation_Error: [{
+            Message: `Invalid ID value. '${value}' is not a valid ID value for type = 'Organization_Reference_ID'`,
+            Detail_Message: `Invalid ID value. '${value}' is not a valid ID value for type = 'Organization_Reference_ID'`,
+            Xpath: '/wd:Submit_Supplier_Invoice_Request[1]/wd:Supplier_Invoice_Data[1]/wd:Invoice_Line_Replacement_Data[1]/wd:Worktags_Reference[3]',
+          }],
+        },
+      });
+      const eventLines = [{
+        lineOrder: 1,
+        description: 'Staging',
+        quantity: 1,
+        unitCost: 100,
+        costCenterId: 'CC-Fictional',
+        eventId: EVENT_TEXT,
+      }];
+
+      it('retries once without the event, keeps the rest of the coding, and reports the omission', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockClear();
+
+        const result = await submitNewSupplierInvoiceForTest({ finalLines: eventLines as any });
+
+        expect(result.success).toBe(true);
+        expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+        expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
+        expect(JSON.stringify(captured[0])).toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+        expect(captured[1].Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Submit).toBe(false);
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ field: 'worktag:event', label: 'omitted Event worktag' }),
+        ]));
+      });
+
+      it('does not drop the event when the rejected ID has the event text but another type', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          const fault = invalidIdFault(EVENT_TEXT);
+          const fundFault = `Invalid ID value. '${EVENT_TEXT}' is not a valid ID value for type = 'Fund_ID'`;
+          fault.Validation_Fault.Validation_Error[0].Message = fundFault;
+          fault.Validation_Fault.Validation_Error[0].Detail_Message = fundFault;
+          callback(fault, null);
+        });
+
+        await expect(submitNewSupplierInvoiceForTest({ finalLines: eventLines as any })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes(EVENT_TEXT))).toBe(true);
+      });
+
+      it('removes the rejected event from PO pass-through and split worktags on the retry', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const poEvent = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-po-event' }, { $attributes: { type: 'Organization_Reference_ID' }, $value: EVENT_TEXT }] };
+        const poCostCenter = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-po-cc' }, { $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{
+            ...eventLines[0],
+            eventId: EVENT_TEXT,
+            poPassthroughWorktagsReference: [poCostCenter, poEvent],
+            supplierInvoiceSplitLineData: [
+              { extendedAmount: 60, worktagReference: [poCostCenter, poEvent] },
+              { extendedAmount: 40, worktagReference: [poCostCenter] },
+            ],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[0])).toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-po-event');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('keeps a valid event on lines Workday did not reject', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault(EVENT_TEXT), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [eventLines[0], { ...eventLines[0], lineOrder: 2, eventId: 'EVENT-Fictional_Valid' }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('EVENT-Fictional_Valid');
+        expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ field: 'worktag:event', label: 'omitted Event worktag', values: [EVENT_TEXT] }),
+        ]));
+      });
+
+      it('retries without a split event that Workday rejects by WID', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        const message = "Invalid ID value. 'wid-fictional-split-event' is not a valid ID value for type = 'WID'";
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: message, Detail_Message: message, Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const splitEvent = { ID: [
+          { $attributes: { type: 'WID' }, $value: 'wid-fictional-split-event' },
+          { $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' },
+        ] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-split-event', 'event' as const], ['event-fictional_split', 'event' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, splitEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-split-event');
+        expect(JSON.stringify(captured[1])).not.toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('does not treat an unprefixed line of business known from the cache as an event', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('Building Services'), null);
+        });
+        const lob = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'Building Services' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['building services', 'lob' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [lob] }],
+          }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('Building Services'))).toBe(true);
+      });
+
+      it('does not take a fault that names an uncached venue for an event', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('VENU-Corporate'), null);
+        });
+        const venue = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'VENU-Corporate' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          finalLines: [{ lineOrder: 1, description: 'Staging', quantity: 1, unitCost: 100, poPassthroughWorktagsReference: [venue] }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('VENU-Corporate'))).toBe(true);
+      });
+
+      it('leaves an uncached pass-through organization tag alone when no rejected event is named', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: 'Event is not valid for this invoice', Detail_Message: 'Event is not valid for this invoice', Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockResolvedValueOnce({ retryField: 'worktag:event', reason: 'test event classification' });
+        const venue = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'VENUE-Fictional_Arena' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          finalLines: [{ ...eventLines[0], poPassthroughWorktagsReference: [venue] }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain(EVENT_TEXT);
+        expect(JSON.stringify(captured[1])).toContain('VENUE-Fictional_Arena');
+      });
+
+      it('recognizes a split event the cache knows only by WID', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        const message = "Invalid ID value. 'wid-fictional-cached-event' is not a valid ID value for type = 'WID'";
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback({ Validation_Fault: { Validation_Error: [{ Message: message, Detail_Message: message, Xpath: '/x' }] } }, null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const widOnlyEvent = { ID: [{ $attributes: { type: 'WID' }, $value: 'wid-fictional-cached-event' }] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-cached-event', 'event' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, widOnlyEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-cached-event');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('retries without an event that only a PO split carries when the cache knows its WID', async () => {
+        const mockClient = mockSoapClient();
+        const captured: any[] = [];
+        mockClient.Submit_Supplier_Invoice
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(invalidIdFault('EVENT-Fictional_Split'), null);
+          })
+          .mockImplementationOnce((request: any, callback: any) => {
+            captured.push(request);
+            callback(null, newInvoiceResponse);
+          });
+        const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+        classifyWorkdayValidationField.mockClear();
+        const splitEvent = { ID: [
+          { $attributes: { type: 'WID' }, $value: 'wid-fictional-split-event' },
+          { $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' },
+        ] };
+        const splitCostCenter = { ID: [{ $attributes: { type: 'Cost_Center_Reference_ID' }, $value: 'CC-Fictional' }] };
+
+        const result = await submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map([['wid-fictional-split-event', 'event' as const]]),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitCostCenter, splitEvent] }],
+          }] as any,
+        });
+
+        expect(result.success).toBe(true);
+        expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
+        expect(JSON.stringify(captured[0])).toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).not.toContain('EVENT-Fictional_Split');
+        expect(JSON.stringify(captured[1])).not.toContain('wid-fictional-split-event');
+        expect(JSON.stringify(captured[1])).toContain('CC-Fictional');
+      });
+
+      it('leaves a split event that carries only a reference ID, unknown to the cache, to the existing fault handling', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('EVENT-Fictional_Split'), null);
+        });
+        const splitEvent = { ID: [{ $attributes: { type: 'Organization_Reference_ID' }, $value: 'EVENT-Fictional_Split' }] };
+
+        await expect(submitNewSupplierInvoiceForTest({
+          resolveOrgWorktagKinds: async () => new Map(),
+          finalLines: [{
+            lineOrder: 1,
+            description: 'Staging',
+            quantity: 1,
+            unitCost: 100,
+            supplierInvoiceSplitLineData: [{ extendedAmount: 100, worktagReference: [splitEvent] }],
+          }] as any,
+        })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes('EVENT-Fictional_Split'))).toBe(true);
+      });
+
+      it('does not drop the event for an invalid ID value that names a different value', async () => {
+        const mockClient = mockSoapClient();
+        mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+          callback(invalidIdFault('Some Other Value'), null);
+        });
+
+        await expect(submitNewSupplierInvoiceForTest({ finalLines: eventLines as any })).rejects.toBeDefined();
+        expect(mockClient.Submit_Supplier_Invoice.mock.calls.every(([request]: any[]) => JSON.stringify(request).includes(EVENT_TEXT))).toBe(true);
+      });
+    });
 
     describe('PO-414088 amount-only surcharge on a quantity-based PO line', () => {
       const PO_LINE = 'ITEM_ORDER_LINE-3-28584';

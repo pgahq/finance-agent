@@ -44,9 +44,11 @@ const packet = (payeeName: string | null): ReimbursementPacket => ({
   emailAmount: null,
   emailAmountIsCap: null,
   formDate: '11/02/2026',
+  eventDatesText: null,
   expenseKind: 'hotel',
   purpose: 'Sample Marathon Team',
   formCoding: null,
+  formFileName: null,
   evidence: ['Amount to Pay $1,000.00'],
 });
 

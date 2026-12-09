@@ -1,6 +1,7 @@
 import { debug } from '@pga/logger';
 import { CODING_FIELDS, CODING_FIELD_LABELS, type CodingField, type CodingReferenceDetection, type CodingReferenceRequest } from './coding_reference_text.js';
 import type { DatabaseConnection } from './database.js';
+import { OMITTED_EVENT_FALLBACK_LABEL } from './event_worktag.js';
 import { escapeWqlLiteral } from './invoice_scores.js';
 import type { EmailWorktags, FinalInvoiceLine } from './invoice_lines.js';
 import {
@@ -418,7 +419,7 @@ export function formatCodingReferenceNotes(
       const labels = new Set(appliedFallbacks.map((fallback) => fallback.label));
       const dropped: CodingField[] = [];
       if (labels.has('omitted Line of Business worktag')) dropped.push('lineOfBusiness');
-      if (labels.has('omitted Event worktag')) dropped.push('event');
+      if (labels.has(OMITTED_EVENT_FALLBACK_LABEL)) dropped.push('event');
       const copied = outcome.copied.filter((field) => !dropped.includes(field));
       const changedByRetry = appliedFallbacks.some((fallback) => fallback.field === 'duplicateWorktags' || fallback.field === 'poPassthroughWorktags');
       const parts = [

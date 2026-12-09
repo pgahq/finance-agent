@@ -4,7 +4,7 @@ Facts about this repository that tools and contributors can rely on.
 
 ## Every invoice is created as a Workday draft
 
-This agent never submits an invoice for approval or payment. `buildSubmitInvoiceData` in `src/lib/workday.ts` always sends `Submit: false`, and it is the only place the `Submit` flag is set. `Submit_Supplier_Invoice` is the only Workday write, and the first attempt and every repair retry build their payload through `buildSubmitInvoiceData`. Each invoice lands in Workday as a draft.
+This agent never submits an invoice for approval or payment. `buildSubmitInvoiceData` in `src/lib/workday.ts` always sends `Submit: false`, and it is the only place the `Submit` flag is set. `Submit_Supplier_Invoice` and `Submit_Supplier_Invoice_Adjustment` are the only Workday writes, and the first attempt and every repair retry of both build their payload through `buildSubmitInvoiceData` (the adjustment payload is that same data, renamed field by field in `toSupplierInvoiceAdjustmentData`, so it carries the same `Submit: false`). Each invoice and each credit adjustment lands in Workday as a draft.
 
 A change that sets `Submit: true` or adds another submit path changes this and should be called out in its PR.
 
@@ -18,6 +18,10 @@ AP's review is a backstop, not a substitute for checks in the code. Do not rely 
 ### Reimbursement packets and the default supplier
 
 A reimbursement packet is invoiced to the payee the form names, for the form's Amount to Pay, and never to the supplier on a folio or receipt. When the payee or the approved amount cannot be picked confidently, no invoice is created and the run posts a manual-entry message to Slack. `submitNewSupplierInvoice` takes `keepSupplier` for these invoices, which disables the repair retry on the default supplier (`WORKDAY_DEFAULT_SUPPLIER_WID`) so a payment to a person is never moved to a generic supplier. Details are in `integrations-and-external-contracts` ("Expense reimbursement packets").
+
+### Credit memos are booked as Supplier Invoice Adjustments
+
+A credit memo is never booked as a regular supplier invoice with a negative total (AP direction: "Credits should be an adjustment against the original. If it is not listed, it should still be a credit adjustment."). `detectCreditMemo` in `src/lib/credit_memo.ts` recognizes one from its title, or from a negative amount due whose lines agree; an ordinary invoice with a stray minus or a discount line stays an invoice. A credit memo goes to `Submit_Supplier_Invoice_Adjustment` with `Increase_Liability: false`, positive amounts, and the reason in `WORKDAY_CREDIT_ADJUSTMENT_REASON_ID`; with no reason configured nothing is written and the run posts a manual-entry message to Slack. The original invoice is linked only when the credit memo or the Intercom notes name it and exactly one live invoice of the same supplier matches; otherwise the adjustment is created unlinked and the Workday note and the Slack line say so. Details are in `integrations-and-external-contracts` ("Credit memos").
 
 ## Where the rules live
 

@@ -36,6 +36,8 @@ export interface GridFormOptions {
   date: string;
   columns: string[];
   lines: GridLine[];
+  /** Printed after the business purpose, the way the template shows the event ("NOVEMBER 3-6, 2026 - SAMPLE RESORT, LAS VEGAS, NV"). */
+  eventDates?: string;
   /** Draw the form sideways on a portrait page, the way a scanned landscape form arrives. */
   rotated?: boolean;
   /** Shade the header and totals rows, the way a photocopied form does. */
@@ -108,7 +110,7 @@ function drawGridForm(doc: PDFKit.PDFDocument, form: GridFormOptions): void {
 
   doc.font('Helvetica-Bold').fontSize(15).fillColor('black').text(form.title, left, 24);
   doc.font('Helvetica').fontSize(9).text(`PAYEE NAME: ${form.payee}`, left, 52);
-  doc.text('BUSINESS PURPOSE: Sample Association Annual Meeting', left, 66);
+  doc.text(`BUSINESS PURPOSE: Sample Association Annual Meeting${form.eventDates ? ` ${form.eventDates}` : ''}`, left, 66);
 
   let y = 92;
   shade(left, y, width - left * 2, rowHeight * 2);

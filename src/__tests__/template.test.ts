@@ -26,6 +26,12 @@ describe('SAM template', () => {
     expect(circleci.match(/BANKING_INFO_TAG_REF_ID:\s*Supplier_Bank_Information/g)).toHaveLength(2);
   });
 
+  it('wires the credit adjustment reason from a per-environment parameter that defaults to off', () => {
+    expect(globals).toMatch(/WORKDAY_CREDIT_ADJUSTMENT_REASON_ID:\s*!Ref CreditAdjustmentReasonId/);
+    expect(globals).toMatch(/CreditAdjustmentReasonId:[\s\S]*?Default: ""/);
+    expect(circleci).toMatch(/CreditAdjustmentReasonId=\$\{CREDIT_ADJUSTMENT_REASON_ID:-\}/);
+  });
+
   it('wires INTERCOM_APP_ID from the IntercomAppId parameter', () => {
     expect(globals).toMatch(/IntercomAppId:/);
     expect(globals).toMatch(/INTERCOM_APP_ID:\s*!Ref IntercomAppId/);

@@ -35,6 +35,10 @@ After each agent write the processor reads the invoice back and stores
 | `enrich_baseline` | `EnrichInvoiceProcessor` before the update | The invoice as OCR left it. Not an agent write. |
 | `enrich` | `EnrichInvoiceProcessor` after the update | The notes-only `annotateSupplierInvoice` path takes no snapshot. |
 
+A credit memo booked as a Supplier Invoice Adjustment takes no snapshot:
+`extractScoredFields` and the scorer read supplier invoices, and an adjustment
+is a different Workday object, so credit adjustments are not scored.
+
 A snapshot never fails the invoice: the helpers return false and the Slack
 message gains `snapshotSync: failed`; an invoice with no agent-write snapshot is
 simply not scored. `write_seq` is the next number per invoice, and an insert

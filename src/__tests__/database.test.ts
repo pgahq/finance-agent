@@ -163,10 +163,13 @@ describe('Database Library', () => {
 
       expect(connection).toBeDefined();
       expect(connection.query).toBeDefined();
-      expect(mockConnect).toHaveBeenCalledTimes(1);
-      expect(mockRelease).toHaveBeenCalledTimes(1);
+      // One connection for the schema, then one per lookup index (each repaired under its own lock).
+      expect(mockConnect).toHaveBeenCalledTimes(4);
+      expect(mockRelease).toHaveBeenCalledTimes(4);
       const initSql = mockQuery.mock.calls.map(([sql]) => String(sql));
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_supplier_invoices'))).toBe(true);
+      expect(initSql.some((sql) => sql.includes('ALTER TABLE conversation_supplier_invoices ADD COLUMN IF NOT EXISTS document_kind'))).toBe(true);
+      expect(initSql.some((sql) => sql.includes('ALTER TABLE conversation_supplier_invoices ADD COLUMN IF NOT EXISTS booked_supplier_wid'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_invoice_claims'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS invoice_cluster_plans'))).toBe(true);
       expect(initSql.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS conversation_generated_invoice_numbers'))).toBe(true);
