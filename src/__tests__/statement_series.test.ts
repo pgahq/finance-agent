@@ -290,6 +290,29 @@ describe('lookupDoublePaymentLeads', () => {
   });
 });
 
+describe('statements dated in the same month', () => {
+  it('are refused because their generated invoice numbers would collide', () => {
+    const result = planStatementSeries([
+      figures({ statementDate: '2026-10-05', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, newChargesCents: 5_000, balanceDueCents: 15_000 }),
+    ]);
+
+    expect(result.ok).toBe(false);
+    expect((result as { reason: string }).reason).toContain('same month');
+  });
+});
+
+describe('a final statement that pays the account in full', () => {
+  it('marks both statements settled when the printed balance is zero', () => {
+    const { statements } = plan([
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, payments: [{ label: 'Payment', date: '2026-10-05', amountCents: 10_000 }], newChargesCents: 0, balanceDueCents: 0 }),
+    ]);
+
+    expect(statements.map((statement) => statement.owedCents)).toEqual([0, 0]);
+  });
+});
+
 describe('selectSeriesBudgets', () => {
   const series = contextFor([september, october], 0);
   const budgets = [
@@ -429,10 +452,69 @@ describe('selectSeriesBudgets', () => {
     expect(selection.review).toBeDefined();
   });
 
-  it('leaves percentage budgets to the usual checks', () => {
+  it('never applies percentage or amount-less splits to one statement of several', () => {
+    const percent = [{ label: 'A', amount: null, sourceHeading: 'September' }, { label: 'B', amount: null, sourceHeading: 'September' }];
+
+    for (const index of [0, 1]) {
+      const selection = selectSeriesBudgets(percent, contextFor([september, october], index), []);
+      expect(selection.splits).toEqual([]);
+      expect(selection.review).toBeDefined();
+    }
+  });
+
+  it('leaves percentage splits to the usual checks when only one statement is billed', () => {
+    const settled = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, payments: [{ label: 'Payment', date: null, amountCents: 10_000 }], newChargesCents: 5_000, balanceDueCents: 5_000 }),
+    ];
     const percent = [{ label: 'A', amount: null, sourceHeading: null }, { label: 'B', amount: null, sourceHeading: null }];
 
-    expect(selectSeriesBudgets(percent, series, []).splits).toBe(percent);
+    expect(selectSeriesBudgets(percent, contextFor(settled, 1), []).splits).toBe(percent);
+  });
+
+  it('does not hand a lone budget headed to another statement to this statement', () => {
+    const lone = [{ label: 'A', amount: '$6,000.00', sourceHeading: 'September' }];
+
+    for (const index of [0, 1]) {
+      expect(selectSeriesBudgets(lone, contextFor([september, october], index), []).splits).toEqual([]);
+    }
+  });
+
+  it('gives a budget headed to a statement that is not billed to nobody', () => {
+    const settled = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, payments: [{ label: 'Payment', date: null, amountCents: 10_000 }], newChargesCents: 5_000, balanceDueCents: 5_000 }),
+    ];
+    const headed = [
+      { label: 'A', amount: '$100.00', sourceHeading: 'September' },
+      { label: 'B', amount: '$50.00', sourceHeading: 'October' },
+    ];
+
+    expect(selectSeriesBudgets(headed, contextFor(settled, 1), []).splits).toEqual([]);
+  });
+
+  it('never lets two workers take the same budget when only one of them can explain its shortfall', () => {
+    const hundreds = [
+      figures({ statementDate: '2026-09-25', balanceDueCents: 10_000 }),
+      figures({ statementDate: '2026-10-25', previousBalanceCents: 10_000, newChargesCents: 10_000, balanceDueCents: 20_000 }),
+    ];
+    const ninetyAndSeventy = [
+      { label: 'A', amount: '$90.00', sourceHeading: null },
+      { label: 'B', amount: '$70.00', sourceHeading: null },
+    ];
+    const hundredAndNinety = [
+      { label: 'A', amount: '$100.00', sourceHeading: null },
+      { label: 'B', amount: '$90.00', sourceHeading: null },
+    ];
+
+    for (const index of [0, 1]) {
+      expect(selectSeriesBudgets(ninetyAndSeventy, contextFor(hundreds, index), [1_000]).splits).toEqual([]);
+    }
+    const earlier = selectSeriesBudgets(hundredAndNinety, contextFor(hundreds, 0), [1_000]);
+    const later = selectSeriesBudgets(hundredAndNinety, contextFor(hundreds, 1), [1_000]);
+    expect(earlier.splits.map((split) => split.label)).toEqual(['A']);
+    expect(later.splits.map((split) => split.label)).toEqual(['B']);
+    expect(later.uncodedResidualCents).toBe(1_000);
   });
 });
 
@@ -495,6 +577,20 @@ describe('readStatementSeries', () => {
 
     expect(outcome.status).toBe('failed');
     expect((outcome as { reason: string }).reason).toContain('could not be read reliably');
+  });
+
+  it('accepts a printed zero balance but not a credit balance', async () => {
+    const zero = read();
+    zero.statements[1].balanceDue = '0.00' as never;
+    mockGetAiResponse.mockResolvedValue(zero as never);
+    expect((await readStatementSeries(documents)).status).toBe('agreed');
+
+    const credit = read();
+    credit.statements[1].balanceDue = '-5.00' as never;
+    mockGetAiResponse.mockResolvedValue(credit as never);
+    const outcome = await readStatementSeries(documents);
+    expect(outcome.status).toBe('failed');
+    expect((outcome as { reason: string }).reason).toContain('balance due of oct.pdf could not be read');
   });
 
   it('fails closed when a balance due cannot be read', async () => {

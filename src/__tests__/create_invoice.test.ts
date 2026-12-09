@@ -208,6 +208,7 @@ jest.mock('../lib/conversation_invoices.js', () => ({
   findGeneratedHoldersOfDocuments: jest.fn().mockResolvedValue([]),
   findLikelyDuplicatesOfGeneratedNumber: jest.fn().mockResolvedValue([]),
   findGeneratedNumberHoldersAcrossConversations: jest.fn().mockResolvedValue([]),
+  findGeneratedInvoicesByBaseNumber: jest.fn().mockResolvedValue([]),
   releaseGeneratedInvoiceNumber: jest.fn().mockResolvedValue(undefined),
   generatedNumberAmountKey: jest.requireActual('../lib/conversation_invoices.js').generatedNumberAmountKey,
 }));
@@ -7932,8 +7933,46 @@ describe('create_invoice', () => {
       );
     });
 
+    it('writes nothing for a corrected copy of a statement whose earlier copy has a live draft, and shows AP that draft', async () => {
+      const { processor, workday, slack, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-old-draft' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
+
+      await processor(seriesRequest);
+
+      expect(registry.findGeneratedInvoicesByBaseNumber).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ conversationId: '1234567890', numbers: ['40417SEP26'], excludeDocumentHash: expect.any(String) }));
+      expect(registry.reserveGeneratedInvoiceNumber).not.toHaveBeenCalled();
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(slack.notifyResult).toHaveBeenCalledWith(
+        'create_invoice',
+        'success',
+        expect.any(Number),
+        expect.objectContaining({ skipped: true, skipReason: expect.stringContaining('This copy bills $20,000.00') })
+      );
+    });
+
+    it('books the statement when the draft an earlier copy created is no longer live', async () => {
+      const { processor, workday, registry } = arrange([september, october]);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: '', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-old-draft' }]);
+      workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: false, status: 'Canceled', isCanceled: true });
+
+      await processor(seriesRequest);
+
+      expect(workday.submitNewSupplierInvoice).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes nothing when the invoice read finds a number the grouping did not see', async () => {
+      const { processor, workday, invoiceEnrichment } = arrange([september, october]);
+      invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: 'INV-9', extractedAmountDue: '$80,000.00' });
+
+      await processor(seriesRequest).catch(() => undefined);
+
+      expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
+      expect(workday.submitSupplierInvoiceUpdate).not.toHaveBeenCalled();
+    });
+
     it('writes nothing for a series job that reaches a worker with clustering off, instead of billing each backup statement', async () => {
-      const { processor, workday, slack, loadEnv, statementSeries, invoiceEnrichment } = arrange([september, october]);
+      const { processor, workday, slack, loadEnv, statementSeries, invoiceEnrichment, plans } = arrange([september, october]);
       const actual = jest.requireActual('../lib/statement_series.js');
       const context = actual.statementSeriesContext(actual.planStatementSeries([september, october]), 1);
       loadEnv.mockResolvedValue({ INVOICE_ATTACHMENT_CLUSTERING_ENABLED: 'false' });
@@ -7945,6 +7984,7 @@ describe('create_invoice', () => {
       expect(workday.submitNewSupplierInvoice).not.toHaveBeenCalled();
       expect(invoiceEnrichment.enrichInvoiceFromAttachments).not.toHaveBeenCalled();
       expect(statementSeries.readStatementSeries).not.toHaveBeenCalled();
+      expect(plans.markInvoiceClusterUndispatched).toHaveBeenCalledWith(expect.anything(), 'plan-1', 1);
       expect(slack.notifyResult).toHaveBeenCalledWith(
         'create_invoice',
         'error',
@@ -7964,7 +8004,8 @@ describe('create_invoice', () => {
         balanceDueCents: 2_500_000,
       })]);
       invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, extractedSuppliersInvoiceNumber: null, extractedAmountDue: '$25,000.00' });
-      registry.getConversationSupplierInvoice.mockResolvedValue({ workdayInvoiceWid: 'wid-sep-draft', workdayInvoiceNumber: 'SUPIN-500001' });
+      registry.getConversationSupplierInvoice.mockResolvedValue(undefined);
+      registry.findGeneratedInvoicesByBaseNumber.mockResolvedValue([{ supplierWid: 'default', assignedNumber: '40417SEP26', workdayInvoiceWid: 'wid-sep-draft' }]);
       workday.getSupplierInvoiceEditability.mockResolvedValue({ found: true, editable: true, status: 'Draft' });
 
       await processor(seriesRequest);
@@ -7974,7 +8015,7 @@ describe('create_invoice', () => {
         'create_invoice',
         'success',
         expect.any(Number),
-        expect.objectContaining({ statementSeriesSettled: [expect.stringContaining('SUPIN-500001 (supplier invoice number 40417SEP26), is still live in Workday and was left as it is')] })
+        expect.objectContaining({ statementSeriesSettled: [expect.stringContaining('wid-sep-draft (supplier invoice number 40417SEP26), is still live in Workday and was left as it is')] })
       );
     });
 

@@ -1365,7 +1365,7 @@ describe('applyEmailBudgetSplits', () => {
     it('describes the uncoded line for the Workday note and Slack', () => {
       const { outcome } = applyEmailBudgetSplits([rowA, rowB], uncodedOptions(), false);
 
-      expect(describeEmailBudgetSplit(outcome)[1]).toBe('$200.00 Not coded in the email (no email coding; default coding applies only if Workday requires it)');
+      expect(describeEmailBudgetSplit(outcome)[1]).toBe('$200.00 Not coded in the email (the email gave no coding for it; AP needs to supply it)');
     });
 
     it('lets the uncoded row stand when the email budgets the amount due and the header tax is rolled in', () => {

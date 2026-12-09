@@ -35,7 +35,7 @@ For each statement copy exactly what is printed; never compute, estimate, or inf
 - previousBalance: the previous balance or balance forward. Null when none is printed.
 - payments: every payment row listed for the period, with its label, date, and amount. A payment is money the customer already paid; do not list credits, adjustments, or charges here.
 - newCharges: the printed total of this period's new or current charges. Null when no such total is printed.
-- balanceDue: the total balance or amount due on the statement.
+- balanceDue: the total balance or amount due on the statement. A balance printed as zero (0.00 or $0.00) is "0.00"; null only when no balance is printed or it cannot be read.
 - agingCurrent, aging30, aging60, aging90Plus: the aging summary amounts when the statement prints one.
 
 Amounts are copied as printed without a currency symbol requirement; keep the digits, commas, and decimal point. Use null for anything that is not printed. Set fileNumber to the statement's number in the input list.`;

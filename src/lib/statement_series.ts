@@ -117,7 +117,7 @@ function figuresFromRead(read: StatementSeriesRead, fileNames: string[]): { figu
     const statementDate = normalizePrintedDate(entry.statementDate);
     if (!statementDate) return { problem: `the statement date of ${fileName} could not be read` };
     const balanceDue = centsOf(entry.balanceDue);
-    if (balanceDue == null || balanceDue <= 0) return { problem: `the balance due of ${fileName} could not be read` };
+    if (balanceDue == null) return { problem: `the balance due of ${fileName} could not be read` };
     const previous = centsOf(entry.previousBalance);
     const charges = centsOf(entry.newCharges);
     if (previous === undefined) return { problem: `the previous balance of ${fileName} could not be read as an amount` };
@@ -265,6 +265,9 @@ export function planStatementSeries(figures: StatementFigures[]): StatementSerie
   for (let index = 1; index < ordered.length; index++) {
     if (ordered[index].statementDate === ordered[index - 1].statementDate) {
       return { ok: false, reason: `two statements carry the same date (${ordered[index].statementDate})` };
+    }
+    if (ordered[index].statementDate.slice(0, 7) === ordered[index - 1].statementDate.slice(0, 7)) {
+      return { ok: false, reason: `two statements are dated in the same month (${ordered[index - 1].statementDate} and ${ordered[index].statementDate}), so they cannot be told apart by their invoice numbers` };
     }
   }
 
@@ -574,33 +577,48 @@ const MAX_ASSIGNMENTS = 1_000_000;
  * An email that codes several statements lists all their budgets together. This picks the budgets of one statement
  * from a single assignment of every budget across the whole series, so two statements can never claim the same
  * budget. A budget listed under a heading that names one statement belongs to that statement; the rest are placed so
- * that every statement that is still billed gets at least one budget and its budgets total what it bills (the current
- * statement may fall short by one printed row or an exact set of printed rows, which is reported as uncoded). When no
- * assignment fits, or more than one does, nothing is chosen: no budget is applied to this statement and the review
- * text tells AP, so a partial or guessed set is never used as the coding of the whole invoice.
+ * that every statement that is still billed gets at least one budget and its budgets total what it bills. Only the
+ * newest billed statement may fall short, by one printed row or an exact set of printed rows (reported as uncoded):
+ * each worker sees only its own statement's rows, so allowing a shortfall anywhere else could let two workers settle
+ * the same budgets differently. A worker for another statement treats that shortfall as unknown. When no assignment
+ * fits, or more than one does, nothing is chosen: no budget is applied to this statement and the review text tells
+ * AP. Percentage, even, and amount-less splits cannot be tied to one statement of several and are never applied.
  */
 export function selectSeriesBudgets<T extends SeriesBudget>(
   splits: T[],
   series: StatementSeriesContext,
   printedRowCents: number[]
 ): SeriesBudgetSelection<T> {
+  if (splits.length === 0) return { splits };
   const amounts = splits.map((split) => centsOf(split.amount));
-  if (splits.length < 2 || amounts.some((amount) => amount == null || amount === undefined || amount <= 0)) return { splits };
-  const cents = amounts as number[];
   const none = (review: string): SeriesBudgetSelection<T> => ({ splits: [], review });
 
   const billed = series.statements.flatMap((statement, index) => (statement.owedCents > 0 ? [index] : []));
   const current = series.index;
+  const lastBilled = billed[billed.length - 1];
+  const headings = splits.map((split) => headingStatementIndex(split.sourceHeading, series.statements));
+  const withoutDollars = amounts.some((amount) => amount == null || amount <= 0);
+
+  if (billed.length <= 1) {
+    if (headings.some((heading) => heading !== undefined && heading !== billed[0])) {
+      return none('The email lists a budget under a statement that is not billed, so the invoice was not split by budget.');
+    }
+    if (splits.length < 2 || withoutDollars) return { splits };
+  } else if (withoutDollars) {
+    return none('The email splits the cost by percentage, evenly, or without dollar amounts, which cannot be tied to one statement of several, so the invoice was not split by budget.');
+  }
+  const cents = amounts as number[];
   const targets = new Map(billed.map((index) => [index, series.statements[index].owedCents]));
   const totalOf = (indices: number[]) => indices.reduce((sum, index) => sum + cents[index], 0);
 
   const fixed = new Map<number, number[]>(billed.map((index) => [index, []]));
   const free: number[] = [];
-  splits.forEach((split, position) => {
-    const heading = headingStatementIndex(split.sourceHeading, series.statements);
+  for (let position = 0; position < splits.length; position++) {
+    const heading = headings[position];
     if (heading === undefined) free.push(position);
-    else fixed.get(heading)?.push(position);
-  });
+    else if (fixed.has(heading)) fixed.get(heading)?.push(position);
+    else return none('The email lists a budget under a statement that is not billed, so the invoice was not split by budget.');
+  }
   if (billed.length > 1 && billed.length ** free.length > MAX_ASSIGNMENTS) {
     return none('The email lists too many budgets to tell which statement each belongs to, so the invoice was not split by budget.');
   }
@@ -621,7 +639,8 @@ export function selectSeriesBudgets<T extends SeriesBudget>(
       if (picked.length === 0) return;
       const gap = (targets.get(index) as number) - totalOf(picked);
       if (gap < 0) return;
-      if (index === current && gap > 0 && !rowsSumTo(gap)) return;
+      if (gap > 0 && index !== lastBilled) return;
+      if (gap > 0 && index === current && !rowsSumTo(gap)) return;
     }
     const picked = [...(assigned.get(current) as number[])].sort((a, b) => a - b);
     choices.set(picked.join(','), { picked, residual: (targets.get(current) as number) - totalOf(picked) });

@@ -57,6 +57,7 @@ import {
   acquireConversationInvoiceClaim,
   getConversationSupplierInvoice,
   findGeneratedInvoicesForDocument,
+  findGeneratedInvoicesByBaseNumber,
   findGeneratedHoldersOfDocuments,
   generatedNumberAmountKey,
   recordGeneratedInvoiceNumberInvoice,
@@ -656,28 +657,62 @@ async function resolveStatementSeries(
   return { status: 'ok', contexts: plan.statements.map((_, index) => statementSeriesContext(plan, index)) };
 }
 
+interface LiveStatementDraft {
+  /** The Workday invoice number when the registry has it, else the Workday id. */
+  label: string;
+  /** The supplier invoice number the draft was submitted under. */
+  number: string;
+}
+
 /**
- * A statement an earlier submission already booked keeps its number (account plus statement month), so a draft for it
- * can still be live when a later statement shows it paid. Never blocks: a failed lookup is said, not skipped.
+ * Live Workday drafts an earlier submission or an earlier copy of this statement already created. A statement's key is
+ * its account plus its statement month (the submitted number), looked up in both registries: the printed-number table
+ * and the generated-number table, which holds a draft made for an unnumbered statement under any supplier of the
+ * conversation. `excludeDocumentHash` leaves out the document being processed, which the same-document path covers.
  */
+async function findLiveStatementDrafts(
+  context: ProcessingContext,
+  conversationId: string,
+  accountNumber: string | null,
+  statementDate: string,
+  excludeDocumentHash?: string
+): Promise<LiveStatementDraft[]> {
+  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber, invoiceDate: statementDate }).number;
+  if (!number) throw new Error('no statement key');
+  const drafts = new Map<string, LiveStatementDraft>();
+  const printed = excludeDocumentHash ? undefined : await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
+  if (printed && await supplierDocumentIsLive(context, printed.workdayInvoiceWid)) {
+    drafts.set(printed.workdayInvoiceWid, { label: printed.workdayInvoiceNumber ?? printed.workdayInvoiceWid, number });
+  }
+  const generated = await findGeneratedInvoicesByBaseNumber(context.dbConnection, {
+    conversationId,
+    numbers: [number],
+    ...(excludeDocumentHash ? { excludeDocumentHash } : {}),
+  });
+  for (const held of generated) {
+    if (drafts.has(held.workdayInvoiceWid)) continue;
+    if (await supplierDocumentIsLive(context, held.workdayInvoiceWid)) {
+      drafts.set(held.workdayInvoiceWid, { label: held.workdayInvoiceWid, number: held.assignedNumber });
+    }
+  }
+  return [...drafts.values()];
+}
+
+/** The notice for a settled statement. A failed lookup is said instead of skipped, and never blocks the run. */
 async function earlierStatementDraftNote(
   context: ProcessingContext,
   conversationId: string | undefined,
   accountNumber: string | null,
   statementDate: string
 ): Promise<string> {
-  const number = describeSuppliersInvoiceNumber({ invoiceNumber: null, accountNumber, invoiceDate: statementDate }).number;
-  if (!conversationId || !number) return ' Check Workday for a draft already booked for this statement from an earlier submission: it could not be looked up here.';
+  const unchecked = (why: string) => ` Check Workday for a draft already booked for this statement from an earlier submission: ${why}.`;
+  if (!conversationId) return unchecked('it could not be looked up here');
   try {
-    const row = await getConversationSupplierInvoice(context.dbConnection, conversationId, number);
-    if (row && await supplierDocumentIsLive(context, row.workdayInvoiceWid)) {
-      const label = row.workdayInvoiceNumber ?? row.workdayInvoiceWid;
-      return ` An earlier draft for it, ${label} (supplier invoice number ${number}), is still live in Workday and was left as it is: review it and cancel or correct it, because the payment means it should no longer bill the full balance.`;
-    }
-    return '';
+    const drafts = await findLiveStatementDrafts(context, conversationId, accountNumber, statementDate);
+    return drafts.map((draft) => ` An earlier draft for it, ${draft.label} (supplier invoice number ${draft.number}), is still live in Workday and was left as it is: review it and cancel or correct it, because the payment means it should no longer bill the full balance.`).join('');
   } catch (error) {
     debug('Could not look for an earlier draft of a settled statement', { error });
-    return ' Check Workday for a draft already booked for this statement from an earlier submission: the lookup failed.';
+    return unchecked('the lookup failed');
   }
 }
 
@@ -882,6 +917,11 @@ async function processNewInvoice(
   // A statement-series job carries the plan of its siblings. The per-file path below would treat each backup
   // statement as its own bill, so a processor that cannot honor the plan writes nothing and says so.
   if (requestStatementSeries && attachments?.length && !clusteringEnabled) {
+    if (requestPlanId && requestClusterIndex != null) {
+      await markInvoiceClusterUndispatched(context.dbConnection, requestPlanId, requestClusterIndex).catch((error: unknown) => {
+        debug('Could not mark a refused series cluster as failed', { error });
+      });
+    }
     await notifyResult(
       'create_invoice',
       'error',
@@ -1330,6 +1370,14 @@ async function processInvoiceCluster(
     if (result.supplier.status === 'error') {
       throw new Error(`Invoice enrichment returned error status: ${result.supplier.reason}`);
     }
+    // Grouping saw no invoice number on any statement. A number the invoice read finds anyway would route this draft to
+    // the resend update path, which does not carry the series total check, so the two reads disagree and nothing is written.
+    if (statementSeries && normalizeClusterInvoiceNumber(result.extractedSuppliersInvoiceNumber)) {
+      throw new Error(
+        `The invoice read of ${fileName} found invoice number ${result.extractedSuppliersInvoiceNumber}, but the statements were grouped as a series because none printed one. ` +
+        'Nothing was written; enter the statements manually.'
+      );
+    }
 
     const multiInvoice = multiInvoiceReview({
       fileName,
@@ -1464,6 +1512,30 @@ async function processInvoiceCluster(
       if (await supplierDocumentIsLive(context, earlier.workdayInvoiceWid)) {
         liveEarlierInvoice = { assignedNumber: earlier.assignedNumber, workdayInvoiceWid: earlier.workdayInvoiceWid, otherSupplier: true };
         break;
+      }
+    }
+    // A corrected copy of a statement has new bytes, so the reservation below would give it a -2 suffix and Workday
+    // would accept a second draft beside the first. The statement's account and month find the first draft; nothing is
+    // written and AP is shown that draft and what the new copy bills. A failed lookup stops the run: it cannot be
+    // ruled out that a draft exists.
+    if (statementSeries && needsGeneratedNumberReservation && !liveEarlierInvoice && conversationId) {
+      const heldDrafts = await findLiveStatementDrafts(
+        context,
+        conversationId,
+        statementSeries.statements[statementSeries.index].accountNumber,
+        statementSeries.statements[statementSeries.index].statementDate,
+        generatedNumberDocumentHash
+      );
+      if (heldDrafts.length) {
+        const [held] = heldDrafts;
+        debug('Statement already has a live draft from another copy; not booked', { conversationId, suppliersInvoiceNumber: held.number });
+        await notifyResult('create_invoice', 'success', Date.now() - startTime, slackInvoiceDetails({
+          attachment: { fileName, contentType, sizeBytes: buffer.length, includedInline: true },
+          ...(clustered ? { attachments: clusterSlackAttachments(loaded) } : {}),
+          skipped: true,
+          skipReason: `This statement already has a live draft in Workday, ${held.label} (supplier invoice number ${held.number}), from an earlier copy of it, so no second invoice was created. This copy bills ${formatChargeDollars(statementSeries.statements[statementSeries.index].owedCents / 100)}: check that draft and correct it in Workday if it differs.`,
+        }, conversationId, intercomAppId));
+        return;
       }
     }
     // A payment to a person must not be made twice. A re-exported copy of a claim already invoiced in this conversation

@@ -273,6 +273,32 @@ export async function findGeneratedNumberHoldersAcrossConversations(
 }
 
 /**
+ * Invoices this conversation generated a number for (under any supplier) whose base number is one of `numbers`,
+ * excluding the document `excludeDocumentHash` when given. A statement's number is its account plus its month, so a
+ * corrected copy of a statement with new bytes finds the invoice the earlier copy created even though the
+ * reservation by document hash would hand it a -2 suffix.
+ */
+export async function findGeneratedInvoicesByBaseNumber(
+  db: DatabaseConnection,
+  params: { conversationId: string; numbers: string[]; excludeDocumentHash?: string }
+): Promise<Array<{ supplierWid: string; assignedNumber: string; workdayInvoiceWid: string }>> {
+  const numbers = [...new Set(params.numbers.filter(Boolean))];
+  if (numbers.length === 0) return [];
+  const rows = (await db.query(
+    `SELECT supplier_wid, assigned_number, workday_invoice_wid
+       FROM conversation_generated_invoice_numbers
+      WHERE conversation_id = $1 AND base_number = ANY($2::text[]) AND workday_invoice_wid IS NOT NULL
+        AND ($3::text IS NULL OR document_hash <> $3)`,
+    [params.conversationId, numbers, params.excludeDocumentHash ?? null]
+  )) as GeneratedInvoiceNumberRow[];
+  return rows.map((row) => ({
+    supplierWid: row.supplier_wid ?? '',
+    assignedNumber: row.assigned_number,
+    workdayInvoiceWid: row.workday_invoice_wid ?? '',
+  }));
+}
+
+/**
  * Gives back a reservation this document just made, when no invoice was created from it. Used when the document turns
  * out to be a copy of a claim another run holds, so the number is not left taken by a document that creates nothing.
  */
