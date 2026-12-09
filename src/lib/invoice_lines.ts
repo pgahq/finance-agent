@@ -445,6 +445,13 @@ function lineDescription(line: { description?: string | null; Item_Description?:
   return line.description ?? line.Item_Description ?? undefined;
 }
 
+// A row billed against a PO line is not moved to header freight or tax: the pin names it on a new line, and a saved
+// Workday line shows it by its Purchase_Order_Line_Reference. A saved line's Item_Description can be the PO line's wording,
+// which says nothing about the supplier's row.
+function billedAgainstPoLine(line: { pinnedPurchaseOrderLineId?: string | null; Purchase_Order_Line_Reference?: unknown }): boolean {
+  return Boolean(line.pinnedPurchaseOrderLineId) || Boolean(line.Purchase_Order_Line_Reference);
+}
+
 function lineAmount(line: {
   totalPrice?: string | null;
   unitCost?: string | number | null;
@@ -482,12 +489,13 @@ export function splitFreightLines<T extends {
   quantity?: number | null;
   Quantity?: number | string | null;
   pinnedPurchaseOrderLineId?: string | null;
+  Purchase_Order_Line_Reference?: unknown;
 }>(lines: T[]): { merchandiseLines: T[]; freightLines: T[]; freightAmountFromLines?: number } {
   const merchandiseLines: T[] = [];
   const freightLines: T[] = [];
   for (const line of lines) {
     // A row matched to a PO service line is billed against that line, not moved to header freight.
-    if (!line.pinnedPurchaseOrderLineId && isFreightOrHandlingLine(lineDescription(line))) {
+    if (!billedAgainstPoLine(line) && isFreightOrHandlingLine(lineDescription(line))) {
       freightLines.push(line);
     } else {
       merchandiseLines.push(line);
@@ -529,6 +537,7 @@ type ChargeLine = Parameters<typeof lineAmount>[0] & {
   description?: string | null;
   Item_Description?: string | null;
   pinnedPurchaseOrderLineId?: string | null;
+  Purchase_Order_Line_Reference?: unknown;
 };
 
 type ChargeAmount = string | number | null | undefined;
@@ -638,8 +647,8 @@ export function reconcileSubmittedCharges<T extends ChargeLine>(
     return { ...unchanged, unreconciled: { lineTotal: sumCents(entries) / 100, freight, tax, amountDue } };
   }
 
-  const isFreightEntry = (entry: CentsLine<T>) => !entry.line.pinnedPurchaseOrderLineId && isFreightOrHandlingLine(lineDescription(entry.line));
-  const isTaxEntry = (entry: CentsLine<T>) => !entry.line.pinnedPurchaseOrderLineId && isTaxChargeDescription(lineDescription(entry.line));
+  const isFreightEntry = (entry: CentsLine<T>) => !billedAgainstPoLine(entry.line) && isFreightOrHandlingLine(lineDescription(entry.line));
+  const isTaxEntry = (entry: CentsLine<T>) => !billedAgainstPoLine(entry.line) && isTaxChargeDescription(lineDescription(entry.line));
   let freightDuplicates: CentsLine<T>[] | undefined;
   let taxDuplicates: CentsLine<T>[] | undefined;
   if (freightCents > 0 && excessCents === freightCents) {

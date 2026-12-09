@@ -4067,6 +4067,70 @@ describe('Workday utilities', () => {
           expect(omitted[0].Item_Description).toBe('Supplier wording for lawn work');
         });
 
+        it('keeps a PO-linked line with freight-like PO wording when only the notes of the saved draft are updated', async () => {
+          const { getCapturedRequest } = setupMockClient();
+          const finalLines = [
+            { ...matchedLine, description: 'Equipment rental', purchaseOrderLineDescription: 'Delivery Charge', unitCost: 400, extendedAmount: 400 },
+            { lineOrder: 2, description: 'Widgets', quantity: 1, unitCost: 100, extendedAmount: 100, fundId: 'FUND-PO', costCenterId: 'CC-PO' },
+          ];
+          await submitSupplierInvoiceUpdateForTest({ finalLines, extractedAmountDue: '$500.00' });
+          const written = getCapturedRequest().Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(written.Invoice_Line_Replacement_Data.map((line: any) => line.Item_Description)).toEqual(['Delivery Charge', 'Widgets']);
+          expect(written).not.toHaveProperty('Freight_Amount');
+
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: written.Invoice_Line_Replacement_Data,
+            } } } });
+          });
+          let updated: any;
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            updated = request;
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          await annotateSupplierInvoice(mockContext, { invoiceWorkdayID: mockInvoiceWorkdayID, notes: 'notes only' });
+
+          const resubmitted = updated.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(resubmitted).not.toHaveProperty('Freight_Amount');
+          expect(resubmitted.Invoice_Line_Replacement_Data).toEqual(written.Invoice_Line_Replacement_Data);
+          expect(resubmitted.Invoice_Line_Replacement_Data[0].Purchase_Order_Line_Reference).toBeDefined();
+        });
+
+        it('still moves a saved freight-described line with no PO line reference to header freight', async () => {
+          const { mockClient } = setupMockClient();
+          mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+            callback(null, { Response_Data: { Supplier_Invoice: { Supplier_Invoice_Data: {
+              Invoice_Number: '12345',
+              Company_Reference: { ID: 'company-wid' },
+              Currency_Reference: { ID: 'USD' },
+              Invoice_Date: '2024-01-01',
+              Control_Amount_Total: '500.00',
+              Invoice_Line_Replacement_Data: [
+                { Line_Order: 1, Item_Description: 'Delivery Charge', Quantity: '1', Unit_Cost: '400', Extended_Amount: '400' },
+                { Line_Order: 2, Item_Description: 'Widgets', Quantity: '1', Unit_Cost: '100', Extended_Amount: '100' },
+              ],
+            } } } });
+          });
+          let updated: any;
+          mockClient.Submit_Supplier_Invoice.mockImplementation((request: any, callback: any) => {
+            updated = request;
+            callback(null, { Response_Data: { success: true } });
+          });
+
+          await annotateSupplierInvoice(mockContext, { invoiceWorkdayID: mockInvoiceWorkdayID, notes: 'notes only' });
+
+          const resubmitted = updated.Submit_Supplier_Invoice_Request.Supplier_Invoice_Data;
+          expect(resubmitted.Freight_Amount).toBe(400);
+          expect(resubmitted.Invoice_Line_Replacement_Data.map((line: any) => line.Item_Description)).toEqual(['Widgets']);
+        });
+
         it('keeps the supplier description on a credit line', async () => {
           const [credit] = await submittedLines({
             finalLines: [{ ...matchedLine, description: 'Credit for March', quantity: 1, unitCost: -250, extendedAmount: -250 }],
