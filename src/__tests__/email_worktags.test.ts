@@ -141,6 +141,17 @@ describe('buildEmailWorktags', () => {
     });
   });
 
+  it('keeps one budget as a split when part of the invoice has no email coding', () => {
+    const result = buildEmailWorktags({
+      emailWorktags: null,
+      emailBudgetSplits: [{ label: 'Only', amount: '$800.00', percent: null, equalShare: null, sourceHeading: null, ...recruitmentCoding }],
+    }, undefined, { uncodedResidualCents: 20000, budgetSplitBaseCents: 100000, budgetSplitGrossCents: 100000 });
+
+    expect(result?.uncodedResidualCents).toBe(20000);
+    expect(result?.budgetSplits).toHaveLength(1);
+    expect(result?.budgetSplitBaseCents).toBe(100000);
+  });
+
   it('drops a budget cost center that is really the email company code', () => {
     const result = buildEmailWorktags({
       emailWorktags: null,
