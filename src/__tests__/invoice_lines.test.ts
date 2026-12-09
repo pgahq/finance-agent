@@ -2017,6 +2017,8 @@ describe('savedInvoiceFreightAmount', () => {
     expect(savedInvoiceFreightAmount({ Freight_Amount: '125.00' })).toBe(125);
     expect(savedInvoiceFreightAmount({ Freight_Amount: '-25.00' })).toBe(-25);
     expect(savedInvoiceFreightAmount({ Freight_Amount: '($25.00)' })).toBe(-25);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: { $value: '40.00' }, Invoice_Line_Replacement_Data: [{ Item_Description: 'Shipping', Extended_Amount: '15.00' }] })).toBe(15);
+    expect(savedInvoiceFreightAmount({ Freight_Amount: { $value: '40.00' } })).toBe(0);
     expect(savedInvoiceFreightAmount({ Freight_Amount: 0, Invoice_Line_Replacement_Data: [{ Item_Description: 'Freight', Extended_Amount: '40.00' }] })).toBe(0);
     expect(savedInvoiceFreightAmount({ Invoice_Line_Replacement_Data: [
       { Item_Description: 'Widgets', Extended_Amount: '100.00' },
