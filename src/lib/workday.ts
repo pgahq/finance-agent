@@ -7,7 +7,7 @@ import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
 import { creditAdjustmentNote, toCreditAdjustmentLines, type CreditAdjustmentOutcome, type OriginalInvoiceCandidate, type OriginalInvoiceLink, type OriginalInvoiceLookup } from './credit_memo.js';
-import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines } from './invoice_lines.js';
+import { applyAmountOnlyLineRetry, applyPositivePoQuantityRetry, applyRelatedLobWorktags, CHARGE_RECONCILIATION_FALLBACK_FIELD, chargeAmount, FREIGHT_HEADER_FALLBACK_MESSAGE, chargeReconciliationLogSummary, chargeReconciliationMessages, isDiscountLine, lineHasQuantityOrUnitAndExtended, parseExtractedAmount, reconcileSubmittedCharges, requiresPositivePoQuantity, splitFreightLines, submittedItemDescription } from './invoice_lines.js';
 import {
   DEFAULT_LINE_OF_BUSINESS_ID,
   asArray,
@@ -2081,7 +2081,7 @@ function buildSubmitInvoiceData(options: buildSubmitInvoiceDataOptions, diagnost
       ...(line.intercompanyAffiliateId && !options.omitIntercompanyAffiliate && {
         Intercompany_Affiliate_Reference: createReference('Company_Reference_ID', line.intercompanyAffiliateId),
       }),
-      Item_Description: line.description,
+      Item_Description: submittedItemDescription(line, linksPoLine),
       ...(isDiscountOverride || isExtendedAmountOnly
         ? {
             Quantity: 0,

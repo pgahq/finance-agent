@@ -143,6 +143,8 @@ export interface FinalInvoiceLine {
   purchaseOrderLineQuantity?: number | null;
   /** Unit cost of the matched PO line; set only for goods lines ordered by quantity. */
   purchaseOrderLineUnitCost?: number | null;
+  /** Description of the matched PO line; the submitted Item Description when the PO line reference is sent. */
+  purchaseOrderLineDescription?: string | null;
   /** Unit cost taken from the line total because it differs from the PO unit cost only by rounding. */
   unitCostFromLineTotal?: boolean;
   /** Workday rejected quantity 0 on a PO-linked line, so it must submit a positive quantity. */
@@ -167,6 +169,16 @@ export function isDiscountLine(line: Pick<FinalInvoiceLine, 'hasDiscount' | 'ext
   if (amount != null && amount < 0) return true;
   if (line.hasDiscount !== true) return false;
   return amount == null || amount <= 0;
+}
+
+// A line that submits a PO line reference takes that PO line's description; every other line, and a PO line with
+// no description, keeps the supplier's. Only the submitted Item_Description changes: classification, matching and
+// notes keep reading the invoice wording.
+export function submittedItemDescription(
+  line: Pick<FinalInvoiceLine, 'description' | 'purchaseOrderLineDescription'>,
+  linksPoLine: boolean
+): string {
+  return (linksPoLine && line.purchaseOrderLineDescription?.trim()) || line.description;
 }
 
 // Workday rejects quantity 0 on an invoice line tied to a PO line ordered by quantity. Lines on a
@@ -1418,6 +1430,7 @@ export function overlayPoWorktagsFromPurchaseOrder(
         ...(poLine.splitLineData.length > 0 && { supplierInvoiceSplitLineData: poLine.splitLineData }),
         purchaseOrderLineQuantity: poLine.quantity,
         purchaseOrderLineUnitCost: poLine.unitCost,
+        purchaseOrderLineDescription: poLine.description?.trim() || null,
       };
     }
     if (fallbackPassthrough.length === 0 || line.poPassthroughWorktagsReference?.length) return line;
@@ -1434,6 +1447,7 @@ export function overlaySharedPoWorktagsOnUnmatchedLines(
     purchaseOrderLineId: null,
     purchaseOrderLineQuantity: undefined,
     purchaseOrderLineUnitCost: undefined,
+    purchaseOrderLineDescription: undefined,
     unitCostFromLineTotal: undefined,
     forcePositivePoQuantity: undefined,
     poPassthroughWorktagsReference: undefined,

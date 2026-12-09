@@ -4015,6 +4015,67 @@ describe('Workday utilities', () => {
         });
       });
 
+      describe('PO line description on the submitted line', () => {
+        const matchedLine = {
+          lineOrder: 1,
+          description: 'Supplier wording for lawn work',
+          memo: 'lawn care',
+          quantity: 1,
+          unitCost: 500,
+          extendedAmount: 500,
+          purchaseOrderLineId: 'POL-001',
+          purchaseOrderLineDescription: 'Quarterly lawn care',
+          fundId: 'FUND-PO',
+          costCenterId: 'CC-PO',
+        };
+        const submittedLines = async (overrides: Parameters<typeof submitSupplierInvoiceUpdateForTest>[0]) => {
+          const { getCapturedRequest } = setupMockClient();
+          await submitSupplierInvoiceUpdateForTest(overrides);
+          return getCapturedRequest().Submit_Supplier_Invoice_Request.Supplier_Invoice_Data.Invoice_Line_Replacement_Data;
+        };
+
+        it('uses the PO line description on a line that links the PO line and changes nothing else', async () => {
+          const [withPoDescription] = await submittedLines({ finalLines: [matchedLine] });
+          const [withoutPoDescription] = await submittedLines({ finalLines: [{ ...matchedLine, purchaseOrderLineDescription: undefined }] });
+
+          expect(withPoDescription.Item_Description).toBe('Quarterly lawn care');
+          expect(withoutPoDescription.Item_Description).toBe('Supplier wording for lawn work');
+          const { Item_Description: _a, ...restWith } = withPoDescription;
+          const { Item_Description: _b, ...restWithout } = withoutPoDescription;
+          expect(restWith).toEqual(restWithout);
+          expect(withPoDescription.Memo).toBe('lawn care');
+          expect(withPoDescription.Purchase_Order_Line_Reference).toBeDefined();
+        });
+
+        it('keeps the supplier description when the PO line has no description or the line is not matched', async () => {
+          const lines = await submittedLines({
+            finalLines: [
+              { ...matchedLine, purchaseOrderLineDescription: null },
+              { ...matchedLine, lineOrder: 2, description: 'Unmatched row', purchaseOrderLineId: null, purchaseOrderLineDescription: undefined },
+            ],
+          });
+          expect(lines.map((line: any) => line.Item_Description)).toEqual(['Supplier wording for lawn work', 'Unmatched row']);
+        });
+
+        it('keeps the supplier description when the PO line reference is not sent', async () => {
+          const consumed = await submittedLines({ finalLines: [{ ...matchedLine, omitPurchaseOrderLineReference: true }] });
+          expect(consumed[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(consumed[0].Item_Description).toBe('Supplier wording for lawn work');
+
+          const omitted = await submittedLines({ finalLines: [matchedLine], omitPurchaseOrderLineReference: true });
+          expect(omitted[0].Purchase_Order_Line_Reference).toBeUndefined();
+          expect(omitted[0].Item_Description).toBe('Supplier wording for lawn work');
+        });
+
+        it('keeps the supplier description on a credit line', async () => {
+          const [credit] = await submittedLines({
+            finalLines: [{ ...matchedLine, description: 'Credit for March', quantity: 1, unitCost: -250, extendedAmount: -250 }],
+          });
+          expect(credit.Purchase_Order_Line_Reference).toBeUndefined();
+          expect(credit.Item_Description).toBe('Credit for March');
+        });
+      });
+
       describe('closed PO line references', () => {
         const closedPoFault = {
           Validation_Fault: {
