@@ -2644,7 +2644,7 @@ async function recentCompanyShipToAddresses(
       const data: any = asArray((invoice as any)?.Supplier_Invoice_Data)[0];
       if (!data || invoiceIsCanceledOrDenied(data)) continue;
       // The agent's own stand-in invoices must not vote for the address they borrowed.
-      if (String(data.Work_Queue_Information_Data?.Work_Queue_Notes ?? '').includes(SHIP_TO_STANDIN_NOTE_MARKER)) continue;
+      if (asArray(data.Work_Queue_Information_Data).some((info: any) => String(info?.Work_Queue_Notes ?? '').includes(SHIP_TO_STANDIN_NOTE_MARKER))) continue;
       const ids = asArray(data.Invoice_Line_Replacement_Data).flatMap((line: any) => shipToAddressIdsOf(line?.Ship_To_Address_Reference));
       if (ids.length) invoices.push(ids);
     }

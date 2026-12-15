@@ -8193,17 +8193,20 @@ describe('Workday utilities', () => {
 
             it('does not count the agent\'s own stand-in invoices when learning the address', async () => {
               const mockClient = mockSoapClient();
-              const standInInvoice = (id: string) => ({
-                Supplier_Invoice_Data: [{
-                  Work_Queue_Information_Data: { Work_Queue_Notes: 'FINANCE AGENT:\n\nShip-to stand-in: Workday rejected the purchase order\'s ship-to' },
-                  Invoice_Line_Replacement_Data: [{ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: id }] } }],
-                }],
-              });
+              const standInInvoice = (id: string, asList: boolean) => {
+                const info = { Work_Queue_Notes: 'FINANCE AGENT:\n\nShip-to stand-in: Workday rejected the purchase order\'s ship-to' };
+                return {
+                  Supplier_Invoice_Data: [{
+                    Work_Queue_Information_Data: asList ? [info] : info,
+                    Invoice_Line_Replacement_Data: [{ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: id }] } }],
+                  }],
+                };
+              };
               mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
                 callback(null, {
                   Response_Results: { Total_Pages: 1 },
                   Response_Data: {
-                    Supplier_Invoice: [recentInvoice('ADDR-USUAL'), recentInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL')],
+                    Supplier_Invoice: [recentInvoice('ADDR-USUAL'), recentInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL', false), standInInvoice('ADDR-USUAL', true), standInInvoice('ADDR-USUAL', true)],
                   },
                 });
               });
