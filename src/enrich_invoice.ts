@@ -35,6 +35,7 @@ import {
   formatSupplierNotes,
   formatTaxAmountNotes,
 } from './lib/invoice_enrichment.js';
+import { formatShipToStandInNotes } from './lib/ship_to_stand_in.js';
 import { describePaymentTerms } from './lib/payment_terms_match.js';
 import {
   applyInvoiceMemoIdentifiersToLines,
@@ -930,6 +931,7 @@ async function processInvoice(
       return baseNotes(submissionFallbacks)
         + formatAmountCheckNotes(mergeAmountCheckMessages(chargeCheck, merged.chargeReconciliationLabels ?? []))
         + formatPurchaseOrderLineFallbackNotes(submissionFallbacks, extractedPurchaseOrderNumber)
+        + formatShipToStandInNotes(submissionFallbacks, extractedPurchaseOrderNumber)
         + formatCurrencyNotes(currencyDecision, currencyFellBack)
         + formatFallbackNotes(merged)
         + (listedSubmissionFallbacks.length ? `\n\nFallback values applied: ${listedSubmissionFallbacks.join('; ')}` : '');

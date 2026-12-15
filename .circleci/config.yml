@@ -61,6 +61,7 @@ references:
             AuditSlackChannelId=$AUDIT_SLACK_CHANNEL_ID
             BankingInfoTagRefId=$BANKING_INFO_TAG_REF_ID
             CreditAdjustmentReasonId=${CREDIT_ADJUSTMENT_REASON_ID:-}
+            ShipToStandInByCompany=${SHIP_TO_STANDIN_BY_COMPANY:-}
             JevAuditMode=${JEV_AUDIT_MODE:-off}
             JevValidationFieldMode=${JEV_VALIDATION_FIELD_MODE:-off}
 

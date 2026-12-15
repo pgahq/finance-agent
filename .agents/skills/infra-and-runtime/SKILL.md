@@ -90,6 +90,18 @@ booked: create-invoice posts a manual-entry Slack message and writes nothing.
 The handler resolves `process.env` through `loadEnv()`, so tests set it with
 `loadEnv.mockResolvedValue`, not `process.env`.
 
+## Stand-in ship-to map
+
+`WORKDAY_SHIP_TO_STANDIN_BY_COMPANY` is a template Global fed by the
+`ShipToStandInByCompany` parameter (default empty). CircleCI passes it as
+`ShipToStandInByCompany=${SHIP_TO_STANDIN_BY_COMPANY:-}`, so set
+`SHIP_TO_STANDIN_BY_COMPANY` per environment. The value maps a company (its WID
+or Company_Reference_ID) to the standard ship-to `Address_ID`, as JSON or
+`company=Address_ID;company2=Address_ID`. It is read from `process.env` in
+`src/lib/workday.ts` only when Workday rejects a PO line's ship-to. While it is
+empty (or has no entry for the company) the agent learns the address from the
+company's recent invoices; see `integrations-and-external-contracts`.
+
 ## Change checklist
 
 - Edit `Globals.Function` for settings that should apply to every function

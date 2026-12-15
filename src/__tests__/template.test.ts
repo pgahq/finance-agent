@@ -32,6 +32,12 @@ describe('SAM template', () => {
     expect(circleci).toMatch(/CreditAdjustmentReasonId=\$\{CREDIT_ADJUSTMENT_REASON_ID:-\}/);
   });
 
+  it('wires the stand-in ship-to map from a per-environment parameter that defaults to learning from Workday', () => {
+    expect(globals).toMatch(/WORKDAY_SHIP_TO_STANDIN_BY_COMPANY:\s*!Ref ShipToStandInByCompany/);
+    expect(globals).toMatch(/ShipToStandInByCompany:[\s\S]*?Default: ""/);
+    expect(circleci).toMatch(/ShipToStandInByCompany=\$\{SHIP_TO_STANDIN_BY_COMPANY:-\}/);
+  });
+
   it('wires INTERCOM_APP_ID from the IntercomAppId parameter', () => {
     expect(globals).toMatch(/IntercomAppId:/);
     expect(globals).toMatch(/INTERCOM_APP_ID:\s*!Ref IntercomAppId/);
