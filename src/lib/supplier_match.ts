@@ -197,7 +197,8 @@ export async function findUniqueSupplierByNameEvidence(
  * Finds the one cached supplier a reimbursement payee name stands for. A person's name matches on first and last
  * name, so a credential after it ("Jane Doe, PGA") or a middle name only one side carries does not hide the supplier;
  * every cached supplier that matches that way counts, so a second one (a longer-middle-name record next to an exact
- * one) leaves the payee ambiguous. A name that is not plainly a person's goes through the strict business lookup.
+ * one) leaves the payee ambiguous. A generation suffix (Jr, Sr, III) must be on both names or neither, since a name alone
+ * cannot tell father from son. A name that is not plainly a person's goes through the strict business lookup.
  * Never guesses: more than one match, or a full page of candidates, returns undefined.
  */
 export async function findUniquePayeeByName(
@@ -219,7 +220,7 @@ export async function findUniquePayeeByName(
     if (excluded.has(row.workday_id)) continue;
     const record = supplierRecordFromDocument(row);
     const recordNames = [record.supplierName, ...record.alternateNames].filter(Boolean);
-    const matched = recordNames.find((name) => payeeNamesMatch(input.name, name));
+    const matched = recordNames.find((name) => payeeNamesMatch(input.name, name, { requireSameGeneration: true }));
     if (!matched) continue;
     matches.push({
       workdayId: row.workday_id,

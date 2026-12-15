@@ -3,22 +3,23 @@ import { parsePersonName, payeeNamesMatch, personNamesMatch, stripNameCredential
 // Every name here is fictional.
 describe('stripNameCredentials', () => {
   it.each([
-    ['Quinn Hartwell, PGA', 'quinn hartwell'],
-    ['Quinn Hartwell PGA', 'quinn hartwell'],
-    ['QUINN HARTWELL, PGA, CGCS', 'quinn hartwell'],
-    ['Quinn M. Hartwell, LPGA', 'quinn m hartwell'],
-    ['Quinn Hartwell', 'quinn hartwell'],
-    ['Quinn Hartwell, Jr', 'quinn hartwell, jr'],
+    ['Quinn Hartwell, PGA', 'Quinn Hartwell'],
+    ['Quinn Hartwell PGA', 'Quinn Hartwell'],
+    ['QUINN HARTWELL, PGA, CGCS', 'QUINN HARTWELL'],
+    ['Quinn M. Hartwell, LPGA', 'Quinn M. Hartwell'],
+    ['Quinn Hartwell', 'Quinn Hartwell'],
+    ['Quinn Hartwell, Jr', 'Quinn Hartwell, Jr'],
+    ['A.B.C. Rentals', 'A.B.C. Rentals'],
   ])('turns %s into %s', (raw, expected) => {
     expect(stripNameCredentials(raw)).toBe(expected);
   });
 
   it('never strips below two words, so a surname that is also a credential survives', () => {
-    expect(stripNameCredentials('Quinn PGA')).toBe('quinn pga');
+    expect(stripNameCredentials('Quinn PGA')).toBe('Quinn PGA');
   });
 
   it('keeps a token that is not on the explicit list', () => {
-    expect(stripNameCredentials('Quinn Hartwell, Director')).toBe('quinn hartwell, director');
+    expect(stripNameCredentials('Quinn Hartwell, Director')).toBe('Quinn Hartwell, Director');
   });
 });
 
@@ -95,7 +96,23 @@ describe('personNamesMatch', () => {
   });
 });
 
+describe('personNamesMatch with requireSameGeneration', () => {
+  it('stops a suffix on one side only, which may be father and son', () => {
+    expect(personNamesMatch('Quinn Hartwell', 'Quinn Hartwell Sr', { requireSameGeneration: true })).toBe(false);
+    expect(personNamesMatch('Quinn Hartwell Jr', 'Quinn Hartwell', { requireSameGeneration: true })).toBe(false);
+  });
+
+  it('still matches the same suffix on both sides and no suffix on both', () => {
+    expect(personNamesMatch('Quinn Hartwell, Sr', 'QUINN MARLOWE HARTWELL SR', { requireSameGeneration: true })).toBe(true);
+    expect(personNamesMatch('Quinn Hartwell, PGA', 'Quinn Marlowe Hartwell', { requireSameGeneration: true })).toBe(true);
+  });
+});
+
 describe('payeeNamesMatch', () => {
+  it('still matches a business name with dots the way supplierNamesMatch does', () => {
+    expect(payeeNamesMatch('A.B.C. Rentals', 'ABC RENTALS')).toBe(true);
+  });
+
   it('keeps the strict business rule, with a credential ignored', () => {
     expect(payeeNamesMatch('Harbor View Hotel LLC', 'HARBOR VIEW HOTEL')).toBe(true);
     expect(payeeNamesMatch('Harbor View Hotel LLC, PGA', 'HARBOR VIEW HOTEL')).toBe(true);

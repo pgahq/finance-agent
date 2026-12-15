@@ -58,24 +58,21 @@ function splitParts(raw: string): string[][] {
   return raw.split(',').map(wordsOf).filter((words) => words.length > 0);
 }
 
+const TRAILING_CREDENTIAL = new RegExp(`(?:\\s*,\\s*|\\s+)(?:${[...CREDENTIALS].join('|')})\\.?\\s*$`, 'i');
+
 /**
- * The name without credentials printed after it ("Jane Doe, PGA" and "Jane Doe PGA" both give "jane doe"), lowercased
- * and with punctuation removed. A credential is dropped only while at least two words remain, and generation suffixes
+ * The name with the credentials printed after it removed ("Jane Doe, PGA", "Jane Doe PGA" and "Jane Doe, PGA, CGCS" all
+ * give "Jane Doe"). Everything else is left as printed, so a business name such as "A.B.C. Rentals" still reads the way
+ * `supplierNamesMatch` expects. A credential is dropped only while at least two words remain, and generation suffixes
  * are kept because they tell people apart.
  */
 export function stripNameCredentials(raw: string): string {
-  const parts = splitParts(raw);
-  while (parts.length > 1 && parts[parts.length - 1].every((word) => CREDENTIALS.has(word))) parts.pop();
-  let total = parts.reduce((sum, part) => sum + part.length, 0);
+  let name = raw.trim();
   for (;;) {
-    const lastPart = parts[parts.length - 1];
-    const last = lastPart?.[lastPart.length - 1];
-    if (!lastPart || !last || total <= 2 || !CREDENTIALS.has(last)) break;
-    lastPart.pop();
-    total -= 1;
-    if (lastPart.length === 0) parts.pop();
+    const shorter = name.replace(TRAILING_CREDENTIAL, '').trim();
+    if (shorter === name || wordsOf(shorter).length < 2) return name;
+    name = shorter;
   }
-  return parts.map((part) => part.join(' ')).join(', ');
 }
 
 function takeTrailingSuffixes(words: string[], minRemaining: number): { words: string[]; generation?: string } {
@@ -147,21 +144,24 @@ function middlesAgree(left: string[], right: string[]): boolean {
 /**
  * The same person written two ways: equal first and last names, middle names that do not conflict (one may be missing
  * or an initial), and generation suffixes that agree when both names carry one. A nickname or a different first
- * letter is a different name.
+ * letter is a different name. With `requireSameGeneration` a suffix on one side only is a difference too: "John Smith"
+ * and "John Smith Sr" may be son and father, which a name-only lookup cannot tell apart.
  */
-export function personNamesMatch(left: string, right: string): boolean {
+export function personNamesMatch(left: string, right: string, options: { requireSameGeneration?: boolean } = {}): boolean {
   const a = parsePersonName(left);
   const b = parsePersonName(right);
   if (!a || !b) return false;
   if (a.first !== b.first || a.last !== b.last) return false;
-  if (a.generation && b.generation && a.generation !== b.generation) return false;
+  if (options.requireSameGeneration ? a.generation !== b.generation : a.generation && b.generation && a.generation !== b.generation) return false;
   return middlesAgree(a.middle, b.middle);
 }
 
 /**
  * Whether a payee name printed on a reimbursement form is the name of a cached supplier: the strict business rule
- * with credentials ignored, or the person rule above.
+ * (as printed, then with credentials ignored), or the person rule above.
  */
-export function payeeNamesMatch(formName: string, supplierName: string): boolean {
-  return supplierNamesMatch(stripNameCredentials(formName), stripNameCredentials(supplierName)) || personNamesMatch(formName, supplierName);
+export function payeeNamesMatch(formName: string, supplierName: string, options: { requireSameGeneration?: boolean } = {}): boolean {
+  return supplierNamesMatch(formName, supplierName)
+    || supplierNamesMatch(stripNameCredentials(formName), stripNameCredentials(supplierName))
+    || personNamesMatch(formName, supplierName, options);
 }

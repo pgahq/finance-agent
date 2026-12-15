@@ -30,6 +30,7 @@ const CACHE = [
   supplier('wid-courtyard', 'COURTYARD BY MARRIOTT NEW YORK', 'S-100009'),
   supplier('wid-quinn', 'QUINN MARLOWE HARTWELL', 'S-100020'),
   supplier('wid-hartwell-events', 'HARTWELL EVENT PRODUCTIONS LLC', 'S-100021'),
+  supplier('wid-abc', 'ABC RENTALS', 'S-100026'),
   supplier('wid-default', 'GENERAL VENDOR (DEFAULT)', 'S-100010'),
 ];
 
@@ -282,5 +283,34 @@ describe('reimbursement payee name with a credential or a middle name', () => {
     const decision = await decide('Quinn Hartwell, PGA', { plainTextBody: 'Use S-100010.' });
     expect(decision).toMatchObject({ outcome: 'manual_entry', manual: { reason: expect.stringContaining('default supplier') } });
   });
-});
 
+  it('books a business payee with dots in its name, as before', async () => {
+    expect(await decide('A.B.C. Rentals')).toMatchObject({ outcome: 'apply', reimbursement: { payee: { workdayId: 'wid-abc', matchedBy: 'name' } } });
+  });
+
+  it('stops a name-only match when a generation suffix is on one side only, but books it when AP names the Supplier ID', async () => {
+    CACHE.push(supplier('wid-sam-sr', 'DREW PARKER SR', 'S-100027'));
+    try {
+      expect((await decide('Drew Parker')).outcome).toBe('manual_entry');
+      expect((await decide('Drew Parker Jr')).outcome).toBe('manual_entry');
+      expect((await decide('Drew Parker, Sr')).outcome).toBe('apply');
+      db.query.mockResolvedValueOnce([{ workday_id: 'wid-sam-sr', metadata: { supplierId: 'S-100027', supplierName: 'DREW PARKER SR' } }]);
+      expect(await decide('Drew Parker', { plainTextBody: 'AP note: use S-100027.' })).toMatchObject({
+        outcome: 'apply',
+        reimbursement: { payee: { workdayId: 'wid-sam-sr', matchedBy: 'supplier_id_conversation' } },
+      });
+    } finally {
+      CACHE.pop();
+    }
+  });
+
+  it('does not find a supplier cached with accents from a name printed without them, and stops instead of guessing', async () => {
+    // The cache query is a plain ILIKE on the printed words, so the accented spelling is never a candidate.
+    CACHE.push(supplier('wid-renee', 'RENÉE HARTWELL', 'S-100028'));
+    try {
+      expect((await decide('Renee Hartwell')).outcome).toBe('manual_entry');
+    } finally {
+      CACHE.pop();
+    }
+  });
+});
