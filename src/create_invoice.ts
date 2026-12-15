@@ -41,6 +41,7 @@ import {
   formatWorkQueueAssigneeNotes,
   type InvoiceAttachmentRole,
 } from './lib/invoice_enrichment.js';
+import { formatShipToStandInNotes } from './lib/ship_to_stand_in.js';
 import { describePaymentTerms } from './lib/payment_terms_match.js';
 import {
   clusterMaxReceivedAt,
@@ -2513,6 +2514,7 @@ async function processInvoiceCluster(
           assigneeSetInWorkday: Boolean(assigneeMatch) && !assigneeOmitted,
         })
         + formatPurchaseOrderLineFallbackNotes(appliedFallbacks, extractedPurchaseOrderNumber)
+        + formatShipToStandInNotes(appliedFallbacks, extractedPurchaseOrderNumber)
         + formatCurrencyNotes(currencyDecision, appliedFallbacks.some(isCurrencyFallback))
         + (listedFallbacks.length ? `\n\nFallback values applied: ${listedFallbacks.map(f => f.label).join('; ')}` : '');
     };
@@ -2884,6 +2886,7 @@ async function processInvoiceCluster(
           return `${baseNotes(appliedFallbacks)}${formatAmountCheckNotes(amountCheckLines(appliedFallbacks))}\n\nResubmission: conversation re-triggered; updated with the latest documents and messages.` +
             (newFiles.length ? ` New attachments: ${newFiles.map((file) => file.fileName).join(', ')}.` : ' No new attachments.') +
             formatPurchaseOrderLineFallbackNotes(appliedFallbacks, extractedPurchaseOrderNumber) +
+            formatShipToStandInNotes(appliedFallbacks, extractedPurchaseOrderNumber) +
             formatCurrencyNotes(currencyDecision, appliedFallbacks.some(isCurrencyFallback)) +
             (listedFallbacks.length ? `\n\nFallback values applied: ${listedFallbacks.map(f => f.label).join('; ')}` : '');
         };

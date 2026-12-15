@@ -3,6 +3,7 @@ import path from 'path';
 import { OMITTED_EVENT_FALLBACK_LABEL } from './event_worktag.js';
 import { isWorkdayValidationError, parseWorkdayValidationDetails, summarizeValidationError, humanWorkdayValidationMessage, isLineOfBusinessRelatedWorktagError, isRequiredLineOfBusinessWorktagError, isQuantityUnitExtendedMismatchError, isLineQuantityOrUnitCostPrecisionError, isAssigneeValidationError, isTaxApplicabilityValidationError, isIntercompanyValidationError, isClosedPurchaseOrderLineError, collectWorkdayValidationErrorText, getWorkdayValidationFault, isConfigurableAttributeValidationError, isDuplicateSuppliersInvoiceNumberError, isDuplicateWorktagTypeError, isQuantityDistributionSplitError, isPositiveQuantityRequiredForPoLineError, isSupplierNotAllowedForPurchaseOrderError, isInvalidShipToAddressError, invalidIdValuesIn, invalidShipToAddressLinePositions, isDueDateValidationError, isPaymentSchedulesOverrideError } from './invoice_validation_failures.js';
 import { classifyWorkdayValidationField } from './workday_validation_field_agent.js';
+import { configuredShipToStandIn, pickLearnedShipToStandIn, SHIP_TO_STANDIN_ENV, SHIP_TO_STANDIN_NOTE_MARKER, shipToChangeOrderMessage, shipToStandInLabel, type ShipToStandInChoice, type ShipToStandInDetails } from './ship_to_stand_in.js';
 import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
@@ -586,6 +587,11 @@ interface buildSubmitInvoiceDataOptions {
   omitShipToAddress?: boolean;
   /** 0-based payload rows the Ship To fault named; when empty, every row drops its ship-to. */
   omitShipToAddressPositions?: number[];
+  /**
+   * With omitShipToAddress: PO-linked rows the fault named carry this explicit ship-to instead of dropping it, because
+   * Workday refills an omitted ship-to from the PO line. Unlinked rows still drop theirs.
+   */
+  shipToStandIn?: ShipToStandInChoice & { rejectedAddressIds: string[] };
   conversationUrl?: string;
   omitConversationUrlField?: boolean;
   /** Submit as a Supplier Invoice Adjustment (a credit) instead of a Supplier Invoice. */
@@ -629,6 +635,8 @@ export interface AppliedFallback {
   /** The values the fallback removed, when it removed only some of what the payload carried. */
   values?: string[];
   dueToValidationError?: boolean;
+  /** Set on the ship-to stand-in fallback: what the PO-linked lines carry in place of the PO line's ship-to. */
+  shipToStandIn?: ShipToStandInDetails;
 }
 
 function stripRichText(text: string): string {
@@ -874,14 +882,47 @@ function shipToPayloadPositions(
   return new Set(named.length > 0 ? named : lines.map((_line, index) => index));
 }
 
-function stripShipToAddressReferences(lines: any[], options: buildSubmitInvoiceDataOptions): any[] {
+function applyShipToRetry(lines: any[], options: buildSubmitInvoiceDataOptions): any[] {
   const positions = shipToPayloadPositions(lines, options);
   if (positions.size === 0) return lines;
+  const standIn = options.shipToStandIn;
   return lines.map((line, index) => {
-    if (!positions.has(index) || !line?.Ship_To_Address_Reference) return line;
-    const { Ship_To_Address_Reference: _shipTo, ...rest } = line;
-    return rest;
+    if (!positions.has(index)) return line;
+    const { Ship_To_Address_Reference: shipTo, ...rest } = line ?? {};
+    if (standIn && line?.Purchase_Order_Line_Reference) {
+      return { ...rest, Ship_To_Address_Reference: createReference('Address_ID', standIn.addressId) };
+    }
+    return shipTo ? rest : line;
   });
+}
+
+const shipToAddressIdsOf = (reference: any): string[] =>
+  ([] as any[]).concat(reference?.ID ?? [])
+    .filter((id: any) => id?.$attributes?.type === 'Address_ID' && typeof id.$value === 'string')
+    .map((id: any) => id.$value as string);
+
+/**
+ * The rows a Ship To fault named, read from the payload that was rejected (no retry applied): which are linked to a PO
+ * line, and the ship-to addresses Workday was sent on them. No named row means every row.
+ */
+function rejectedShipToRows(
+  options: buildSubmitInvoiceDataOptions,
+  positions: number[]
+): { poLinked: number[]; unlinkedWithShipTo: number[]; addressIds: string[] } {
+  const lines = ([] as any[]).concat(
+    buildSubmitInvoiceData({ ...options, omitShipToAddress: false, omitShipToAddressPositions: undefined, shipToStandIn: undefined }).Invoice_Line_Replacement_Data ?? []
+  );
+  const named = positions.length ? new Set(positions) : new Set(lines.map((_line, index) => index));
+  const poLinked: number[] = [];
+  const unlinkedWithShipTo: number[] = [];
+  const addressIds = new Set<string>();
+  lines.forEach((line: any, index: number) => {
+    if (!named.has(index)) return;
+    shipToAddressIdsOf(line?.Ship_To_Address_Reference).forEach(id => addressIds.add(id));
+    if (line?.Purchase_Order_Line_Reference) poLinked.push(index);
+    else if (line?.Ship_To_Address_Reference) unlinkedWithShipTo.push(index);
+  });
+  return { poLinked, unlinkedWithShipTo, addressIds: [...addressIds] };
 }
 
 function submittedLinesCarryShipToAddress(options: buildSubmitInvoiceDataOptions, positions?: number[]): boolean {
@@ -1097,8 +1138,29 @@ function getAppliedFallbacks(options: buildSubmitInvoiceDataOptions, submittedCh
     fallbacks.push({ field: 'quantityPurchaseOrderLine', label: QUANTITY_PO_LINE_REFERENCE_LABEL });
   }
 
-  if (options.omitShipToAddress && submittedLinesCarryShipToAddress(options, options.omitShipToAddressPositions)) {
-    fallbacks.push({ field: 'shipToAddress', label: OMITTED_SHIP_TO_ADDRESS_LABEL });
+  if (options.omitShipToAddress) {
+    const standIn = options.shipToStandIn;
+    const rows = rejectedShipToRows(options, options.omitShipToAddressPositions ?? []);
+    // Counted from what the payload carries, so the note never claims a stand-in a later retry dropped.
+    const standInRows = standIn
+      ? ([] as any[]).concat(buildSubmitInvoiceData(options).Invoice_Line_Replacement_Data ?? [])
+        .filter((line: any, index: number) => rows.poLinked.includes(index) && shipToAddressIdsOf(line?.Ship_To_Address_Reference).includes(standIn.addressId)).length
+      : 0;
+    if (standIn && standInRows > 0) {
+      const details: ShipToStandInDetails = {
+        addressId: standIn.addressId,
+        source: standIn.source,
+        rejectedAddressIds: standIn.rejectedAddressIds,
+        lineCount: standInRows,
+      };
+      fallbacks.push({ field: 'shipToAddress', label: shipToStandInLabel(details), shipToStandIn: details });
+    }
+    const omittedShipTo = standIn
+      ? rows.unlinkedWithShipTo.length > 0
+      : submittedLinesCarryShipToAddress(options, options.omitShipToAddressPositions);
+    if (omittedShipTo) {
+      fallbacks.push({ field: 'shipToAddress', label: OMITTED_SHIP_TO_ADDRESS_LABEL });
+    }
   }
 
   if (options.omitPoPassthroughWorktags && linesCarryPoPassthroughWorktags(options)) {
@@ -1502,8 +1564,13 @@ async function getValidationFallbackField(
 
   // The fault carries only line paths and no worktag type, so it never reaches the classifier.
   if (isInvalidShipToAddressError(validationText)) {
-    if (!options.omitShipToAddress && submittedLinesCarryShipToAddress(options, invalidShipToAddressLinePositions(error))) {
-      debug('Validation rejects the line ship-to address; retrying without Ship_To_Address_Reference on the named lines');
+    if (options.omitShipToAddress) {
+      debug('Validation rejects the line ship-to address again after the ship-to retry; skipping retry');
+      return undefined;
+    }
+    const positions = invalidShipToAddressLinePositions(error);
+    if (submittedLinesCarryShipToAddress(options, positions) || rejectedShipToRows(options, positions).poLinked.length > 0) {
+      debug('Validation rejects the line ship-to address; retrying with a stand-in on PO-linked lines or without Ship_To_Address_Reference on the others');
       return 'shipToAddress';
     }
     debug('Validation rejects the line ship-to address but no submitted line carries one; skipping retry');
@@ -1620,7 +1687,7 @@ function isCurrencyValidationError(validationText: string): boolean {
 function getFallbackRetryBuildOptions(
   options: buildSubmitInvoiceDataOptions,
   field: FallbackField,
-  fault: { paymentSchedules?: boolean; validation?: unknown } = {}
+  fault: { paymentSchedules?: boolean; validation?: unknown; shipToStandIn?: ShipToStandInChoice & { rejectedAddressIds: string[] } } = {}
 ): { buildOptions: buildSubmitInvoiceDataOptions; fallbackLabel: string } | undefined {
   const defaultSupplierWID = getConfiguredDefaultSupplierWID(options);
 
@@ -1771,6 +1838,13 @@ function getFallbackRetryBuildOptions(
 
   if (field === 'shipToAddress' && !options.omitShipToAddress) {
     const positions = fault.validation !== undefined ? invalidShipToAddressLinePositions(fault.validation) : [];
+    const standIn = fault.shipToStandIn;
+    if (standIn) {
+      return {
+        buildOptions: { ...options, omitShipToAddress: true, omitShipToAddressPositions: positions, shipToStandIn: standIn },
+        fallbackLabel: `temporary stand-in ship-to address ${standIn.addressId} (Workday rejected the PO line ship-to)`,
+      };
+    }
     if (!submittedLinesCarryShipToAddress(options, positions)) return undefined;
     return {
       buildOptions: { ...options, omitShipToAddress: true, omitShipToAddressPositions: positions },
@@ -2260,7 +2334,7 @@ function buildSubmitInvoiceData(options: buildSubmitInvoiceDataOptions, diagnost
     } : {}),
 
     ...((invoiceLines?.length || (invoiceHadExistingLines && invoiceLines)) && {
-      Invoice_Line_Replacement_Data: Array.isArray(invoiceLines) ? stripShipToAddressReferences(invoiceLines, options) : invoiceLines,
+      Invoice_Line_Replacement_Data: Array.isArray(invoiceLines) ? applyShipToRetry(invoiceLines, options) : invoiceLines,
     }),
 
     ...((memo || currentInvoice.Memo) && { Memo: memo || currentInvoice.Memo }),
@@ -2331,6 +2405,10 @@ interface ResourceManagementClient {
   ) => void;
   Submit_Supplier_Invoice_Adjustment: (
     request: SubmitSupplierInvoiceAdjustmentRequest,
+    callback: (err: unknown, result: unknown) => void
+  ) => void;
+  Get_Supplier_Invoices?: (
+    request: Record<string, unknown>,
     callback: (err: unknown, result: unknown) => void
   ) => void;
   lastRequest?: string;
@@ -2513,6 +2591,141 @@ function sanitizeSoapError(
   return sanitizedError;
 }
 
+const SHIP_TO_LEARNING_DAYS = 30;
+const SHIP_TO_LEARNING_PAGE_SIZE = 100;
+const SHIP_TO_LEARNING_MAX_PAGES = 3;
+const SHIP_TO_LEARNING_CACHE_MS = 10 * 60 * 1000;
+const learnedShipToCache = new Map<string, { at: number; invoices: string[][] }>();
+
+export function resetShipToStandInCache(): void {
+  learnedShipToCache.clear();
+}
+
+function companyReferenceOf(options: buildSubmitInvoiceDataOptions): { type: string; value: string } | undefined {
+  if (options.companyWID) return { type: options.companyReferenceType ?? 'WID', value: options.companyWID };
+  const ids = ([] as any[]).concat(options.currentInvoice?.Company_Reference?.ID ?? []);
+  const id = ids.find((candidate: any) => candidate?.$attributes?.type === 'WID') ?? ids[0];
+  return id?.$value ? { type: id.$attributes?.type ?? 'WID', value: id.$value } : undefined;
+}
+
+function companyIdValues(options: buildSubmitInvoiceDataOptions): string[] {
+  return ([] as any[]).concat(options.currentInvoice?.Company_Reference?.ID ?? [])
+    .map((id: any) => id?.$value)
+    .filter((value: unknown): value is string => typeof value === 'string' && value.length > 0);
+}
+
+/** The ship-to Address_IDs each recent, live invoice of the company carries on its lines (one set per invoice). */
+async function recentCompanyShipToAddresses(
+  client: ResourceManagementClient,
+  company: { type: string; value: string }
+): Promise<string[][]> {
+  const cacheKey = `${company.type}:${company.value}`.toLowerCase();
+  const cached = learnedShipToCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < SHIP_TO_LEARNING_CACHE_MS) return cached.invoices;
+  if (typeof client.Get_Supplier_Invoices !== 'function') return [];
+  const since = new Date(Date.now() - SHIP_TO_LEARNING_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const invoices: string[][] = [];
+  let totalPages = 1;
+  for (let page = 1; page <= Math.min(totalPages, SHIP_TO_LEARNING_MAX_PAGES); page += 1) {
+    const response = await new Promise<any>((resolve, reject) => {
+      client.Get_Supplier_Invoices!({
+        Get_Supplier_Invoices_Request: {
+          Request_Criteria: {
+            Company_Reference: [createReference(company.type, company.value)],
+            Invoice_Date_On_or_After: since,
+          },
+          Response_Filter: { Page: page, Count: SHIP_TO_LEARNING_PAGE_SIZE },
+          Response_Group: { Include_Reference: true, Include_Attachment_Data: false },
+        },
+      }, (err: unknown, result: unknown) => (err ? reject(err) : resolve(result)));
+    });
+    totalPages = relatedWorktagsTotalPages(response);
+    for (const invoice of asArray(response?.Response_Data?.Supplier_Invoice)) {
+      const data: any = asArray((invoice as any)?.Supplier_Invoice_Data)[0];
+      if (!data || invoiceIsCanceledOrDenied(data)) continue;
+      // The agent's own stand-in invoices must not vote for the address they borrowed.
+      if (asArray(data.Work_Queue_Information_Data).some((info: any) => String(info?.Work_Queue_Notes ?? '').includes(SHIP_TO_STANDIN_NOTE_MARKER))) continue;
+      const ids = asArray(data.Invoice_Line_Replacement_Data).flatMap((line: any) => shipToAddressIdsOf(line?.Ship_To_Address_Reference));
+      if (ids.length) invoices.push(ids);
+    }
+  }
+  learnedShipToCache.set(cacheKey, { at: Date.now(), invoices });
+  return invoices;
+}
+
+/**
+ * The stand-in ship-to for a company: the configured address first, otherwise the address its recent invoices use.
+ * Never an address Workday rejected. A failed lookup is a miss, not an error: the invoice then fails with the
+ * change-order message instead of a lookup failure.
+ */
+async function resolveShipToStandIn(
+  client: ResourceManagementClient,
+  options: buildSubmitInvoiceDataOptions,
+  rejectedAddressIds: string[]
+): Promise<ShipToStandInChoice | undefined> {
+  const company = companyReferenceOf(options);
+  const configuredMap = process.env[SHIP_TO_STANDIN_ENV];
+  const companyKeys = [company?.value, ...companyIdValues(options)];
+  const configured = configuredShipToStandIn(configuredMap, companyKeys, rejectedAddressIds);
+  if (configured) return { addressId: configured, source: 'config' };
+  if (configuredMap?.trim()) {
+    debug(`${SHIP_TO_STANDIN_ENV} has no usable entry for company ${company?.value ?? '(unknown)'} (it is keyed by the company WID or Company_Reference_ID the invoice carries); falling back to recent invoices`);
+  }
+  if (!company) {
+    debug('No stand-in ship-to address: the invoice has no company to look one up for');
+    return undefined;
+  }
+  try {
+    const learned = pickLearnedShipToStandIn(await recentCompanyShipToAddresses(client, company), rejectedAddressIds);
+    if (learned) {
+      debug(`Stand-in ship-to address ${learned.addressId} is on ${learned.invoiceCount} of ${learned.sampleSize} recent invoices of company ${company.value}`);
+      return { addressId: learned.addressId, source: 'workday' };
+    }
+    debug(`No stand-in ship-to address: ${SHIP_TO_STANDIN_ENV} has none for company ${company.value} and its recent invoices show no standard ship-to`);
+  } catch (error) {
+    debug('Could not look up a stand-in ship-to address from recent invoices:', summarizeSoapError(error));
+  }
+  return undefined;
+}
+
+async function resolveShipToStandInForFault(
+  client: ResourceManagementClient,
+  options: buildSubmitInvoiceDataOptions,
+  positions: number[]
+): Promise<(ShipToStandInChoice & { rejectedAddressIds: string[] }) | undefined> {
+  if (options.omitShipToAddress) return undefined;
+  const rows = rejectedShipToRows(options, positions);
+  if (rows.poLinked.length === 0) return undefined;
+  const choice = await resolveShipToStandIn(client, options, rows.addressIds);
+  return choice ? { ...choice, rejectedAddressIds: rows.addressIds } : undefined;
+}
+
+/**
+ * Turns the final Ship To failure on PO-linked lines into the message AP needs: the PO's ship-to address must be
+ * corrected with a change order. It only speaks for what ran: when no stand-in was looked up (the attempts ran out
+ * first) or the failed payload has no PO-linked row, Workday's own text is kept. Rows are read from the payload that
+ * failed, which is the one the fault's positions refer to.
+ */
+function shipToChangeOrderError(
+  sanitized: SanitizedSoapError,
+  error: unknown,
+  validationError: string,
+  failedOptions: buildSubmitInvoiceDataOptions,
+  standInLookedUp: boolean
+): SanitizedSoapError {
+  if (!standInLookedUp && !failedOptions.shipToStandIn) return sanitized;
+  const text = collectWorkdayValidationErrorText(error) || validationError;
+  if (!isInvalidShipToAddressError(text)) return sanitized;
+  const rows = rejectedShipToRows(failedOptions, invalidShipToAddressLinePositions(error));
+  if (rows.poLinked.length === 0) return sanitized;
+  sanitized.message = shipToChangeOrderMessage({
+    rejectedAddressIds: rows.addressIds,
+    standIn: failedOptions.shipToStandIn?.addressId,
+    originalMessage: sanitized.message,
+  });
+  return sanitized;
+}
+
 function isAdjustmentRequest(request: SupplierInvoiceSubmitRequest): request is SubmitSupplierInvoiceAdjustmentRequest {
   return 'Submit_Supplier_Invoice_Adjustment_Request' in request;
 }
@@ -2605,6 +2818,10 @@ async function submitSupplierInvoiceWithRepair({
   const validationTriggeredFields = new Set<FallbackField>();
   const priorFailures: SupplierInvoiceSubmitPriorFailure[] = [];
 
+  let shipToStandInLookedUp = false;
+  const failWith = (error: unknown, validationError: string, failedOptions: buildSubmitInvoiceDataOptions): Error =>
+    shipToChangeOrderError(sanitizeSoapError(error, priorFailures), error, validationError, failedOptions, shipToStandInLookedUp);
+
   let lastLoggedLines: { lines: string; attempt: number } | undefined;
   for (let attemptNumber = 1; attemptNumber <= MAX_SUPPLIER_INVOICE_SUBMIT_ATTEMPTS; attemptNumber += 1) {
     // One resolution per attempt, so the note's amount check describes exactly the payload sent.
@@ -2662,17 +2879,22 @@ async function submitSupplierInvoiceWithRepair({
           `Validation fault occurred after applying fallback/default value for invoice ${invoiceLabel}; skipping repair retries`,
           { operationName, appliedFallbacks: appliedFallbacksForField.map(fallback => fallback.label), validationError }
         );
-        throw sanitizeSoapError(error, priorFailures);
+        throw failWith(error, validationError, attemptBuildOptions);
       }
 
       if (attemptNumber === MAX_SUPPLIER_INVOICE_SUBMIT_ATTEMPTS) {
-        throw sanitizeSoapError(error, priorFailures);
+        throw failWith(error, validationError, attemptBuildOptions);
       }
 
+      if (validationFallbackField === 'shipToAddress') shipToStandInLookedUp = true;
+      const shipToStandIn = validationFallbackField === 'shipToAddress'
+        ? await resolveShipToStandInForFault(client, attemptBuildOptions, invalidShipToAddressLinePositions(error))
+        : undefined;
       const fallbackRetry = validationFallbackField
         ? getFallbackRetryBuildOptions(attemptBuildOptions, validationFallbackField, {
           paymentSchedules: isPaymentSchedulesOverrideError(error) || isPaymentSchedulesOverrideError(validationError),
           validation: error,
+          shipToStandIn,
         })
         : undefined;
       if (!fallbackRetry) {
@@ -2680,7 +2902,7 @@ async function submitSupplierInvoiceWithRepair({
           `Validation fault did not match a configured fallback/default retry for invoice ${invoiceLabel}; skipping repair retries`,
           { operationName, appliedFallbacks: appliedFallbacks.map(fallback => fallback.label), validationError }
         );
-        throw sanitizeSoapError(error, priorFailures);
+        throw failWith(error, validationError, attemptBuildOptions);
       }
 
       const nextBuildOptions = fallbackRetry.buildOptions;
@@ -2693,7 +2915,7 @@ async function submitSupplierInvoiceWithRepair({
           `Fallback/default retry repeated a previously failed payload for invoice ${invoiceLabel}; skipping repair retries`,
           { operationName, fallbackLabel: fallbackRetry.fallbackLabel, validationError }
         );
-        throw sanitizeSoapError(error, priorFailures);
+        throw failWith(error, validationError, attemptBuildOptions);
       }
 
       attemptBuildOptions = nextBuildOptions;

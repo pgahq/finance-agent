@@ -1,6 +1,8 @@
 import { debug } from '@pga/logger';
 import { loadPurchaseOrder, annotateSupplierInvoice, executeWorkdayQuery, getAllPaymentTerms, getAllWorkdayCompanies, getRelatedWorktagsForCostCenters, findSupplierInvoiceNumbersByTotal, getSupplierAcceptedCurrencies, getSupplierInvoiceAdjustmentStatus, getSupplierInvoiceEditability, getSupplierInvoiceSupplierWid, getSupplierInvoiceWithAttachments, lookupOriginalInvoice, getWorkdayConfig, isPurchaseOrderClosedForInvoicing, formatPurchaseOrderLineFallbackNotes, QUANTITY_PO_LINE_REFERENCE_LABEL, supplierInvoiceNumbersWithTotal, POSITIVE_PO_QUANTITY_LABEL, ZERO_AMOUNT_PO_LINES_LABEL, AMOUNT_ONLY_RETRY_LABEL, AMOUNT_ONLY_RETRY_PO_QUANTITY_LABEL, isPurchaseOrderLineAvailableForInvoicing, markPurchaseOrderLineAvailability, parsePurchaseOrder, parsePurchaseOrderLines, submitNewSupplierInvoice, submitSupplierInvoiceUpdate, ZENDESK_URL_ATTRIBUTE_ID } from '../lib/workday.js';
 import type { PurchaseOrderLine } from '../lib/workday.js';
+import { resetShipToStandInCache } from '../lib/workday.js';
+import { formatShipToStandInNotes } from '../lib/ship_to_stand_in.js';
 import { isWorkdayValidationError } from '../lib/invoice_validation_failures.js';
 import { normalizeSupplierInvoiceLineAmounts, resolveHeaderChargeAmounts } from '../lib/invoice_lines.js';
 import { EMPTY_RELATED_LOB } from '../lib/related_worktags.js';
@@ -8027,6 +8029,237 @@ describe('Workday utilities', () => {
             await expect(submitNewSupplierInvoiceForTest({ finalLines: shipToLines('ADDR-1') }))
               .rejects.toThrow('Ship To Address is Invalid');
             expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+          });
+
+          describe('stand-in ship-to on PO-linked lines (fictional)', () => {
+            const STAND_IN_ENV = 'WORKDAY_SHIP_TO_STANDIN_BY_COMPANY';
+            const poLines = (shipTo: string | null) => [
+              { lineOrder: 1, description: 'Staging rental', quantity: 1, unitCost: 100, extendedAmount: 100, purchaseOrderLineId: 'POL-1', shipToAddressId: shipTo },
+              { lineOrder: 2, description: 'Cable package', quantity: 1, unitCost: 50, extendedAmount: 50, purchaseOrderLineId: 'POL-1', shipToAddressId: shipTo },
+              { lineOrder: 3, description: 'Discount', quantity: 0, unitCost: -20, extendedAmount: -20, shipToAddressId: shipTo },
+            ];
+            const linkOf = (line: any) => line.Purchase_Order_Line_Reference?.ID?.[0]?.$value;
+            const recentInvoice = (...addressIds: string[]) => ({
+              Supplier_Invoice_Data: [{
+                Invoice_Line_Replacement_Data: addressIds.map(id => ({ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: id }] } })),
+              }],
+            });
+
+            beforeEach(() => {
+              resetShipToStandInCache();
+              delete process.env[STAND_IN_ENV];
+            });
+            afterEach(() => {
+              delete process.env[STAND_IN_ENV];
+              delete process.env.WORKDAY_DEFAULT_SUPPLIER_WID;
+              delete process.env.FALLBACK_PAYMENT_TERMS_ID;
+            });
+
+            const captureSubmits = (mockClient: any, outcomes: any[]) => {
+              const capturedRequests: any[] = [];
+              for (const outcome of outcomes) {
+                mockClient.Submit_Supplier_Invoice.mockImplementationOnce((request: any, callback: any) => {
+                  capturedRequests.push(request);
+                  callback(outcome === 'ok' ? null : outcome, outcome === 'ok' ? newInvoiceResponse : null);
+                });
+              }
+              return capturedRequests;
+            };
+
+            it('sends the configured stand-in on the PO-linked lines, keeps the PO link, and drops the unlinked line ship-to', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              const { classifyWorkdayValidationField } = require('../lib/workday_validation_field_agent.js');
+              classifyWorkdayValidationField.mockClear();
+              const mockClient = mockSoapClient();
+              const requests = captureSubmits(mockClient, [shipToFault(1, 2, 3), 'ok']);
+
+              const buildNotes = jest.fn((fallbacks: any[]) => `Notes${formatShipToStandInNotes(fallbacks, 'PO-000001')}`);
+              const result = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO'), buildNotes });
+
+              expect(result.success).toBe(true);
+              expect(classifyWorkdayValidationField).not.toHaveBeenCalled();
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+              expect(submittedLines(requests[0]).map(shipToOf)).toEqual(['ADDR-PO', 'ADDR-PO', 'ADDR-PO']);
+              const retried = submittedLines(requests[1]);
+              expect(retried.map(shipToOf)).toEqual(['ADDR-STANDARD', 'ADDR-STANDARD', undefined]);
+              expect(retried.map(linkOf)).toEqual(['POL-1', 'POL-1', undefined]);
+              expect(mockClient.Get_Supplier_Invoices.mock.calls.some(([request]: any[]) => request.Get_Supplier_Invoices_Request.Request_Criteria)).toBe(false);
+              const standIn = result.appliedFallbacks.find((fallback: any) => fallback.shipToStandIn);
+              expect(standIn).toMatchObject({
+                field: 'shipToAddress',
+                dueToValidationError: true,
+                shipToStandIn: { addressId: 'ADDR-STANDARD', source: 'config', rejectedAddressIds: ['ADDR-PO'], lineCount: 2 },
+              });
+              expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+                expect.objectContaining({ field: 'shipToAddress', label: expect.stringContaining('omitted line ship-to address') }),
+              ]));
+              const memo = buildNotes.mock.results[buildNotes.mock.results.length - 1].value as string;
+              expect(memo).toContain("Ship-to stand-in: Workday rejected PO-000001's ship-to address (ADDR-PO)");
+              expect(memo).toContain('2 PO-linked invoice lines still reference the PO lines');
+              expect(memo).toContain('temporary stand-in ship-to address, ADDR-STANDARD');
+              expect(memo).toContain('change order');
+            });
+
+            it('learns the stand-in from the company\'s recent invoices when none is configured', async () => {
+              const mockClient = mockSoapClient();
+              mockClient.Get_Supplier_Invoices.mockImplementation((request: any, callback: any) => {
+                expect(request.Get_Supplier_Invoices_Request.Request_Criteria.Company_Reference[0].ID[0].$value).toBe(mockCompanyID);
+                callback(null, {
+                  Response_Results: { Total_Pages: 1 },
+                  Response_Data: {
+                    Supplier_Invoice: [
+                      recentInvoice('ADDR-USUAL'),
+                      recentInvoice('ADDR-USUAL', 'ADDR-OTHER'),
+                      recentInvoice('ADDR-USUAL'),
+                      recentInvoice('ADDR-USUAL'),
+                      recentInvoice('ADDR-OTHER'),
+                      { Supplier_Invoice_Data: [{ Invoice_Cancel_Reason_Reference: { ID: [] }, Invoice_Line_Replacement_Data: [{ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: 'ADDR-CANCELED' }] } }] }] },
+                    ],
+                  },
+                });
+              });
+              const requests = captureSubmits(mockClient, [shipToFault(1, 2), 'ok']);
+
+              const result = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 2) });
+
+              expect(result.success).toBe(true);
+              expect(submittedLines(requests[1]).map(shipToOf)).toEqual(['ADDR-USUAL', 'ADDR-USUAL']);
+              expect(result.appliedFallbacks.find((fallback: any) => fallback.shipToStandIn)).toMatchObject({
+                shipToStandIn: { addressId: 'ADDR-USUAL', source: 'workday' },
+              });
+            });
+
+            it('never uses the rejected address as the stand-in', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-PO`;
+              const mockClient = mockSoapClient();
+              captureSubmits(mockClient, [shipToFault(1, 2), shipToFault(1, 2)]);
+
+              await expect(submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 2) }))
+                .rejects.toThrow('needs a change order');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+            });
+
+            it('fails with the change-order message when Workday rejects the stand-in too', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              const mockClient = mockSoapClient();
+              mockClient.Submit_Supplier_Invoice.mockImplementation((_request: any, callback: any) => {
+                callback(shipToFault(1, 2), null);
+              });
+
+              const failure = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 2) }).catch((error: Error) => error);
+
+              expect(failure).toBeInstanceOf(Error);
+              expect((failure as Error).message).toContain('(ADDR-PO) and the stand-in ship-to address ADDR-STANDARD as well');
+              expect((failure as Error).message).toContain("The PO's ship-to address needs a change order");
+              expect((failure as Error).message).toContain('No invoice was created');
+              expect((failure as Error).message).toContain('The Provided Ship To Address is Invalid');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+            });
+
+            it('runs the omit retry and then fails with the change-order message when no stand-in resolves', async () => {
+              const mockClient = mockSoapClient();
+              const requests = captureSubmits(mockClient, [shipToFault(1, 2), shipToFault(1, 2)]);
+
+              const failure = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 2) }).catch((error: Error) => error);
+
+              expect((failure as Error).message).toContain('no stand-in ship-to address could be found for this company (WORKDAY_SHIP_TO_STANDIN_BY_COMPANY has no entry for it');
+              expect((failure as Error).message).toContain('needs a change order');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+              expect(submittedLines(requests[1]).map(shipToOf)).toEqual([undefined, undefined]);
+            });
+
+            it('keeps Workday\'s text when the attempts ran out before a ship-to retry', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              process.env.FALLBACK_PAYMENT_TERMS_ID = 'fallback-payment-terms-id';
+              const mockClient = mockSoapClient();
+              const faultWith = (message: string) => Object.assign(new Error(message), {
+                detail: { Validation_Fault: { Validation_Error: { Message: message } } },
+              });
+              captureSubmits(mockClient, [
+                faultWith('Due Date must not be earlier than Invoice Date.'),
+                faultWith('Payment Terms NET_99 are not valid for this supplier.'),
+                shipToFault(1, 2),
+              ]);
+
+              const failure = await submitNewSupplierInvoiceForTest({
+                invoiceDate: '2026-10-10', dueDate: '2026-11-11', paymentTermsId: 'NET_99', finalLines: poLines('ADDR-PO').slice(0, 2),
+              }).catch((error: Error) => error);
+
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(3);
+              expect((failure as Error).message).toContain('The Provided Ship To Address is Invalid');
+              expect((failure as Error).message).not.toContain('change order');
+              expect((failure as Error).message).not.toContain('stand-in');
+            });
+
+            it('does not count the agent\'s own stand-in invoices when learning the address', async () => {
+              const mockClient = mockSoapClient();
+              const standInInvoice = (id: string, asList: boolean) => {
+                const info = { Work_Queue_Notes: 'FINANCE AGENT:\n\nShip-to stand-in: Workday rejected the purchase order\'s ship-to' };
+                return {
+                  Supplier_Invoice_Data: [{
+                    Work_Queue_Information_Data: asList ? [info] : info,
+                    Invoice_Line_Replacement_Data: [{ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: id }] } }],
+                  }],
+                };
+              };
+              mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+                callback(null, {
+                  Response_Results: { Total_Pages: 1 },
+                  Response_Data: {
+                    Supplier_Invoice: [recentInvoice('ADDR-USUAL'), recentInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL', false), standInInvoice('ADDR-USUAL', true), standInInvoice('ADDR-USUAL', true)],
+                  },
+                });
+              });
+              captureSubmits(mockClient, [shipToFault(1), shipToFault(1)]);
+
+              await expect(submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 1) }))
+                .rejects.toThrow('needs a change order');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+            });
+
+            it('treats a failed recent-invoice lookup as no stand-in', async () => {
+              const mockClient = mockSoapClient();
+              mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => callback(new Error('lookup unavailable'), null));
+              captureSubmits(mockClient, [shipToFault(1), shipToFault(1)]);
+
+              await expect(submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 1) }))
+                .rejects.toThrow('needs a change order');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
+            });
+
+            it('does not use a stand-in when the fault names only unlinked lines', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              const mockClient = mockSoapClient();
+              const requests = captureSubmits(mockClient, [shipToFault(3), 'ok']);
+
+              const result = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO') });
+
+              expect(submittedLines(requests[1]).map(shipToOf)).toEqual(['ADDR-PO', 'ADDR-PO', undefined]);
+              expect(result.appliedFallbacks.some((fallback: any) => fallback.shipToStandIn)).toBe(false);
+              expect(result.appliedFallbacks).toEqual(expect.arrayContaining([
+                expect.objectContaining({ field: 'shipToAddress', label: expect.stringContaining('omitted line ship-to address') }),
+              ]));
+            });
+
+            it('sends the stand-in when a PO-linked line the fault named carried no ship-to', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              const mockClient = mockSoapClient();
+              const requests = captureSubmits(mockClient, [shipToFault(1, 2), 'ok']);
+
+              await submitNewSupplierInvoiceForTest({ finalLines: poLines(null).slice(0, 2) });
+
+              expect(submittedLines(requests[1]).map(shipToOf)).toEqual(['ADDR-STANDARD', 'ADDR-STANDARD']);
+            });
+
+            it('matches the configured company by Company_Reference_ID and accepts a JSON map', async () => {
+              process.env[STAND_IN_ENV] = JSON.stringify({ 'CO-FICTIONAL': 'ADDR-JSON' });
+              const mockClient = mockSoapClient();
+              const requests = captureSubmits(mockClient, [shipToFault(1), 'ok']);
+
+              await submitNewSupplierInvoiceForTest({ companyWID: 'co-fictional', companyReferenceType: 'Company_Reference_ID', finalLines: poLines('ADDR-PO').slice(0, 1) });
+
+              expect(submittedLines(requests[1]).map(shipToOf)).toEqual(['ADDR-JSON']);
+            });
           });
         });
 
