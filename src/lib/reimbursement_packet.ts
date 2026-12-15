@@ -9,7 +9,8 @@ import { eventLastDayOf, invoiceDatesStatedInNote } from './event_dates.js';
 import { htmlToText } from './html_text.js';
 import { attachmentContentParts, convertOfficeAttachmentsForModel } from './invoice_ocr.js';
 import { supplierNamesMatch } from './po_supplier.js';
-import { findUniqueSupplierByNameEvidence } from './supplier_match.js';
+import { findUniquePayeeByName } from './supplier_match.js';
+import { payeeNamesMatch, stripNameCredentials } from './person_name.js';
 import { extractSupplierNoteHints, resolveSupplierIdFromText, resolveSupplierIdHints } from './supplier_note_hints.js';
 import type { InvoiceData, PresignedAttachment } from './types.js';
 import type { InvoiceEnrichmentResult } from '../prompts/enrich_invoice_prompt.js';
@@ -89,6 +90,11 @@ export interface AppliedReimbursement {
      * object to carry it on).
      */
     conversationIdMismatch?: { supplierId: string; supplierName: string };
+    /**
+     * Set when the form's name was matched to the supplier only by ignoring a credential, a middle name or initial,
+     * a generation suffix, or name order (first and last name still agree). Surfaced so AP can see the two spellings.
+     */
+    nameDiffers?: true;
   };
   amount: number;
   amountLabel: string;
@@ -338,7 +344,7 @@ function payableTotalLabel(value: string | null | undefined): string | undefined
 
 function nameWords(value: string | null): Set<string> {
   return new Set(
-    (value ?? '').toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 1)
+    stripNameCredentials(value ?? '').toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 1)
   );
 }
 
@@ -856,18 +862,25 @@ async function resolvePayee(
     if (packet.payeeSupplierIdFromOneRead) {
       const otherIds = extractSupplierNoteHints(emailContext?.plainTextBody).supplierIds.filter((id) => id !== supplierId);
       const conflict = (await resolveSupplierIdHints(db, otherIds))
-        .find((other) => other.supplierName && supplierNamesMatch(nameOnForm, other.supplierName));
+        .find((other) => other.supplierName && payeeNamesMatch(nameOnForm, other.supplierName));
       if (conflict) {
         return { failure: `Supplier ID ${supplierId}, found by only one of the two packet reads, conflicts with Supplier ID ${conflict.supplierId} named in the Intercom conversation` };
       }
     }
     const [hint] = await resolveSupplierIdHints(db, [supplierId]);
     if (!hint) return { failure: `Supplier ID ${supplierId} is not in the supplier cache` };
-    if (!hint.supplierName || !supplierNamesMatch(nameOnForm, hint.supplierName)) {
+    if (!hint.supplierName || !payeeNamesMatch(nameOnForm, hint.supplierName)) {
       return { failure: `Supplier ID ${supplierId} belongs to ${hint.supplierName ?? 'a supplier with no name'}, which does not match ${nameOnForm}` };
     }
     if (hint.workdayId === defaultSupplierWid) return { failure: `Supplier ID ${supplierId} is the default supplier` };
-    return { workdayId: hint.workdayId, supplierName: hint.supplierName, supplierId, nameOnForm, matchedBy: 'supplier_id' };
+    return {
+      workdayId: hint.workdayId,
+      supplierName: hint.supplierName,
+      supplierId,
+      nameOnForm,
+      matchedBy: 'supplier_id',
+      ...(supplierNamesMatch(nameOnForm, hint.supplierName) ? {} : { nameDiffers: true as const }),
+    };
   }
 
   // No Supplier ID was printed on the form or in the email. AP (or the supplier) may still have named the
@@ -880,6 +893,7 @@ async function resolvePayee(
   // (conversation parts only, no source email) rather than plainTextBody.
   const noteLookup = await resolveSupplierIdFromText(db, emailContext?.plainTextBody, nameOnForm, {
     excludeWorkdayIds: [defaultSupplierWid],
+    namesMatch: payeeNamesMatch,
   });
   if (noteLookup.outcome === 'resolved') {
     return {
@@ -888,6 +902,7 @@ async function resolvePayee(
       supplierId: noteLookup.supplierId,
       nameOnForm,
       matchedBy: 'supplier_id_conversation',
+      ...(supplierNamesMatch(nameOnForm, noteLookup.supplierName) ? {} : { nameDiffers: true as const }),
     };
   }
   if (noteLookup.outcome === 'excluded') {
@@ -908,8 +923,8 @@ async function resolvePayee(
     ? ` (a Supplier ID named in the Intercom conversation, ${unmatchedNote.supplierId}, belongs to ${unmatchedNote.supplierName}, not ${nameOnForm}, and was not used)`
     : '';
 
-  const match = await findUniqueSupplierByNameEvidence(db, {
-    printedName: nameOnForm,
+  const match = await findUniquePayeeByName(db, {
+    name: nameOnForm,
     excludeWorkdayIds: [defaultSupplierWid],
   });
   if (!match) return { failure: `no single supplier in the cache matches the payee name ${nameOnForm}${mismatchAside}` };
@@ -919,6 +934,7 @@ async function resolvePayee(
     ...(match.supplierId ? { supplierId: match.supplierId } : {}),
     nameOnForm,
     matchedBy: 'name',
+    ...(supplierNamesMatch(nameOnForm, match.supplierName) ? {} : { nameDiffers: true as const }),
     ...(unmatchedNote ? { conversationIdMismatch: unmatchedNote } : {}),
   };
 }
@@ -1068,9 +1084,16 @@ function conversationIdMismatchSentence(mismatch: { supplierId: string; supplier
   return mismatch ? ` A Supplier ID named in the Intercom conversation, ${mismatch.supplierId} (${mismatch.supplierName}), does not match ${nameOnForm} and was not used.` : '';
 }
 
+/** Says so when the form's name and the supplier's name differ in parts that were ignored, so AP sees both spellings. */
+function nameDiffersSentence(payee: AppliedReimbursement['payee']): string {
+  return payee.nameDiffers
+    ? ` The name on the form (${payee.nameOnForm}) differs from the Workday supplier name (${payee.supplierName}) only in parts that were ignored (a credential, middle name or initial, suffix, or name order); the first and last names match.`
+    : '';
+}
+
 function supplierReason(reimbursement: AppliedReimbursement): string {
   const { payee } = reimbursement;
-  return `Reimbursement payee ${payee.nameOnForm} matched Workday supplier ${payee.supplierId ? `${payee.supplierId} ` : ''}${payee.supplierName} by ${matchedByPhrase(payee.matchedBy, payee.supplierId)}.${conversationIdMismatchSentence(payee.conversationIdMismatch, payee.nameOnForm)} The merchant on receipts or folios was not used as the supplier.`;
+  return `Reimbursement payee ${payee.nameOnForm} matched Workday supplier ${payee.supplierId ? `${payee.supplierId} ` : ''}${payee.supplierName} by ${matchedByPhrase(payee.matchedBy, payee.supplierId)}.${nameDiffersSentence(payee)}${conversationIdMismatchSentence(payee.conversationIdMismatch, payee.nameOnForm)} The merchant on receipts or folios was not used as the supplier.`;
 }
 
 /** The invoice the packet stands for, in place of reading the folio as an invoice. One line at the approved amount. */
@@ -1288,7 +1311,7 @@ export function reimbursementNote(reimbursement: AppliedReimbursement, outcome: 
   const checked = math ? ` The reads of the form did not give one agreed total, so it was checked against the form's own arithmetic: the column totals (${columns}) add up to it, and each column's line items add up to its column total.` : '';
   const named = `the ${reimbursement.totalLabel ?? 'Amount to Pay'} on the reimbursement form`;
   const mismatch = conversationIdMismatchSentence(payee.conversationIdMismatch, payee.nameOnForm);
-  return `Reimbursement packet: invoiced to ${who} for ${reimbursement.amountLabel}, ${named}.${cap}${checked}${invoiceDateSentence(reimbursement, outcome)}${mismatch} Receipts and folios in the packet are supporting documents only; their rooms, taxes, and totals were not booked.`;
+  return `Reimbursement packet: invoiced to ${who} for ${reimbursement.amountLabel}, ${named}.${cap}${checked}${invoiceDateSentence(reimbursement, outcome)}${nameDiffersSentence(payee)}${mismatch} Receipts and folios in the packet are supporting documents only; their rooms, taxes, and totals were not booked.`;
 }
 
 /** Lines for the Slack success post. */
@@ -1301,6 +1324,7 @@ export function reimbursementSlackLines(reimbursement: AppliedReimbursement, out
     ...(reimbursement.confirmedByFormMath
       ? ["Check the total first: the reads of the form did not give one agreed total, and the form's own arithmetic confirmed it (the column totals and each column's line items add up)."]
       : []),
+    ...(payee.nameDiffers ? [`Note:${nameDiffersSentence(payee)}`.trim()] : []),
     ...(payee.conversationIdMismatch
       ? [`Note:${conversationIdMismatchSentence(payee.conversationIdMismatch, payee.nameOnForm)}`.trim()]
       : []),

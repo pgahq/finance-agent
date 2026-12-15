@@ -107,7 +107,7 @@ export async function resolveSupplierIdFromText(
   db: DatabaseConnection,
   text: string | null | undefined,
   expectedName: string,
-  options: { excludeWorkdayIds?: Array<string | undefined> } = {}
+  options: { excludeWorkdayIds?: Array<string | undefined>; namesMatch?: (expectedName: string, supplierName: string) => boolean } = {}
 ): Promise<SupplierIdFromTextResult> {
   const { supplierIds } = extractSupplierNoteHints(text);
   if (supplierIds.length === 0) return { outcome: 'none' };
@@ -117,7 +117,7 @@ export async function resolveSupplierIdFromText(
   const [hint] = await resolveSupplierIdHints(db, [supplierId]);
   if (!hint) return { outcome: 'not_cached', supplierId };
 
-  if (!hint.supplierName || !supplierNamesMatch(expectedName, hint.supplierName)) {
+  if (!hint.supplierName || !(options.namesMatch ?? supplierNamesMatch)(expectedName, hint.supplierName)) {
     return { outcome: 'name_mismatch', supplierId, workdayId: hint.workdayId, supplierName: hint.supplierName ?? '' };
   }
 
