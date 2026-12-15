@@ -17,7 +17,7 @@ AP's review is a backstop, not a substitute for checks in the code. Do not rely 
 
 ### Reimbursement packets and the default supplier
 
-A reimbursement packet is invoiced to the payee the form names, for the form's Amount to Pay, and never to the supplier on a folio or receipt. When the payee or the approved amount cannot be picked confidently, no invoice is created and the run posts a manual-entry message to Slack. `submitNewSupplierInvoice` takes `keepSupplier` for these invoices, which disables the repair retry on the default supplier (`WORKDAY_DEFAULT_SUPPLIER_WID`) so a payment to a person is never moved to a generic supplier. Details are in `integrations-and-external-contracts` ("Expense reimbursement packets").
+A reimbursement packet is invoiced to the payee the form names (a credential after the name, a missing middle name or initial, and name order are ignored when matching a supplier, but first and last name must agree and a second matching supplier stops the packet), for the form's Amount to Pay, and never to the supplier on a folio or receipt. When the payee or the approved amount cannot be picked confidently, no invoice is created and the run posts a manual-entry message to Slack. `submitNewSupplierInvoice` takes `keepSupplier` for these invoices, which disables the repair retry on the default supplier (`WORKDAY_DEFAULT_SUPPLIER_WID`) so a payment to a person is never moved to a generic supplier. Details are in `integrations-and-external-contracts` ("Expense reimbursement packets").
 
 ### Credit memos are booked as Supplier Invoice Adjustments
 

@@ -512,6 +512,9 @@ describe('packetDisagreement', () => {
   it('treats a missing middle initial as the same person, but not a dropped name or a different one', () => {
     expect(packetDisagreement(packet({ payeeName: 'Morgan Ellery' }), packet({ payeeName: 'MORGAN T ELLERY' }))).toBeUndefined();
     expect(packetDisagreement(packet({ payeeName: 'Jane Doe' }), packet({ payeeName: 'Jane Doe Smith' }))).toBe('the payee');
+    expect(packetDisagreement(packet({ payeeName: 'Morgan Ellery, PGA' }), packet({ payeeName: 'MORGAN T ELLERY' }))).toBeUndefined();
+    expect(packetDisagreement(packet({ payeeName: 'Morgan Ellery, PGA, CGCS' }), packet({ payeeName: 'Morgan Ellery' }))).toBeUndefined();
+    expect(packetDisagreement(packet({ payeeName: 'Morgan Ellery, PGA' }), packet({ payeeName: 'Morgan Ellory, PGA' }))).toBe('the payee');
     expect(packetDisagreement(packet({ payeeName: 'Morgan Ellery' }), packet({ payeeName: 'Morgan Ellory' }))).toBe('the payee');
   });
 

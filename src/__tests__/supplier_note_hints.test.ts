@@ -5,6 +5,7 @@ import {
   resolveSupplierIdFromText,
   resolveSupplierIdHints,
 } from '../lib/supplier_note_hints.js';
+import { payeeNamesMatch } from '../lib/person_name.js';
 
 describe('supplier_note_hints', () => {
   describe('extractSupplierNoteHints', () => {
@@ -139,6 +140,14 @@ describe('supplier_note_hints', () => {
       const db = queryReturning([{ workday_id: 'wid-hotel', metadata: { supplierId: 'S-100011', supplierName: 'HARBOR VIEW HOTEL LLC' } }]);
       const result = await resolveSupplierIdFromText(db, 'Use S-100011.', 'Jordan Reyes');
       expect(result).toEqual({ outcome: 'name_mismatch', supplierId: 'S-100011', workdayId: 'wid-hotel', supplierName: 'HARBOR VIEW HOTEL LLC' });
+    });
+
+    it('uses the caller\'s name rule when one is given', async () => {
+      const row = { workday_id: 'wid-quinn', metadata: { supplierId: 'S-100020', supplierName: 'QUINN MARLOWE HARTWELL' } };
+      await expect(resolveSupplierIdFromText(queryReturning([row]), 'Use S-100020.', 'Quinn Hartwell, PGA'))
+        .resolves.toMatchObject({ outcome: 'name_mismatch' });
+      await expect(resolveSupplierIdFromText(queryReturning([row]), 'Use S-100020.', 'Quinn Hartwell, PGA', { namesMatch: payeeNamesMatch }))
+        .resolves.toEqual({ outcome: 'resolved', supplierId: 'S-100020', workdayId: 'wid-quinn', supplierName: 'QUINN MARLOWE HARTWELL' });
     });
 
     it('is not_cached when the Supplier ID named in the text is not in the supplier cache', async () => {

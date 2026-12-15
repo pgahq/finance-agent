@@ -1,5 +1,6 @@
 import { debug } from '@pga/logger';
 import { findDocumentsContainingWords, findSuppliersByNameWord, type DatabaseConnection } from './database.js';
+import { parsePersonName, payeeNamesMatch, stripNameCredentials } from './person_name.js';
 import { nameTokens, namesShareToken, supplierNamesMatch } from './po_supplier.js';
 
 export interface SupplierRecord {
@@ -190,6 +191,57 @@ export async function findUniqueSupplierByNameEvidence(
     accepted: confirmed?.workdayId,
   });
   return confirmed;
+}
+
+/**
+ * Finds the one cached supplier a reimbursement payee name stands for. A person's name matches on first and last
+ * name, so a credential after it ("Jane Doe, PGA") or a middle name only one side carries does not hide the supplier;
+ * every cached supplier that matches that way counts, so a second one (a longer-middle-name record next to an exact
+ * one) leaves the payee ambiguous. A generation suffix (Jr, Sr, III) must be on both names or neither, since a name alone
+ * cannot tell father from son. A name that is not plainly a person's goes through the strict business lookup.
+ * Never guesses: more than one match, or a full page of candidates, returns undefined.
+ */
+export async function findUniquePayeeByName(
+  db: DatabaseConnection,
+  input: { name: string; excludeWorkdayIds?: Array<string | undefined> }
+): Promise<SupplierNameMatch | undefined> {
+  const person = parsePersonName(input.name);
+  if (!person) {
+    return findUniqueSupplierByNameEvidence(db, { printedName: stripNameCredentials(input.name), excludeWorkdayIds: input.excludeWorkdayIds });
+  }
+
+  const words = [...new Set([person.first, person.last].flatMap((word) => word.split(/[^a-z0-9]+/)).filter((word) => word.length >= 2))];
+  const rows = words.length > 0 ? await findDocumentsContainingWords(db, 'supplier', words, SUPPLIER_CANDIDATE_LIMIT) : [];
+  const truncated = rows.length >= SUPPLIER_CANDIDATE_LIMIT;
+  const excluded = new Set((input.excludeWorkdayIds ?? []).filter((id): id is string => Boolean(id)));
+
+  const matches: SupplierNameMatch[] = [];
+  for (const row of rows) {
+    if (excluded.has(row.workday_id)) continue;
+    const record = supplierRecordFromDocument(row);
+    const recordNames = [record.supplierName, ...record.alternateNames].filter(Boolean);
+    const matched = recordNames.find((name) => payeeNamesMatch(input.name, name, { requireSameGeneration: true }));
+    if (!matched) continue;
+    matches.push({
+      workdayId: row.workday_id,
+      supplierName: record.supplierName,
+      ...(record.supplierId ? { supplierId: record.supplierId } : {}),
+      evidence: [`payee name "${input.name}" matches ${matched === record.supplierName ? 'supplier name' : 'alternate name'} "${matched}"`],
+      sources: ['printed'],
+      recordNames,
+    });
+  }
+
+  const [only] = matches;
+  const accepted = !truncated && matches.length === 1 ? only : undefined;
+  debug('Payee name lookup', {
+    name: input.name,
+    words,
+    truncated,
+    matched: matches.map((match) => ({ workdayId: match.workdayId, supplierId: match.supplierId, supplierName: match.supplierName })),
+    accepted: accepted?.workdayId,
+  });
+  return accepted;
 }
 
 /**
