@@ -9,6 +9,9 @@
 
 export const SHIP_TO_STANDIN_ENV = 'WORKDAY_SHIP_TO_STANDIN_BY_COMPANY';
 
+/** Starts the stand-in paragraph in the Workday note; the learned lookup skips invoices that carry it. */
+export const SHIP_TO_STANDIN_NOTE_MARKER = 'Ship-to stand-in:';
+
 export type ShipToStandInSource = 'config' | 'workday';
 
 export interface ShipToStandInChoice {
@@ -141,7 +144,7 @@ interface ShipToStandInNoteSource {
 export function formatShipToStandInNotes(fallbacks: ShipToStandInNoteSource[], purchaseOrderNumber?: string): string {
   return fallbacks
     .filter(fallback => fallback.field === 'shipToAddress' && fallback.shipToStandIn)
-    .map(fallback => `\n\nShip-to stand-in: ${shipToStandInNote(fallback.shipToStandIn as ShipToStandInDetails, purchaseOrderNumber)}`)
+    .map(fallback => `\n\n${SHIP_TO_STANDIN_NOTE_MARKER} ${shipToStandInNote(fallback.shipToStandIn as ShipToStandInDetails, purchaseOrderNumber)}`)
     .join('');
 }
 
@@ -154,6 +157,6 @@ export function shipToChangeOrderMessage(input: {
   const rejected = `Workday rejected the ship-to address on the PO-linked invoice lines (${listIds(input.rejectedAddressIds)})`;
   const tail = input.standIn
     ? `${rejected} and the stand-in ship-to address ${input.standIn} as well.`
-    : `${rejected}, and no stand-in ship-to address is configured (${SHIP_TO_STANDIN_ENV}) or could be learned for this company.`;
+    : `${rejected}, and no stand-in ship-to address could be found for this company (${SHIP_TO_STANDIN_ENV} has no entry for it and its recent invoices show no standard one).`;
   return `${tail} The PO's ship-to address needs a change order before this invoice can be created. No invoice was created. Workday said: ${input.originalMessage}`;
 }

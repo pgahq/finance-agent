@@ -74,9 +74,10 @@ Parameters:
     Type: String
     Description: >-
       Standard ship-to Address_ID per company, used as a temporary stand-in on PO-linked invoice lines when Workday
-      rejects the PO line's ship-to address. JSON ({"<company WID or Company_Reference_ID>":"<Address_ID>"}) or
-      "company=Address_ID;company2=Address_ID". Empty means the agent learns the address from the company's recent
-      invoices (set per environment in CircleCI).
+      rejects the PO line's ship-to address. JSON ({"<company WID>":"<Address_ID>"}) or
+      "company=Address_ID;company2=Address_ID". Key it by the company WID: a company that comes from the PO is
+      always identified by its WID, and a Company_Reference_ID key matches only when the invoice carries that ID.
+      Empty means the agent learns the address from the company's recent invoices (set per environment in CircleCI).
     Default: ""
   JevAuditMode:
     Type: String

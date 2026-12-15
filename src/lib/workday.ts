@@ -3,7 +3,7 @@ import path from 'path';
 import { OMITTED_EVENT_FALLBACK_LABEL } from './event_worktag.js';
 import { isWorkdayValidationError, parseWorkdayValidationDetails, summarizeValidationError, humanWorkdayValidationMessage, isLineOfBusinessRelatedWorktagError, isRequiredLineOfBusinessWorktagError, isQuantityUnitExtendedMismatchError, isLineQuantityOrUnitCostPrecisionError, isAssigneeValidationError, isTaxApplicabilityValidationError, isIntercompanyValidationError, isClosedPurchaseOrderLineError, collectWorkdayValidationErrorText, getWorkdayValidationFault, isConfigurableAttributeValidationError, isDuplicateSuppliersInvoiceNumberError, isDuplicateWorktagTypeError, isQuantityDistributionSplitError, isPositiveQuantityRequiredForPoLineError, isSupplierNotAllowedForPurchaseOrderError, isInvalidShipToAddressError, invalidIdValuesIn, invalidShipToAddressLinePositions, isDueDateValidationError, isPaymentSchedulesOverrideError } from './invoice_validation_failures.js';
 import { classifyWorkdayValidationField } from './workday_validation_field_agent.js';
-import { configuredShipToStandIn, pickLearnedShipToStandIn, SHIP_TO_STANDIN_ENV, shipToChangeOrderMessage, shipToStandInLabel, type ShipToStandInChoice, type ShipToStandInDetails } from './ship_to_stand_in.js';
+import { configuredShipToStandIn, pickLearnedShipToStandIn, SHIP_TO_STANDIN_ENV, SHIP_TO_STANDIN_NOTE_MARKER, shipToChangeOrderMessage, shipToStandInLabel, type ShipToStandInChoice, type ShipToStandInDetails } from './ship_to_stand_in.js';
 import { daysBetween, MAX_DUE_DATE_DAYS_AFTER_INVOICE } from './due_date.js';
 import type { FinalInvoiceLine } from './invoice_lines.js';
 import { DEFAULT_INVOICE_CURRENCY, type SupplierCurrencies } from './invoice_currency.js';
@@ -2608,6 +2608,12 @@ function companyReferenceOf(options: buildSubmitInvoiceDataOptions): { type: str
   return id?.$value ? { type: id.$attributes?.type ?? 'WID', value: id.$value } : undefined;
 }
 
+function companyIdValues(options: buildSubmitInvoiceDataOptions): string[] {
+  return ([] as any[]).concat(options.currentInvoice?.Company_Reference?.ID ?? [])
+    .map((id: any) => id?.$value)
+    .filter((value: unknown): value is string => typeof value === 'string' && value.length > 0);
+}
+
 /** The ship-to Address_IDs each recent, live invoice of the company carries on its lines (one set per invoice). */
 async function recentCompanyShipToAddresses(
   client: ResourceManagementClient,
@@ -2637,6 +2643,8 @@ async function recentCompanyShipToAddresses(
     for (const invoice of asArray(response?.Response_Data?.Supplier_Invoice)) {
       const data: any = asArray((invoice as any)?.Supplier_Invoice_Data)[0];
       if (!data || invoiceIsCanceledOrDenied(data)) continue;
+      // The agent's own stand-in invoices must not vote for the address they borrowed.
+      if (String(data.Work_Queue_Information_Data?.Work_Queue_Notes ?? '').includes(SHIP_TO_STANDIN_NOTE_MARKER)) continue;
       const ids = asArray(data.Invoice_Line_Replacement_Data).flatMap((line: any) => shipToAddressIdsOf(line?.Ship_To_Address_Reference));
       if (ids.length) invoices.push(ids);
     }
@@ -2656,8 +2664,13 @@ async function resolveShipToStandIn(
   rejectedAddressIds: string[]
 ): Promise<ShipToStandInChoice | undefined> {
   const company = companyReferenceOf(options);
-  const configured = configuredShipToStandIn(process.env[SHIP_TO_STANDIN_ENV], [company?.value], rejectedAddressIds);
+  const configuredMap = process.env[SHIP_TO_STANDIN_ENV];
+  const companyKeys = [company?.value, ...companyIdValues(options)];
+  const configured = configuredShipToStandIn(configuredMap, companyKeys, rejectedAddressIds);
   if (configured) return { addressId: configured, source: 'config' };
+  if (configuredMap?.trim()) {
+    debug(`${SHIP_TO_STANDIN_ENV} has no usable entry for company ${company?.value ?? '(unknown)'} (it is keyed by the company WID or Company_Reference_ID the invoice carries); falling back to recent invoices`);
+  }
   if (!company) {
     debug('No stand-in ship-to address: the invoice has no company to look one up for');
     return undefined;
@@ -2688,19 +2701,22 @@ async function resolveShipToStandInForFault(
 }
 
 /**
- * Turns the final Ship To failure on PO-linked lines into the message AP needs: the PO's ship-to must be corrected
- * with a change order. Any other failure is returned as it was.
+ * Turns the final Ship To failure on PO-linked lines into the message AP needs: the PO's ship-to address must be
+ * corrected with a change order. It only speaks for what ran: when no stand-in was looked up (the attempts ran out
+ * first) or the failed payload has no PO-linked row, Workday's own text is kept. Rows are read from the payload that
+ * failed, which is the one the fault's positions refer to.
  */
 function shipToChangeOrderError(
   sanitized: SanitizedSoapError,
   error: unknown,
   validationError: string,
-  initialOptions: buildSubmitInvoiceDataOptions,
-  failedOptions: buildSubmitInvoiceDataOptions
+  failedOptions: buildSubmitInvoiceDataOptions,
+  standInLookedUp: boolean
 ): SanitizedSoapError {
+  if (!standInLookedUp && !failedOptions.shipToStandIn) return sanitized;
   const text = collectWorkdayValidationErrorText(error) || validationError;
   if (!isInvalidShipToAddressError(text)) return sanitized;
-  const rows = rejectedShipToRows(initialOptions, invalidShipToAddressLinePositions(error));
+  const rows = rejectedShipToRows(failedOptions, invalidShipToAddressLinePositions(error));
   if (rows.poLinked.length === 0) return sanitized;
   sanitized.message = shipToChangeOrderMessage({
     rejectedAddressIds: rows.addressIds,
@@ -2802,8 +2818,9 @@ async function submitSupplierInvoiceWithRepair({
   const validationTriggeredFields = new Set<FallbackField>();
   const priorFailures: SupplierInvoiceSubmitPriorFailure[] = [];
 
+  let shipToStandInLookedUp = false;
   const failWith = (error: unknown, validationError: string, failedOptions: buildSubmitInvoiceDataOptions): Error =>
-    shipToChangeOrderError(sanitizeSoapError(error, priorFailures), error, validationError, buildOptions, failedOptions);
+    shipToChangeOrderError(sanitizeSoapError(error, priorFailures), error, validationError, failedOptions, shipToStandInLookedUp);
 
   let lastLoggedLines: { lines: string; attempt: number } | undefined;
   for (let attemptNumber = 1; attemptNumber <= MAX_SUPPLIER_INVOICE_SUBMIT_ATTEMPTS; attemptNumber += 1) {
@@ -2869,6 +2886,7 @@ async function submitSupplierInvoiceWithRepair({
         throw failWith(error, validationError, attemptBuildOptions);
       }
 
+      if (validationFallbackField === 'shipToAddress') shipToStandInLookedUp = true;
       const shipToStandIn = validationFallbackField === 'shipToAddress'
         ? await resolveShipToStandInForFault(client, attemptBuildOptions, invalidShipToAddressLinePositions(error))
         : undefined;

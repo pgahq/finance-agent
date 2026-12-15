@@ -8051,6 +8051,8 @@ describe('Workday utilities', () => {
             });
             afterEach(() => {
               delete process.env[STAND_IN_ENV];
+              delete process.env.WORKDAY_DEFAULT_SUPPLIER_WID;
+              delete process.env.FALLBACK_PAYMENT_TERMS_ID;
             });
 
             const captureSubmits = (mockClient: any, outcomes: any[]) => {
@@ -8160,10 +8162,56 @@ describe('Workday utilities', () => {
 
               const failure = await submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 2) }).catch((error: Error) => error);
 
-              expect((failure as Error).message).toContain('no stand-in ship-to address is configured (WORKDAY_SHIP_TO_STANDIN_BY_COMPANY)');
+              expect((failure as Error).message).toContain('no stand-in ship-to address could be found for this company (WORKDAY_SHIP_TO_STANDIN_BY_COMPANY has no entry for it');
               expect((failure as Error).message).toContain('needs a change order');
               expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
               expect(submittedLines(requests[1]).map(shipToOf)).toEqual([undefined, undefined]);
+            });
+
+            it('keeps Workday\'s text when the attempts ran out before a ship-to retry', async () => {
+              process.env[STAND_IN_ENV] = `${mockCompanyID}=ADDR-STANDARD`;
+              process.env.FALLBACK_PAYMENT_TERMS_ID = 'fallback-payment-terms-id';
+              const mockClient = mockSoapClient();
+              const faultWith = (message: string) => Object.assign(new Error(message), {
+                detail: { Validation_Fault: { Validation_Error: { Message: message } } },
+              });
+              captureSubmits(mockClient, [
+                faultWith('Due Date must not be earlier than Invoice Date.'),
+                faultWith('Payment Terms NET_99 are not valid for this supplier.'),
+                shipToFault(1, 2),
+              ]);
+
+              const failure = await submitNewSupplierInvoiceForTest({
+                invoiceDate: '2026-10-10', dueDate: '2026-11-11', paymentTermsId: 'NET_99', finalLines: poLines('ADDR-PO').slice(0, 2),
+              }).catch((error: Error) => error);
+
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(3);
+              expect((failure as Error).message).toContain('The Provided Ship To Address is Invalid');
+              expect((failure as Error).message).not.toContain('change order');
+              expect((failure as Error).message).not.toContain('stand-in');
+            });
+
+            it('does not count the agent\'s own stand-in invoices when learning the address', async () => {
+              const mockClient = mockSoapClient();
+              const standInInvoice = (id: string) => ({
+                Supplier_Invoice_Data: [{
+                  Work_Queue_Information_Data: { Work_Queue_Notes: 'FINANCE AGENT:\n\nShip-to stand-in: Workday rejected the purchase order\'s ship-to' },
+                  Invoice_Line_Replacement_Data: [{ Ship_To_Address_Reference: { ID: [{ $attributes: { type: 'Address_ID' }, $value: id }] } }],
+                }],
+              });
+              mockClient.Get_Supplier_Invoices.mockImplementation((_request: any, callback: any) => {
+                callback(null, {
+                  Response_Results: { Total_Pages: 1 },
+                  Response_Data: {
+                    Supplier_Invoice: [recentInvoice('ADDR-USUAL'), recentInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL'), standInInvoice('ADDR-USUAL')],
+                  },
+                });
+              });
+              captureSubmits(mockClient, [shipToFault(1), shipToFault(1)]);
+
+              await expect(submitNewSupplierInvoiceForTest({ finalLines: poLines('ADDR-PO').slice(0, 1) }))
+                .rejects.toThrow('needs a change order');
+              expect(mockClient.Submit_Supplier_Invoice).toHaveBeenCalledTimes(2);
             });
 
             it('treats a failed recent-invoice lookup as no stand-in', async () => {

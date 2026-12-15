@@ -78,6 +78,6 @@ describe('stand-in wording', () => {
     const rejectedToo = shipToChangeOrderMessage({ rejectedAddressIds: ['ADDR-PO'], standIn: 'ADDR-STANDARD', originalMessage: 'Invalid Ship To' });
     expect(rejectedToo).toContain('and the stand-in ship-to address ADDR-STANDARD as well');
     expect(rejectedToo).toContain('Workday said: Invalid Ship To');
-    expect(shipToChangeOrderMessage({ rejectedAddressIds: [], originalMessage: 'x' })).toContain('no stand-in ship-to address is configured');
+    expect(shipToChangeOrderMessage({ rejectedAddressIds: [], originalMessage: 'x' })).toContain('no stand-in ship-to address could be found for this company');
   });
 });
