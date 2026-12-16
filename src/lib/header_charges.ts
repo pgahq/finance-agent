@@ -1007,6 +1007,16 @@ export interface PlacedSummaryCharges {
   message?: string;
   /** Review sentences for rows that were read but not added. */
   reviewNote?: string;
+  /** Set when the totals credits were netted into the invoice's only priced line instead of added as lines. */
+  netted?: NettedSummaryCredits;
+}
+
+/** The totals-block credits taken off the invoice's only priced line. */
+export interface NettedSummaryCredits {
+  description: string;
+  listCents: number;
+  netCents: number;
+  credits: Array<{ label: string; cents: number }>;
 }
 
 // `unsignedDiscount` is a discount-style label printed without a minus sign or parentheses: a credit by
@@ -1230,6 +1240,30 @@ export function summaryCreditCents(
   return candidates.filter(candidate => candidate.sign !== 'charge').reduce((total, candidate) => total + candidate.cents, 0);
 }
 
+/** A row that prints a quantity (hours, days) and no price at all, such as a time entry under a priced timekeeper row. */
+function isQuantityOnlyRow(line: ExtractedInvoiceLine): boolean {
+  return Boolean(line.description?.trim()) && line.quantity != null && !line.totalPrice?.trim() && !line.unitCost?.trim();
+}
+
+/**
+ * How many printed rows are quantity-only detail rows of a billed total. Callers drop them before the line steps
+ * (they have no amount), and a dropped row normally stops totals charges from being placed because its table's total
+ * is unknown. A quantity-only row adds nothing to any amount, so beside at least one priced row it is not a missing
+ * amount and the caller can leave it out of the count of rows that were dropped.
+ */
+export function quantityOnlyRowCount(rows: ExtractedInvoiceLine[]): number {
+  const quantityOnly = rows.filter(isQuantityOnlyRow).length;
+  return quantityOnly > 0 && rows.some(row => signedChargeLineAmount(row) != null) ? quantityOnly : 0;
+}
+
+// Quantity-only rows are left out of the sum, but only beside at least one priced row. A row whose price is printed
+// but unreadable still stops the judgment, because its amount is unknown. Undefined when the rows cannot be summed.
+function pricedRowsOnly(lines: ExtractedInvoiceLine[]): ExtractedInvoiceLine[] | undefined {
+  const priced = lines.filter(line => signedChargeLineAmount(line) != null);
+  if (priced.length === 0) return undefined;
+  return lines.every(line => priced.includes(line) || isQuantityOnlyRow(line)) ? priced : undefined;
+}
+
 /**
  * Adds priced totals-block rows (a decoration fee, a merchandise discount) as invoice lines, but only when
  * lines + freight + tax miss the amount due by exactly those rows. An unsigned discount is a credit only when
@@ -1250,8 +1284,9 @@ export function placeSummaryCharges(input: {
   if (!input.charges?.length || input.lines.length === 0) return none;
   const amountDue = chargeAmount(input.amountDue);
   if (amountDue == null) return none;
-  const lineAmounts = input.lines.map(line => signedChargeLineAmount(line));
-  if (lineAmounts.some(amount => amount == null)) return none;
+  const lines = pricedRowsOnly(input.lines);
+  if (!lines) return none;
+  const lineAmounts = lines.map(line => signedChargeLineAmount(line));
 
   const lineCents = lineAmounts.reduce<number>((total, amount) => total + toCents(amount ?? 0), 0);
   const freightCents = input.freightCleared ? 0 : toCents(chargeAmount(input.freight) ?? 0);
@@ -1263,7 +1298,7 @@ export function placeSummaryCharges(input: {
 
   const { candidates, withoutAmount, settlements } = collectSummaryCandidates(
     input.charges,
-    input.lines,
+    lines,
     lineAmounts.map(amount => toCents(amount ?? 0)),
     freightCents,
     taxCents
@@ -1310,6 +1345,47 @@ export function placeSummaryCharges(input: {
   }
   notes.push(...notAddedNotes({ unexplained, withoutAmount, settlements, gap: { gapCents, submittedCents, amountDueCents } }));
   return { lines: [], reviewNote: notes.join(' ') };
+}
+
+function describeNettedCredits(credits: NettedSummaryCredits['credits']): string {
+  return credits.map(credit => `"${printable(credit.label)}" ${centsDollars(credit.cents)}`).join(' and ');
+}
+
+function nettedArithmetic(netted: NettedSummaryCredits): string {
+  return `"${printable(netted.description)}" ${centsDollars(netted.listCents)} less ${describeNettedCredits(netted.credits)} from the invoice totals is ${centsDollars(netted.netCents)}`;
+}
+
+/**
+ * AP books a bill with one priced row and only totals-block credits (`Less Negotiated Discount ($184.00)`) as one
+ * line at the net amount, not as the row plus a negative line. It applies when `placeSummaryCharges` placed credits
+ * and nothing else (no fee, no supplier-summary tie-out), exactly one row is priced (quantity-only detail rows are
+ * ignored) and positive, it is not a freight row, and the net stays above zero. Anything else keeps the separate
+ * negative lines. The row keeps its quantity and unit price and takes the net as `totalPrice` with `hasDiscount`,
+ * the same shape `applyPrintedLineDiscounts` gives a netted row. The check that the submitted lines show it is in
+ * `settlePlacedSummaryLines`.
+ */
+export function netSummaryCreditsIntoSingleLine<T extends ExtractedInvoiceLine>(
+  placed: PlacedSummaryCharges,
+  lines: T[]
+): { lines: T[]; placed: PlacedSummaryCharges } | undefined {
+  if (placed.lines.length === 0 || placed.unitemized || placed.equalsClause || placed.netted) return undefined;
+  const credits = placed.lines.map(line => ({ label: line.description, cents: toCents(chargeAmount(line.totalPrice) ?? 0) }));
+  if (credits.some(credit => credit.cents >= 0)) return undefined;
+  const priced = lines.filter(line => signedChargeLineAmount(line) != null);
+  if (priced.length !== 1 || lines.some(line => !priced.includes(line) && !isQuantityOnlyRow(line))) return undefined;
+  const [row] = priced;
+  if (isFreightOrHandlingLine(row.description)) return undefined;
+  const listCents = toCents(signedChargeLineAmount(row) ?? 0);
+  const netCents = listCents + credits.reduce((total, credit) => total + credit.cents, 0);
+  if (listCents <= 0 || netCents <= 0) return undefined;
+  return {
+    lines: lines.map(line => (line === row ? { ...line, totalPrice: (netCents / 100).toFixed(2), hasDiscount: true } : line)),
+    placed: {
+      lines: [],
+      netted: { description: row.description, listCents, netCents, credits: credits.map(credit => ({ label: credit.label, cents: -credit.cents })) },
+      ...(placed.reviewNote && { reviewNote: placed.reviewNote }),
+    },
+  };
 }
 
 const MIN_SUMMARY_CATEGORIES = 2;
@@ -1587,6 +1663,24 @@ function sumCentsOrUndefined(amounts: Array<number | undefined>): number | undef
     : amounts.reduce<number>((total, amount) => total + toCents(amount ?? 0), 0);
 }
 
+// The netted credits are on the invoice only when the submitted lines total the net amount, so the claim is made
+// from the lines that were built, not from the plan.
+function settleNettedSummary(finalLines: FinalInvoiceLine[], netted: NettedSummaryCredits): SettledSummaryLines {
+  const arithmetic = nettedArithmetic(netted);
+  const submittedCents = sumCentsOrUndefined(finalLines.map(finalLineAmount));
+  if (submittedCents === netted.netCents) {
+    const shape = finalLines.length === 1
+      ? 'Booked one line at the net amount'
+      : `Booked the net amount, submitted as ${finalLines.length} lines that total it`;
+    return { lines: finalLines, message: `${shape}: ${arithmetic}, so lines, freight, and tax equal the amount due.` };
+  }
+  const shown = submittedCents == null ? 'the submitted lines do not show it' : `the submitted lines total ${centsDollars(submittedCents)}`;
+  return {
+    lines: finalLines,
+    reviewNote: `${arithmetic}, and it was netted into the line before line coding, but ${shown}. Check the lines before approving.`,
+  };
+}
+
 /**
  * After the line merge, finds the lines placeSummaryCharges added and drops any PO line link from them: a fee
  * or discount read from the totals is not a PO line's goods, so it keeps the matched coding without invoicing
@@ -1598,6 +1692,7 @@ export function settlePlacedSummaryLines(
   placed: PlacedSummaryCharges,
   candidateLines: ExtractedInvoiceLine[]
 ): SettledSummaryLines {
+  if (placed.netted) return settleNettedSummary(finalLines, placed.netted);
   if (placed.lines.length === 0 || !placed.message) return { lines: finalLines };
   const equalsClause = placed.equalsClause ?? DEFAULT_EQUALS_CLAUSE;
   const claimed: number[] = [];

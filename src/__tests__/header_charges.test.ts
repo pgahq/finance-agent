@@ -1,5 +1,6 @@
 import { applyStatementCurrentCharges } from '../lib/statement_balance.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, placeSummaryCharges, planSummaryTieOut, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, netSummaryCreditsIntoSingleLine, placeSummaryCharges, planSummaryTieOut, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
+import { harborPikeDiscount, harborPikeHeader, harborPikeRows, harborPikeTimeEntries, harborPikeTimekeeper } from './fixtures/single_fee_discount.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
 import { supin472062CorrectedEsignRow, supin472062EsignRow, supin472062Header, supin472062Rows } from './fixtures/supin_472062.js';
@@ -2374,5 +2375,169 @@ describe('planSummaryTieOut (fictional staging invoice with an unitemized summar
 
     expect(plan?.unitemized?.cents).toBe(140000);
     expect(plan?.unitemized?.note).not.toContain('exactly');
+  });
+});
+
+describe('totals credits on a bill with quantity-only rows and one priced row (fictional Harbor & Pike bill)', () => {
+  const base = { charges: [harborPikeDiscount], amountDue: harborPikeHeader.extractedAmountDue, freightCleared: false, taxCleared: false };
+  const discountLine = { description: 'Less Negotiated Discount', quantity: null, unitCost: null, totalPrice: '-184.00', hasDiscount: true };
+
+  describe('placeSummaryCharges', () => {
+    it('places the discount although three rows print hours and no price', () => {
+      const placed = placeSummaryCharges({ ...base, lines: harborPikeRows });
+
+      expect(placed.lines).toEqual([discountLine]);
+      expect(placed.message).toBe('Added "Less Negotiated Discount" -$184.00 from the invoice totals as an invoice line so lines, freight, and tax equal the amount due.');
+    });
+
+    it('places the same discount when the bill prints only the priced row', () => {
+      expect(placeSummaryCharges({ ...base, lines: [harborPikeTimekeeper] }).lines).toEqual([discountLine]);
+    });
+
+    it('needs one priced row beside the quantity-only rows', () => {
+      expect(placeSummaryCharges({ ...base, lines: harborPikeTimeEntries })).toEqual({ lines: [] });
+    });
+
+    it('still adds nothing when a row prints a price that cannot be read, or has no quantity and no price', () => {
+      const unreadable = { ...harborPikeTimeEntries[0], totalPrice: 'Included' };
+      expect(placeSummaryCharges({ ...base, lines: [unreadable, harborPikeTimekeeper] })).toEqual({ lines: [] });
+      const bare = { ...harborPikeTimeEntries[0], quantity: null };
+      expect(placeSummaryCharges({ ...base, lines: [bare, harborPikeTimekeeper] })).toEqual({ lines: [] });
+    });
+
+    it('adds nothing when the discount does not close the gap exactly', () => {
+      const placed = placeSummaryCharges({ ...base, amountDue: '$1,650.00', lines: harborPikeRows });
+
+      expect(placed.lines).toEqual([]);
+      expect(placed.reviewNote).toContain('does not explain');
+    });
+  });
+
+  describe('netSummaryCreditsIntoSingleLine', () => {
+    const placedFor = (lines: typeof harborPikeRows, overrides: Partial<Parameters<typeof placeSummaryCharges>[0]> = {}) =>
+      placeSummaryCharges({ ...base, lines, ...overrides });
+
+    it('takes the discount off the only priced row and keeps the hours rows and the unit price', () => {
+      const netted = netSummaryCreditsIntoSingleLine(placedFor(harborPikeRows), harborPikeRows);
+
+      expect(netted?.lines).toEqual([
+        ...harborPikeTimeEntries,
+        { ...harborPikeTimekeeper, totalPrice: '1656.00', hasDiscount: true },
+      ]);
+      expect(netted?.placed).toEqual({
+        lines: [],
+        netted: {
+          description: 'Marlowe, A. - Partner',
+          listCents: 184000,
+          netCents: 165600,
+          credits: [{ label: 'Less Negotiated Discount', cents: 18400 }],
+        },
+      });
+    });
+
+    it('nets several credits into the one row when together they close the gap', () => {
+      const charges = [harborPikeDiscount, { label: 'Less Early Pay', amount: '($16.00)' }];
+      const placed = placeSummaryCharges({ ...base, amountDue: '$1,640.00', charges, lines: harborPikeRows });
+      const netted = netSummaryCreditsIntoSingleLine(placed, harborPikeRows);
+
+      expect(netted?.lines.at(-1)).toMatchObject({ totalPrice: '1640.00', hasDiscount: true });
+      expect(netted?.placed.netted).toMatchObject({
+        netCents: 164000,
+        credits: [{ label: 'Less Negotiated Discount', cents: 18400 }, { label: 'Less Early Pay', cents: 1600 }],
+      });
+    });
+
+    it('does not mutate the rows it was given', () => {
+      const rows = harborPikeRows.map(row => ({ ...row }));
+      netSummaryCreditsIntoSingleLine(placedFor(rows), rows);
+
+      expect(rows).toEqual(harborPikeRows);
+    });
+
+    it('keeps the separate negative line when two rows are priced', () => {
+      const second = { ...harborPikeTimekeeper, description: 'Pike, B. - Associate', quantity: 1, unitCost: '$500.00', totalPrice: '$500.00' };
+      const lines = [...harborPikeRows, second];
+      const placed = placeSummaryCharges({ ...base, amountDue: '$2,156.00', lines });
+
+      expect(placed.lines).toEqual([discountLine]);
+      expect(netSummaryCreditsIntoSingleLine(placed, lines)).toBeUndefined();
+    });
+
+    it('keeps the separate lines when a fee is placed beside the credit', () => {
+      const charges = [{ label: 'Filing Fee', amount: '$25.00' }, harborPikeDiscount];
+      const placed = placeSummaryCharges({ ...base, amountDue: '$1,681.00', charges, lines: harborPikeRows });
+
+      expect(placed.lines.map(line => line.totalPrice)).toEqual(['25.00', '-184.00']);
+      expect(netSummaryCreditsIntoSingleLine(placed, harborPikeRows)).toBeUndefined();
+    });
+
+    it('keeps the separate line when the net would not stay above zero', () => {
+      const placed = { lines: [{ ...discountLine, totalPrice: '-1840.00' }] };
+
+      expect(netSummaryCreditsIntoSingleLine(placed, harborPikeRows)).toBeUndefined();
+      expect(netSummaryCreditsIntoSingleLine({ lines: [{ ...discountLine, totalPrice: '-2000.00' }] }, harborPikeRows)).toBeUndefined();
+    });
+
+    it('keeps the separate line when the only priced row is a freight row', () => {
+      const freight = { description: 'Shipping and Handling', quantity: null, unitCost: null, totalPrice: '$100.00', hasDiscount: null };
+      const placed = { lines: [{ ...discountLine, totalPrice: '-10.00' }] };
+
+      expect(netSummaryCreditsIntoSingleLine(placed, [freight])).toBeUndefined();
+    });
+
+    it('leaves a supplier-summary tie-out, a placed charge, and a row with an unreadable price alone', () => {
+      expect(netSummaryCreditsIntoSingleLine({ lines: [discountLine], unitemized: { cents: 100, note: 'x' } }, [harborPikeTimekeeper])).toBeUndefined();
+      expect(netSummaryCreditsIntoSingleLine({ lines: [discountLine], equalsClause: 'so the rows equal the amount due' }, [harborPikeTimekeeper])).toBeUndefined();
+      expect(netSummaryCreditsIntoSingleLine({ lines: [{ ...discountLine, totalPrice: '25.00', hasDiscount: null }] }, [harborPikeTimekeeper])).toBeUndefined();
+      expect(netSummaryCreditsIntoSingleLine({ lines: [discountLine] }, [{ ...harborPikeTimeEntries[0], totalPrice: 'Included' }, harborPikeTimekeeper])).toBeUndefined();
+      expect(netSummaryCreditsIntoSingleLine({ lines: [] }, [harborPikeTimekeeper])).toBeUndefined();
+    });
+
+    it('does not net an applied credit or credit memo: those are never placed', () => {
+      const charges = [{ label: 'Less Credit Memo 4411', amount: '($184.00)' }];
+      const placed = placeSummaryCharges({ ...base, charges, lines: harborPikeRows });
+
+      expect(placed.lines).toEqual([]);
+      expect(placed.reviewNote).toContain('looks like an applied credit');
+      expect(netSummaryCreditsIntoSingleLine(placed, harborPikeRows)).toBeUndefined();
+    });
+  });
+
+  describe('settlePlacedSummaryLines for a netted credit', () => {
+    const netted = netSummaryCreditsIntoSingleLine(placeSummaryCharges({ ...base, lines: harborPikeRows }), harborPikeRows)!.placed;
+    const candidates = [...harborPikeTimeEntries, { ...harborPikeTimekeeper, totalPrice: '1656.00', hasDiscount: true }];
+    const feeLine = (extendedAmount: number, overrides: Partial<FinalInvoiceLine> = {}): FinalInvoiceLine => ({
+      lineOrder: 1, description: 'Marlowe, A. - Partner', quantity: 0, unitCost: 0, extendedAmount, costCenterId: 'CC-Legal', purchaseOrderLineId: 'POL-1', ...overrides,
+    });
+    const arithmetic = '"Marlowe, A. - Partner" $1,840.00 less "Less Negotiated Discount" $184.00 from the invoice totals is $1,656.00';
+
+    it('says one line was booked at the net amount, and keeps its PO link and coding', () => {
+      const line = feeLine(1656);
+      const settled = settlePlacedSummaryLines([line], netted, candidates);
+
+      expect(settled.lines).toEqual([line]);
+      expect(settled.message).toBe(`Booked one line at the net amount: ${arithmetic}, so lines, freight, and tax equal the amount due.`);
+      expect(settled.reviewNote).toBeUndefined();
+    });
+
+    it('says the net amount is split when email budgets turn the line into several lines that total it', () => {
+      const settled = settlePlacedSummaryLines([feeLine(1000), feeLine(656, { lineOrder: 2, costCenterId: 'CC-Other' })], netted, candidates);
+
+      expect(settled.message).toBe(`Booked the net amount, submitted as 2 lines that total it: ${arithmetic}, so lines, freight, and tax equal the amount due.`);
+    });
+
+    it('does not claim the net amount when the submitted lines total something else', () => {
+      const settled = settlePlacedSummaryLines([feeLine(1840)], netted, candidates);
+
+      expect(settled.message).toBeUndefined();
+      expect(settled.reviewNote).toBe(`${arithmetic}, and it was netted into the line before line coding, but the submitted lines total $1,840.00. Check the lines before approving.`);
+    });
+
+    it('does not claim the net amount when a submitted line has no amount', () => {
+      const settled = settlePlacedSummaryLines([feeLine(1656, { extendedAmount: undefined, unitCost: undefined })], netted, candidates);
+
+      expect(settled.message).toBeUndefined();
+      expect(settled.reviewNote).toContain('the submitted lines do not show it');
+    });
   });
 });

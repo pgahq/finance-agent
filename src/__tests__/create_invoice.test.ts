@@ -45,6 +45,7 @@ import { creditMemoHeader, creditMemoOriginal, creditMemoRows } from './fixtures
 import { cityTaxRefundHeader, cityTaxRefundRefund, cityTaxRefundCityTax, cityTaxRefundRows } from './fixtures/city_tax_and_refund.js';
 import { acmeHeader, acmeListRows, acmeNetRows } from './fixtures/line_discounts.js';
 import { acmeStagingHeader, acmeStagingRows } from './fixtures/supplier_summary_unitemized.js';
+import { harborPikeHeader, harborPikeRows, harborPikeTimekeeper } from './fixtures/single_fee_discount.js';
 import { supin470584Header, supin470584PoLines, supin470584ProductionRows, supin470584Rows } from './fixtures/supin_470584.js';
 import { payrollRechargeHeader, payrollRechargePoLine, payrollRechargeRows, payrollRechargeSiblingRows, payrollTaxesCharge } from './fixtures/payroll_recharge.js';
 
@@ -3687,6 +3688,128 @@ describe('create_invoice', () => {
       await processor({ data: [attachmentRequest('new-invoices/req-envchg-nopayroll/invoice.pdf')] } as any);
 
       expect(workday.submitNewSupplierInvoice.mock.calls[0][1].extractedTaxAmount).toBe('17.00');
+    });
+  });
+
+  describe('a totals discount on a bill with one priced row (fictional Harbor & Pike legal bill)', () => {
+    const appliedFallbacks = { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false };
+    // The line merge folds the hours-only rows into the priced timekeeper row, as it did on the production bill.
+    const mergeFoldingHoursRows = (lines: Array<{ description: string; quantity: number | null; unitCost: string | null; totalPrice: string | null }>) => Promise.resolve({
+      lines: lines.filter(line => line.totalPrice).map((line, index) => ({
+        lineOrder: index + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unitCost: line.unitCost ? Number(line.unitCost.replace(/[$,]/g, '')) : undefined,
+        extendedAmount: Number(String(line.totalPrice).replace(/[$,]/g, '')),
+        costCenterId: 'CC-Legal_Dept',
+        spendCategoryId: 'SC-Legal',
+      })),
+      appliedFallbacks,
+      relatedLobByCostCenter: new Map(),
+    });
+    const run = async (enrichment: Record<string, unknown> = {}, mergeImpl: (lines: any[]) => Promise<unknown> = mergeFoldingHoursRows) => {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({ ...baseEnrichmentResult, ...harborPikeHeader, extractedInvoiceLines: harborPikeRows, ...enrichment });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockImplementation(mergeImpl);
+      await mocks.processor({ data: [attachmentRequest('new-invoices/req-harbor-pike/invoice.pdf')] } as any);
+      return { ...mocks, submitArgs: mocks.workday.submitNewSupplierInvoice.mock.calls[0][1] };
+    };
+    const netted = 'Booked one line at the net amount: "Marlowe, A. - Partner" $1,840.00 less "Less Negotiated Discount" $184.00 from the invoice totals is $1,656.00, so lines, freight, and tax equal the amount due.';
+
+    it('books one fee line at the net amount, and no separate negative line', async () => {
+      const { submitArgs, invoiceLines, slack } = await run();
+
+      // The hours-only time entries have no amount, so they never reach the line merge; the priced row carries the net.
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].map((line: any) => [line.description, line.totalPrice, line.hasDiscount]))
+        .toEqual([['Marlowe, A. - Partner', '1656.00', true]]);
+      expect(submitArgs.finalLines).toHaveLength(1);
+      expect(submitArgs.finalLines[0]).toMatchObject({ description: 'Marlowe, A. - Partner', extendedAmount: 1656 });
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain(`Amount check: ${netted}`);
+      expect(notes).not.toContain('Line total review');
+      expect(notes).not.toContain('Totals charge review');
+      expect(notes).not.toContain('Added "Less Negotiated Discount"');
+      const slackDetails = slack.notifyResult.mock.calls[0][3];
+      expect(slackDetails.chargeCheck).toEqual([netted]);
+      expect(slackDetails.amountMismatch).toBeUndefined();
+    });
+
+    it('applies the email budget split to the net amount', async () => {
+      const mocks = freshRequire();
+      const { findDocumentsByReferenceIds } = require('../lib/database.js');
+      findDocumentsByReferenceIds.mockResolvedValue(new Map([
+        ['310', [{ workday_id: 'email-company-wid', type: 'company', content: 'PGA Company', metadata: { companyReferenceId: '310', companyName: 'PGA Company' } }]],
+      ]));
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        ...harborPikeHeader,
+        extractedInvoiceLines: harborPikeRows,
+        emailWorktags: {
+          event: null, lineOfBusiness: null, fund: null, costCenter: null, spendCategory: null,
+          company: { extracted: '310', name: 'PGA Company', workdayId: 'email-company-wid', referenceId: '310' },
+        },
+        emailBudgetSplits: [
+          {
+            label: 'Legal Budget', amount: '$1,000', percent: null, equalShare: null, event: null, fund: null,
+            costCenter: { extracted: 'Legal', name: 'CC-Legal_Dept', code: 'CC-Legal_Dept' },
+            lineOfBusiness: null, spendCategory: { extracted: 'Legal', name: 'Legal', referenceId: 'SC-Legal' },
+          },
+          {
+            label: 'Brand Budget', amount: '$656', percent: null, equalShare: null, event: null, fund: null,
+            costCenter: { extracted: 'Brand', name: 'CC-Brand', code: 'CC-Brand' },
+            lineOfBusiness: null, spendCategory: { extracted: 'Legal', name: 'Legal', referenceId: 'SC-Legal' },
+          },
+        ],
+      });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+        lines: [
+          { lineOrder: 1, description: 'Marlowe, A. - Partner', quantity: 0, unitCost: 0, extendedAmount: 1000, costCenterId: 'CC-Legal_Dept', spendCategoryId: 'SC-Legal' },
+          { lineOrder: 2, description: 'Marlowe, A. - Partner', quantity: 0, unitCost: 0, extendedAmount: 656, costCenterId: 'CC-Brand', spendCategoryId: 'SC-Legal' },
+        ],
+        appliedFallbacks,
+        relatedLobByCostCenter: new Map(),
+        emailBudgetSplit: {
+          applied: true,
+          budgets: [
+            { label: 'Legal Budget', amountCents: 100000, costCenterId: 'CC-Legal_Dept', spendCategoryId: 'SC-Legal' },
+            { label: 'Brand Budget', amountCents: 65600, costCenterId: 'CC-Brand', spendCategoryId: 'SC-Legal' },
+          ],
+        },
+      });
+
+      await mocks.processor({
+        data: [{
+          ...attachmentRequest('new-invoices/req-harbor-pike-budgets/invoice.pdf'),
+          emailContext: { emailFrom: 'ap@example.test', subject: 'Legal bill', plainTextBody: 'Company 310. Split $1,000 / $656.' },
+        }]
+      } as any);
+
+      expect(mocks.invoiceLines.buildFinalInvoiceLines.mock.calls[0][0].at(-1)).toMatchObject({ totalPrice: '1656.00' });
+      expect(mocks.invoiceLines.buildFinalInvoiceLines.mock.calls[0][4]).toEqual(expect.objectContaining({
+        budgetSplitBaseCents: 165600,
+        budgetSplitBlockedReason: null,
+      }));
+      const submitArgs = mocks.workday.submitNewSupplierInvoice.mock.calls[0][1];
+      expect(submitArgs.finalLines.map((line: any) => line.extendedAmount)).toEqual([1000, 656]);
+      const notes = submitArgs.buildNotes([]);
+      expect(notes).toContain('Booked the net amount, submitted as 2 lines that total it: "Marlowe, A. - Partner" $1,840.00 less "Less Negotiated Discount" $184.00');
+      expect(notes).not.toContain('Line total review');
+    });
+
+    it('keeps a separate negative line when the bill prints a second priced row', async () => {
+      const second = { ...harborPikeTimekeeper, description: 'Pike, B. - Associate', quantity: 1, unitCost: '$500.00', totalPrice: '$500.00' };
+      const { submitArgs } = await run({ extractedInvoiceLines: [...harborPikeRows, second], extractedAmountDue: '$2,156.00', extractedLineSubtotal: { label: 'Fees', amount: '$2,340.00' } });
+
+      expect(submitArgs.finalLines.map((line: any) => [line.description, line.extendedAmount]))
+        .toEqual([['Marlowe, A. - Partner', 1840], ['Pike, B. - Associate', 500], ['Less Negotiated Discount', -184]]);
+      expect(submitArgs.buildNotes([])).toContain('Added "Less Negotiated Discount" -$184.00 from the invoice totals as an invoice line');
+    });
+
+    it('does not net, and adds no line, when the discount would take the bill to zero', async () => {
+      const { submitArgs } = await run({ extractedAmountDue: '$0.00', extractedSummaryCharges: [{ label: 'Less Negotiated Discount', amount: '($1,840.00)' }], extractedLineSubtotal: null });
+
+      expect(submitArgs.finalLines.map((line: any) => line.extendedAmount)).toEqual([1840]);
+      expect(submitArgs.buildNotes([])).not.toContain('Booked one line at the net amount');
     });
   });
 
