@@ -2129,6 +2129,58 @@ describe('enrich_invoice', () => {
     expect(notifyEnrichmentResult.mock.calls.at(-1)[0].chargeCheck).toEqual([added]);
   });
 
+  it('books one line at the net amount for a totals discount on a bill with one priced row and hours-only rows on update (fictional Harbor & Pike bill)', async () => {
+    const { enrichmentResponse } = require('../lib/ai.js');
+    const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');
+    const { notifyEnrichmentResult } = require('../lib/slack.js');
+    const invoiceLines = require('../lib/invoice_lines.js');
+    const { harborPikeHeader, harborPikeRows } = require('./fixtures/single_fee_discount.js');
+
+    enrichmentResponse.mockResolvedValueOnce({
+      supplier: {
+        status: 'matching',
+        confidence: 0.9,
+        extractedInformation: { supplierName: 'Harbor & Pike LLP', memo: 'legal' },
+        resolvedSupplier: null,
+        potentialDuplicateSuppliers: null,
+        recommendation: { action: 'no_action', reason: 'Supplier matches existing assignment' },
+        reason: 'High confidence match'
+      },
+      companyVerification: {
+        status: 'matching',
+        confidence: 0.85,
+        extractedInformation: {},
+        recommended: null,
+        reason: 'Company matches existing assignment'
+      },
+      ...harborPikeHeader,
+      extractedInvoiceLines: harborPikeRows,
+    });
+    invoiceLines.buildFinalInvoiceLines.mockImplementation(async (extracted: Array<{ description: string; totalPrice: string; quantity: number | null }>) => ({
+      lines: extracted.map((line, index) => ({ lineOrder: index + 1, description: line.description, quantity: line.quantity, unitCost: null, extendedAmount: Number(line.totalPrice) })),
+      appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+      relatedLobByCostCenter: new Map()
+    }));
+
+    await processor({
+      data: [{
+        workdayID: 'test-invoice-id',
+        invoiceStatusAsText: 'Draft',
+        supplier: { descriptor: 'Existing Supplier', id: 'SUP-1' },
+        company1: { descriptor: 'Test Company', id: 'COMP-1' },
+        OCRSupplierInvoice: { descriptor: '24953$4729', id: '0627e00a601c1001085f64bd33e20000' }
+      }]
+    } as any);
+
+    const params = submitSupplierInvoiceUpdate.mock.calls.at(-1)[1];
+    expect(params.finalLines.map((line: { description: string; extendedAmount: number }) => [line.description, line.extendedAmount]))
+      .toEqual([['Marlowe, A. - Partner', 1656]]);
+    const netted = 'Booked one line at the net amount: "Marlowe, A. - Partner" $1,840.00 less "Less Negotiated Discount" $184.00 from the invoice totals is $1,656.00, so lines, freight, and tax equal the amount due.';
+    expect(params.buildNotes([])).toContain(`Amount check: ${netted}`);
+    expect(params.buildNotes([])).not.toContain('Line total review');
+    expect(notifyEnrichmentResult.mock.calls.at(-1)[0].chargeCheck).toEqual([netted]);
+  });
+
   it('leaves a rate-only row and an unitemized summary amount off on update and flags both (fictional staging invoice)', async () => {
     const { enrichmentResponse } = require('../lib/ai.js');
     const { submitSupplierInvoiceUpdate } = require('../lib/workday.js');

@@ -125,7 +125,7 @@ import {
   formatChargeDollars,
   type FinalInvoiceLine,
 } from './lib/invoice_lines.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, placeSummaryCharges, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, removeBreakdownRows, isPayrollRechargeInvoice, isPayrollTaxCharge, mergePrintedTaxRows, placeChargesOnPoServiceLines, placePayrollTaxCharges, netSummaryCreditsIntoSingleLine, placeSummaryCharges, quantityOnlyRowCount, planSummaryTieOut, summaryCreditCents, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, type PlacedSummaryCharges } from './lib/header_charges.js';
 import { earlierInvoiceWindow, statementAmountDueNote, statementLookupFor, statementNotesFor } from './lib/statement_balance.js';
 import {
   applyStatementSeries,
@@ -1888,6 +1888,9 @@ async function processInvoiceCluster(
     if (breakdown.note) debug(`Breakdown rows: ${breakdown.note}`);
     const breakdownLines = breakdown.lines;
     const printedRowCount = extractedRows.length + payrollTaxCharges.addedLines + placedCharges.addedLines - breakdown.removed.length;
+    // Hours-only detail rows under a priced row carry no amount, so their being left off is not a missing amount.
+    // Only placing the totals rows looks past them; the tie-out and the unit-price reading keep the full count.
+    const summaryRowCount = printedRowCount - quantityOnlyRowCount(extractedRows);
     // A quantity beside one price may be a unit price whose line total was left off, and a unit price beside a
     // line total that is not quantity x unit price may have a misread total; each is read that way only when
     // that is what makes the lines match the amount due.
@@ -2030,10 +2033,14 @@ async function processInvoiceCluster(
       taxCleared,
     };
     const hasPrintedSettlements = Boolean(result.extractedPartialPayment || result.extractedPriorPayments?.length || hasPrintedRetainage(result.extractedRetainage));
-    const placedSummaryCharges: PlacedSummaryCharges = depositApplied || chargeWithheld || freightAsLines || extractedLines.length < printedRowCount
+    const plannedSummaryCharges: PlacedSummaryCharges = depositApplied || chargeWithheld || freightAsLines || extractedLines.length < summaryRowCount
       ? { lines: [] }
-      : (hasPrintedSettlements ? undefined : planSummaryTieOut({ ...summaryChargeInput, categories: result.extractedSummaryCategories }))
+      : (hasPrintedSettlements || extractedLines.length < printedRowCount ? undefined : planSummaryTieOut({ ...summaryChargeInput, categories: result.extractedSummaryCategories }))
         ?? placeSummaryCharges(summaryChargeInput);
+    // Credits printed only in the totals of a bill with one priced row are taken off that row, not added as lines.
+    const nettedSummary = netSummaryCreditsIntoSingleLine(plannedSummaryCharges, repeatedLines.lines);
+    const placedSummaryCharges = nettedSummary?.placed ?? plannedSummaryCharges;
+    const billedRows = nettedSummary?.lines ?? repeatedLines.lines;
     const subtotalMismatch = repeatedLines.note || placedSummaryCharges.unitemized
       ? undefined
       : lineSubtotalReviewNote(extractedLines, result.extractedLineSubtotal, amountDueGap, subtotalFreight, result.extractedSecondReadOutcome);
@@ -2061,7 +2068,7 @@ async function processInvoiceCluster(
       amountDue: extractedAmountDue,
       freightAmount: extractedFreightAmount,
       taxAmount: extractedTaxAmount,
-      lines: [...repeatedLines.lines, ...placedSummaryCharges.lines],
+      lines: [...billedRows, ...placedSummaryCharges.lines],
       poLines,
       summaryCharges: result.extractedSummaryCharges,
       otherCharges: printedTaxRows,
@@ -2102,10 +2109,10 @@ async function processInvoiceCluster(
       subtotalMismatch && !billedPlanApplied && !chargeWithheld && !freightAsLines ? poTotalReviewNote(poLines, extractedAmountDue, extractedLines.length) : undefined,
     ].filter(Boolean).join(' ') || undefined;
     if (lineSubtotalNote) debug(`Line subtotal review: ${lineSubtotalNote}`);
-    if (summaryCharges.lines.length || summaryCharges.reviewNote) {
-      debug('Totals charges', { placed: summaryCharges.lines.length, reviewNote: Boolean(summaryCharges.reviewNote) });
+    if (summaryCharges.lines.length || summaryCharges.netted || summaryCharges.reviewNote) {
+      debug('Totals charges', { placed: summaryCharges.lines.length, netted: Boolean(summaryCharges.netted), reviewNote: Boolean(summaryCharges.reviewNote) });
     }
-    const candidateLines = billedPlan?.line ? [billedPlan.line] : [...repeatedLines.lines, ...summaryCharges.lines];
+    const candidateLines = billedPlan?.line ? [billedPlan.line] : [...billedRows, ...summaryCharges.lines];
 
     // The deposit or balance line is a quantity 1 line at the billed amount, so it counts as one unit on its PO line.
     const invoiceLineQuantityDisplayed = billedPlanApplied
