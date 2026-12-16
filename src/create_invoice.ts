@@ -1889,6 +1889,7 @@ async function processInvoiceCluster(
     const breakdownLines = breakdown.lines;
     const printedRowCount = extractedRows.length + payrollTaxCharges.addedLines + placedCharges.addedLines - breakdown.removed.length;
     // Hours-only detail rows under a priced row carry no amount, so their being left off is not a missing amount.
+    // Only placing the totals rows looks past them; the tie-out and the unit-price reading keep the full count.
     const summaryRowCount = printedRowCount - quantityOnlyRowCount(extractedRows);
     // A quantity beside one price may be a unit price whose line total was left off, and a unit price beside a
     // line total that is not quantity x unit price may have a misread total; each is read that way only when
@@ -1901,7 +1902,7 @@ async function processInvoiceCluster(
       freightCleared: headerFreightCleared,
       taxCleared: headerTaxCleared,
       chargeWithheld,
-      summaryChargesPlaceable: breakdownLines.length === summaryRowCount,
+      summaryChargesPlaceable: breakdownLines.length === printedRowCount,
       printedTaxCharges: printedTaxRows,
       printedSummaryCharges: result.extractedSummaryCharges,
       settlementPrinted,
@@ -2034,7 +2035,7 @@ async function processInvoiceCluster(
     const hasPrintedSettlements = Boolean(result.extractedPartialPayment || result.extractedPriorPayments?.length || hasPrintedRetainage(result.extractedRetainage));
     const plannedSummaryCharges: PlacedSummaryCharges = depositApplied || chargeWithheld || freightAsLines || extractedLines.length < summaryRowCount
       ? { lines: [] }
-      : (hasPrintedSettlements ? undefined : planSummaryTieOut({ ...summaryChargeInput, categories: result.extractedSummaryCategories }))
+      : (hasPrintedSettlements || extractedLines.length < printedRowCount ? undefined : planSummaryTieOut({ ...summaryChargeInput, categories: result.extractedSummaryCategories }))
         ?? placeSummaryCharges(summaryChargeInput);
     // Credits printed only in the totals of a bill with one priced row are taken off that row, not added as lines.
     const nettedSummary = netSummaryCreditsIntoSingleLine(plannedSummaryCharges, repeatedLines.lines);

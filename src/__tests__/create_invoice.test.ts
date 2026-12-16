@@ -2734,6 +2734,15 @@ describe('create_invoice', () => {
       expect(lineReview.join(' ')).not.toMatch(/Line subtotal review|Line total review/);
     });
 
+    it('keeps the tie-out off when an hours-only row is printed beside the priced rows', async () => {
+      const hoursOnly = { description: 'Setup crew hours', descriptionCells: null, quantity: 3, unitCost: null, totalPrice: null, hasDiscount: null, lineDiscount: null, tableNumber: 1, sectionLabel: null };
+      const { submitArgs } = await run({ extractedInvoiceLines: [hoursOnly, ...acmeStagingRows] });
+
+      expect(submitArgs.unitemizedSummaryCents).toBeUndefined();
+      expect(submitted(submitArgs).map(([description]: [string]) => description)).not.toContain('Discount');
+      expect(submitArgs.buildNotes([])).not.toContain('Supplier summary review');
+    });
+
     it('hands submit the unitemized amount so the amount check can point at it', async () => {
       const { submitArgs } = await run();
 

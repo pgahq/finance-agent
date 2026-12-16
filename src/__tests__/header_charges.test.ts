@@ -1,5 +1,5 @@
 import { applyStatementCurrentCharges } from '../lib/statement_balance.js';
-import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, netSummaryCreditsIntoSingleLine, placeSummaryCharges, planSummaryTieOut, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
+import { applyPrintedLineDiscounts, applyPrintedTaxCharges, deriveTaxFromPrintedRate, hasPrintedSettlement, isPayrollRechargeInvoice, isPayrollTaxCharge, isTaxLikeChargeLabel, mergePrintedTaxRows, placePayrollTaxCharges, removeBreakdownRows, netSummaryCreditsIntoSingleLine, placeSummaryCharges, planSummaryTieOut, quantityOnlyRowCount, reinterpretSinglePriceLinesForCharges, settlePlacedSummaryLines, tieBalanceCharges } from '../lib/header_charges.js';
 import { harborPikeDiscount, harborPikeHeader, harborPikeRows, harborPikeTimeEntries, harborPikeTimekeeper } from './fixtures/single_fee_discount.js';
 import { preTaxRow, taxInclusiveCorrectedRow, taxInclusiveHeader, taxInclusiveRow } from './fixtures/tax_inclusive_row_total.js';
 import { mobileKangarooCorrectedDisplayRow, mobileKangarooDisplayRow, mobileKangarooHeader } from './fixtures/mobile_kangaroo_2007056.js';
@@ -2403,6 +2403,13 @@ describe('totals credits on a bill with quantity-only rows and one priced row (f
       expect(placeSummaryCharges({ ...base, lines: [unreadable, harborPikeTimekeeper] })).toEqual({ lines: [] });
       const bare = { ...harborPikeTimeEntries[0], quantity: null };
       expect(placeSummaryCharges({ ...base, lines: [bare, harborPikeTimekeeper] })).toEqual({ lines: [] });
+    });
+
+    it('does not read a row whose price is only whitespace as quantity-only, as the callers keep such a row as a line', () => {
+      const blank = { ...harborPikeTimeEntries[0], totalPrice: ' ' };
+      expect(quantityOnlyRowCount([blank, harborPikeTimekeeper])).toBe(0);
+      expect(quantityOnlyRowCount(harborPikeRows)).toBe(3);
+      expect(placeSummaryCharges({ ...base, lines: [blank, harborPikeTimekeeper] })).toEqual({ lines: [] });
     });
 
     it('adds nothing when the discount does not close the gap exactly', () => {

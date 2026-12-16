@@ -1242,7 +1242,7 @@ export function summaryCreditCents(
 
 /** A row that prints a quantity (hours, days) and no price at all, such as a time entry under a priced timekeeper row. */
 function isQuantityOnlyRow(line: ExtractedInvoiceLine): boolean {
-  return Boolean(line.description?.trim()) && line.quantity != null && !line.totalPrice?.trim() && !line.unitCost?.trim();
+  return Boolean(line.description) && line.quantity != null && !line.totalPrice && !line.unitCost;
 }
 
 /**
