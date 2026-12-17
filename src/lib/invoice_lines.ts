@@ -2311,7 +2311,7 @@ function extractedLineCents(line: ExtractedInvoiceLine): number | undefined {
   return unitCost == null ? undefined : toCents(unitCost * line.quantity);
 }
 
-export type RepeatedTableKeepReason = 'purchase_order' | 'service_period' | 'unit_cost' | 'hours_by_rate';
+export type RepeatedTableKeepReason = 'purchase_order' | 'service_period' | 'unit_cost' | 'hours_by_rate' | 'timekeeper_summary';
 
 export interface RepeatedLineTables<T extends ExtractedInvoiceLine> {
   lines: T[];
@@ -2321,15 +2321,21 @@ export interface RepeatedLineTables<T extends ExtractedInvoiceLine> {
   note?: string;
 }
 
-const KEEP_REASON_TEXT: Record<Exclude<RepeatedTableKeepReason, 'hours_by_rate'>, string> = {
+const KEEP_REASON_TEXT: Record<Exclude<RepeatedTableKeepReason, 'hours_by_rate' | 'timekeeper_summary'>, string> = {
   purchase_order: 'its lines match open PO lines by amount and service period',
   service_period: 'its lines state the service period',
   unit_cost: 'its quantities and unit costs reproduce the line totals to the cent',
 };
 
 function keepReasonText(reason: RepeatedTableKeepReason, removedTables: number[]): string {
-  if (reason !== 'hours_by_rate') return KEEP_REASON_TEXT[reason];
-  return `its rows itemize the same hours at the same rates as ${removedTables.length === 1 ? 'table' : 'tables'} ${removedTables.join(', ')}`;
+  if (reason === 'hours_by_rate') {
+    return `its rows itemize the same hours at the same rates as ${removedTables.length === 1 ? 'table' : 'tables'} ${removedTables.join(', ')}`;
+  }
+  if (reason === 'timekeeper_summary') {
+    return `table ${removedTables.join(', ')} is a timekeeper summary (each row is a timekeeper name and title)`
+      + ' that bills the same amounts as the lines that describe the work';
+  }
+  return KEEP_REASON_TEXT[reason];
 }
 
 export interface RepeatedTableOptions {
@@ -2400,6 +2406,50 @@ function keepItemizedTable<T extends ExtractedInvoiceLine>(
   return itemized.length === 1 ? itemized[0] : undefined;
 }
 
+const TIMEKEEPER_TITLES = new Set([
+  'partner', 'managing partner', 'senior partner', 'name partner', 'equity partner', 'associate', 'senior associate',
+  'of counsel', 'counsel', 'senior counsel', 'attorney', 'paralegal', 'law clerk', 'legal assistant',
+]);
+const NAME_WORD = String.raw`\p{Lu}[\p{L}'\u2019.-]*`;
+const FIRST_LAST_NAME = new RegExp(`^${NAME_WORD}(?: ${NAME_WORD}){1,3}$`, 'u');
+const LAST_FIRST_NAME = new RegExp(`^${NAME_WORD}(?: ${NAME_WORD}){0,2}, ${NAME_WORD}(?: ${NAME_WORD}){0,2}$`, 'u');
+
+// A timekeeper summary row is a person's name followed by a title from the list above ("First Last - Managing
+// Partner"). A bare name never counts: "Legal Services, Flat Fee" has the shape of "Last, First", so only the
+// title tells a person from a service description. Any digit (a date, an amount, a matter number) means the row
+// describes work.
+function isTimekeeperRow(line: ExtractedInvoiceLine): boolean {
+  const text = (line.description ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || /\d/.test(text)) return false;
+  let titleStart = -1;
+  let titleEnd = -1;
+  for (const separator of text.matchAll(/ [-\u2013\u2014] |, /g)) {
+    titleStart = separator.index;
+    titleEnd = separator.index + separator[0].length;
+  }
+  if (titleStart <= 0) return false;
+  const name = text.slice(0, titleStart);
+  const title = text.slice(titleEnd).replace(/\.$/, '').toLowerCase();
+  return TIMEKEEPER_TITLES.has(title) && (FIRST_LAST_NAME.test(name) || LAST_FIRST_NAME.test(name));
+}
+
+// Two tables with the same number of rows that bill identical hours at identical rates are a repeat, but
+// row count cannot say which one is the work. When exactly one of them is made entirely of timekeeper
+// names and the other has no such row, the other describes the work and is kept. Anything less clear keeps
+// nothing, because a person billed as the charge itself would otherwise lose a real line.
+function keepTableBesideTimekeeperSummary<T extends ExtractedInvoiceLine>(
+  tables: TableCandidate<T>[],
+  candidates: TableCandidate<T>[]
+): TableCandidate<T> | undefined {
+  if (tables.length !== 2 || candidates.length !== 2) return undefined;
+  const signatures = tables.map(hoursByRateSignature);
+  if (!signatures[0] || signatures[0] !== signatures[1]) return undefined;
+  if (tables[0].lines.length !== tables[1].lines.length) return undefined;
+  const summaries = tables.filter(table => table.lines.every(isTimekeeperRow));
+  const work = tables.filter(table => !table.lines.some(isTimekeeperRow));
+  return summaries.length === 1 && work.length === 1 ? work[0] : undefined;
+}
+
 function keepTable<T extends ExtractedInvoiceLine>(
   tables: TableCandidate<T>[],
   purchaseOrderLines: PurchaseOrderLine[]
@@ -2429,7 +2479,9 @@ function keepTable<T extends ExtractedInvoiceLine>(
   // When nothing else tells the tables apart, a misread amount due could make two real charges look
   // like a repeat, so a table is removed only on proof that the tables bill the same hours at the same rates.
   const itemized = keepItemizedTable(tables, remaining);
-  return itemized ? { table: itemized, reason: 'hours_by_rate' } : undefined;
+  if (itemized) return { table: itemized, reason: 'hours_by_rate' };
+  const beside = keepTableBesideTimekeeperSummary(tables, remaining);
+  return beside ? { table: beside, reason: 'timekeeper_summary' } : undefined;
 }
 
 // Some invoices print the same charges twice, for example an hourly line-item table plus a monthly

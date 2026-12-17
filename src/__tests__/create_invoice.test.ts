@@ -2833,6 +2833,56 @@ describe('create_invoice', () => {
     ]);
   });
 
+  describe('a one-row timekeeper summary tied with the service row', () => {
+    const serviceRow = { description: 'Fixed Fee: Annual compliance filing fee (December - November)', quantity: 1, unitCost: '$4,200.00', totalPrice: '$4,200.00', hasDiscount: false, tableNumber: 1 };
+    const timekeeperRow = { description: 'Alex Rivera - Managing Partner', quantity: 1, unitCost: '$4,200.00', totalPrice: '$4,200.00', hasDiscount: false, tableNumber: 2 };
+    const mergedService = { lineOrder: 1, description: serviceRow.description, quantity: 1, unitCost: 4200, extendedAmount: 4200 };
+
+    function arrange(extractedInvoiceLines: unknown[]) {
+      const mocks = freshRequire();
+      mocks.invoiceEnrichment.enrichInvoiceFromAttachments.mockResolvedValue({
+        ...baseEnrichmentResult,
+        extractedAmountDue: '$4,200.00',
+        extractedLineSubtotal: { label: 'Services Subtotal', amount: '$4,200.00' },
+        invoiceLineQuantityDisplayed: true,
+        extractedInvoiceLines,
+      });
+      mocks.invoiceLines.buildFinalInvoiceLines.mockResolvedValue({
+        lines: [mergedService],
+        appliedFallbacks: { fund: false, costCenter: false, spendCategory: false, lineOfBusiness: false },
+        relatedLobByCostCenter: new Map()
+      });
+      return mocks;
+    }
+
+    it('submits the service row, drops the timekeeper row, and names it in the Workday note', async () => {
+      const { processor, workday, invoiceLines, slack } = arrange([serviceRow, timekeeperRow]);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-legal-tie/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([serviceRow]);
+      const notes = workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([]);
+      expect(notes).toContain(
+        'Repeated line review: Removed line "Alex Rivera - Managing Partner" ($4,200.00) because table 2 repeats the charges in table 1: each table totals $4,200.00, the amount due less freight and tax. Kept table 1 because table 2 is a timekeeper summary (each row is a timekeeper name and title) that bills the same amounts as the lines that describe the work.'
+      );
+      expect(notes).not.toContain('Line total review');
+      expect(notes).not.toContain('Line subtotal review');
+      expect(slack.notifyResult.mock.calls[0][3].lineReview).toEqual([
+        expect.stringMatching(/^Repeated line review: Removed line "Alex Rivera - Managing Partner"/),
+      ]);
+    });
+
+    it('keeps both rows and warns AP when neither row is clearly the timekeeper summary', async () => {
+      const plain = { ...timekeeperRow, description: 'Annual Compliance Retainer' };
+      const { processor, workday, invoiceLines } = arrange([serviceRow, plain]);
+
+      await processor({ data: [attachmentRequest('new-invoices/req-legal-tie-unclear/invoice.pdf')] } as any);
+
+      expect(invoiceLines.buildFinalInvoiceLines.mock.calls[0][0]).toEqual([serviceRow, plain]);
+      expect(workday.submitNewSupplierInvoice.mock.calls[0][1].buildNotes([])).not.toContain('Repeated line review');
+    });
+  });
+
   describe('SUPIN-471364 timekeeper summary beside the time entries', () => {
     const summaryRows = [
       { description: 'Deutsch, Ben', quantity: 0.9, unitCost: '1,828.00', totalPrice: null, hasDiscount: false, tableNumber: 1 },
