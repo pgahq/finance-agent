@@ -2414,10 +2414,10 @@ const NAME_WORD = String.raw`\p{Lu}[\p{L}'\u2019.-]*`;
 const FIRST_LAST_NAME = new RegExp(`^${NAME_WORD}(?: ${NAME_WORD}){1,3}$`, 'u');
 const LAST_FIRST_NAME = new RegExp(`^${NAME_WORD}(?: ${NAME_WORD}){0,2}, ${NAME_WORD}(?: ${NAME_WORD}){0,2}$`, 'u');
 
-// A timekeeper summary row is a person's name with a title ("First Last - Managing Partner"), never the work.
-// A bare "Last, First" also counts; its caller has already proven every row bills hours at a rate, and a bare
-// "First Last" does not, because it is too easy to confuse with a service description. Any digit (a date, an
-// amount, a matter number) means the row describes work.
+// A timekeeper summary row is a person's name followed by a title from the list above ("First Last - Managing
+// Partner"). A bare name never counts: "Legal Services, Flat Fee" has the shape of "Last, First", so only the
+// title tells a person from a service description. Any digit (a date, an amount, a matter number) means the row
+// describes work.
 function isTimekeeperRow(line: ExtractedInvoiceLine): boolean {
   const text = (line.description ?? '').replace(/\s+/g, ' ').trim();
   if (!text || /\d/.test(text)) return false;
@@ -2427,12 +2427,10 @@ function isTimekeeperRow(line: ExtractedInvoiceLine): boolean {
     titleStart = separator.index;
     titleEnd = separator.index + separator[0].length;
   }
-  if (titleStart > 0) {
-    const name = text.slice(0, titleStart);
-    const title = text.slice(titleEnd).replace(/\.$/, '').toLowerCase();
-    if (TIMEKEEPER_TITLES.has(title) && (FIRST_LAST_NAME.test(name) || LAST_FIRST_NAME.test(name))) return true;
-  }
-  return LAST_FIRST_NAME.test(text);
+  if (titleStart <= 0) return false;
+  const name = text.slice(0, titleStart);
+  const title = text.slice(titleEnd).replace(/\.$/, '').toLowerCase();
+  return TIMEKEEPER_TITLES.has(title) && (FIRST_LAST_NAME.test(name) || LAST_FIRST_NAME.test(name));
 }
 
 // Two tables with the same number of rows that bill identical hours at identical rates are a repeat, but

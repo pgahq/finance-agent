@@ -3136,17 +3136,9 @@ describe('removeRepeatedLineTables', () => {
       expect(removeRepeatedLineTables(lines, { amountDue: '$200.00' })).toEqual({ lines, removed: [] });
     });
 
-    it('breaks a same-row-count tie only by the timekeeper names, keeping the entries', () => {
+    it('removes nothing when the tables have the same number of rows', () => {
       const other = undatedEntries.slice(0, 2).map((row, index) => ({ ...row, quantity: [0.9, 0.3][index], tableNumber: 2 }));
-      const result = removeRepeatedLineTables([...summaryRows, ...other], lawFirmCharges);
-      expect(result.lines).toEqual(other);
-      expect(result.keepReason).toBe('timekeeper_summary');
-    });
-
-    it('removes nothing when the tables have the same number of rows and neither is a timekeeper summary', () => {
-      const other = undatedEntries.slice(0, 2).map((row, index) => ({ ...row, quantity: [0.9, 0.3][index], tableNumber: 2 }));
-      const plain = summaryRows.map(row => ({ ...row, description: row.description.replace(/^(\w+), (\w+)$/, 'Consulting for $2') }));
-      const lines = [...plain, ...other];
+      const lines = [...summaryRows, ...other];
       expect(removeRepeatedLineTables(lines, lawFirmCharges)).toEqual({ lines, removed: [] });
     });
 
@@ -3253,19 +3245,34 @@ describe('removeRepeatedLineTables', () => {
 
     it('handles several rows per table with the same row count', () => {
       const second = row('Prepare closing checklist', 1.5, '$250.00', '$375.00', 1);
-      const secondSummary = row('Rivera, Alex', 1.5, '$250.00', '$375.00', 2);
+      const secondSummary = row('Rivera, Alex - Managing Partner', 1.5, '$250.00', '$375.00', 2);
       const result = removeRepeatedLineTables([hoursRow, second, hoursSummary, secondSummary], { amountDue: '$615.00' });
       expect(result.lines).toEqual([hoursRow, second]);
       expect(result.keepReason).toBe('timekeeper_summary');
     });
 
     it.each([
-      ['Rivera, Alex - Partner', true],
-      ['Alex Q. Rivera, Senior Associate', true],
-      ['Alex Rivera - paralegal', true],
-    ])('recognizes the timekeeper row %s', (description, kept) => {
+      'Rivera, Alex - Partner',
+      'Alex Q. Rivera, Senior Associate',
+      'Alex Rivera - paralegal',
+      'Alex Rivera - Of Counsel.',
+    ])('recognizes the timekeeper row %s', description => {
       const result = removeRepeatedLineTables([feeRow, { ...feeSummary, description }], feeCharges);
-      expect(result.keepReason === 'timekeeper_summary').toBe(kept);
+      expect(result.keepReason).toBe('timekeeper_summary');
+    });
+
+    it.each([
+      'Legal Services, Flat Fee',
+      'Consulting Services, January',
+      'Professional Services, Retainer',
+      'Website Hosting, Annual Renewal',
+      'Rivera, Alex',
+      'Alex Rivera',
+      'Alex Rivera - Partner 2',
+      'Alex Rivera - Fixed Fee',
+    ])('does not read %s as a timekeeper row', description => {
+      const lines = [feeRow, { ...feeSummary, description }];
+      expect(removeRepeatedLineTables(lines, feeCharges)).toEqual({ lines, removed: [] });
     });
 
     it('removes nothing when neither table looks like a timekeeper summary', () => {
@@ -3276,18 +3283,6 @@ describe('removeRepeatedLineTables', () => {
     it('removes nothing when both tables look like timekeeper summaries', () => {
       const lines = [{ ...feeRow, description: 'Jordan Blake - Partner' }, feeSummary];
       expect(removeRepeatedLineTables(lines, feeCharges)).toEqual({ lines, removed: [] });
-    });
-
-    it('does not read a bare "First Last", a title with a digit, or an unknown title as a timekeeper', () => {
-      for (const description of ['Alex Rivera', 'Alex Rivera - Partner 2', 'Alex Rivera - Fixed Fee']) {
-        const lines = [feeRow, { ...feeSummary, description }];
-        expect(removeRepeatedLineTables(lines, feeCharges)).toEqual({ lines, removed: [] });
-      }
-    });
-
-    it('reads a bare "Last, First" on a row that bills hours at a rate as a timekeeper', () => {
-      const result = removeRepeatedLineTables([hoursRow, { ...hoursSummary, description: 'Rivera, Alex' }], hoursCharges);
-      expect(result.keepReason).toBe('timekeeper_summary');
     });
 
     it('removes nothing when the hours or rates differ between the tables', () => {
